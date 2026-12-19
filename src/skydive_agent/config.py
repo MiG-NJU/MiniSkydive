@@ -207,7 +207,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.context.runs_dir = str((base_dir / runs_p).resolve())
     else:
         runs_p = Path(cfg.context.runs_dir).expanduser()
-        if not runs_p.is_absolute() and not os.access(Path.cwd(), os.W_OK):
+        try:
+            cwd: Path | None = Path.cwd()
+        except OSError:
+            cwd = None
+        if not runs_p.is_absolute() and (cwd is None or not os.access(cwd, os.W_OK)):
             cfg.context.runs_dir = str((_default_user_data_dir() / runs_p).resolve())
 
     if v := os.environ.get("SKYDIVE_DS_HOST"):

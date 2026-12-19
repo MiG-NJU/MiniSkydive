@@ -4,6 +4,8 @@ from __future__ import annotations
 import array
 import importlib.util
 import math
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol, runtime_checkable
@@ -125,6 +127,20 @@ class EnergyVAD:
         return [VADEvent("speech_end", full, total_ms)]
 
 
+def _user_data_roots() -> list[Path]:
+    roots: list[Path] = []
+    if sys.platform == "darwin":
+        roots.append(Path.home() / "Library" / "Application Support" / "Skydive-Agent")
+    elif sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        base = Path(local_appdata) if local_appdata else (Path.home() / "AppData" / "Local")
+        roots.append(base / "MiniSkydive")
+    else:
+        roots.append(Path.home() / ".cache" / "skydive-agent")
+    roots.append(Path.home() / ".local" / "share" / "skydive-agent")
+    return roots
+
+
 def _locate_silero_onnx(explicit_path: str = "") -> Path:
     if explicit_path:
         p = Path(explicit_path).expanduser()
@@ -133,10 +149,13 @@ def _locate_silero_onnx(explicit_path: str = "") -> Path:
         raise FileNotFoundError(f"Silero VAD ONNX not found: {p}")
     # Check bundled `models/silero_vad.onnx` inside standalone `.app` / user data dir / package tree first
     here = Path(__file__).resolve()
-    extra_roots = [
-        Path.cwd(),
-        Path.home() / "Library" / "Application Support" / "Skydive-Agent",
-    ]
+    extra_roots = list(_user_data_roots())
+    # The process working directory can disappear (e.g. the .app bundle was moved or deleted
+    # while the backend was running); Path.cwd() raises FileNotFoundError in that case.
+    try:
+        extra_roots.append(Path.cwd())
+    except OSError:
+        pass
     for root in [*extra_roots, *here.parents]:
         bundled = root / "models" / "silero_vad.onnx"
         if bundled.is_file():

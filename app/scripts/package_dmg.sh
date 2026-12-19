@@ -62,20 +62,58 @@ if [ -f "$BACKEND_DIR/models/silero_vad.onnx" ] && [ ! -f "$SUPPORT_DIR/models/s
 fi
 
 verify_venv() {
-  [ -x "$VENV_DIR/bin/python" ] && "$VENV_DIR/bin/python" -c "
+  if [ ! -x "$VENV_DIR/bin/python" ]; then
+    echo "[MiniSkydive] Runtime verification failed: missing $VENV_DIR/bin/python" >&2
+    return 1
+  fi
+  local output
+  if ! output="$("$VENV_DIR/bin/python" -c "
 import skydive_agent, sherpa_onnx, onnxruntime, Quartz
 from skydive_agent.audio.vad import _locate_silero_onnx
 assert _locate_silero_onnx().is_file()
-" >/dev/null 2>&1
+" 2>&1)"; then
+    echo "[MiniSkydive] Runtime verification failed: $output" >&2
+    return 1
+  fi
+  return 0
 }
 
 if [ -f "$READY_STAMP" ] && verify_venv; then
   exit 0
 fi
 
+# Serialize concurrent first-launch bootstraps (e.g. double-clicking the app twice).
+LOCK_DIR="$SUPPORT_DIR/.bootstrap.lock"
+waited=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
+    rm -rf "$LOCK_DIR"
+    continue
+  fi
+  if [ -z "$lock_pid" ] && find "$LOCK_DIR" -maxdepth 0 -mmin +2 2>/dev/null | grep -q .; then
+    rm -rf "$LOCK_DIR"
+    continue
+  fi
+  sleep 1
+  waited=$((waited + 1))
+  if [ "$waited" -ge 600 ]; then
+    echo "[MiniSkydive] ERROR: Timed out waiting for another bootstrap process." >&2
+    exit 1
+  fi
+done
+echo $$ > "$LOCK_DIR/pid"
+
+# Another launch may have finished the bootstrap while we were waiting for the lock.
+if [ -f "$READY_STAMP" ] && verify_venv; then
+  rm -rf "$LOCK_DIR"
+  exit 0
+fi
+trap 'rm -rf "$LOCK_DIR"' EXIT
+
 # Stage read-only bundle backend into a writable temp dir so pip/uv never writes inside .app
 TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/skydive-pkg.XXXXXXXX")"
-trap 'rm -rf "$TMP_BUILD"' EXIT
+trap 'rm -rf "$TMP_BUILD" "$LOCK_DIR"' EXIT
 cp -R "$BACKEND_DIR/pyproject.toml" "$BACKEND_DIR/src" "$TMP_BUILD/"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:/opt/anaconda3/bin:$HOME/miniforge3/bin:$HOME/.pyenv/shims:$SUPPORT_DIR/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"

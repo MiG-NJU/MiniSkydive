@@ -80,7 +80,7 @@ public final class BrainLauncher {
             let venvPython = (supportDir as NSString).appendingPathComponent("venv/bin/python")
             return LaunchPlan(
                 pythonExecutable: venvPython,
-                workingDirectory: embeddedBackend,
+                workingDirectory: supportDir,
                 configPath: embeddedConfig,
                 bootstrapScript: fileExists(setupScript) ? setupScript : nil
             )
@@ -174,7 +174,9 @@ public final class BrainLauncher {
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: plan.pythonExecutable)
-            proc.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
+            let workDir = plan.workingDirectory.isEmpty ? Self.supportDirectoryURL.path : plan.workingDirectory
+            try FileManager.default.createDirectory(atPath: workDir, withIntermediateDirectories: true)
+            proc.currentDirectoryURL = URL(fileURLWithPath: workDir, isDirectory: true)
             proc.arguments = [
                 "-m", "skydive_agent.cli", "serve",
                 "--config", plan.configPath,
@@ -244,6 +246,8 @@ public final class BrainLauncher {
                 proc.executableURL = URL(fileURLWithPath: "/bin/bash")
                 proc.arguments = [scriptPath, supportDir]
                 do {
+                    try FileManager.default.createDirectory(atPath: supportDir, withIntermediateDirectories: true)
+                    proc.currentDirectoryURL = URL(fileURLWithPath: supportDir, isDirectory: true)
                     try FileManager.default.createDirectory(at: Self.logDirectoryURL, withIntermediateDirectories: true)
                     let logURL = Self.brainLogURL
                     if !FileManager.default.fileExists(atPath: logURL.path) {

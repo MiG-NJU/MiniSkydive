@@ -111,6 +111,12 @@ final class MiniSkydiveViewModel: ObservableObject {
             .store(in: &cancellables)
 
         wireHotkeys()
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.refreshPermissions() }
+            }
+            .store(in: &cancellables)
         refreshPermissions()
     }
 
@@ -124,6 +130,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         overlay.setVisibleToCapture(letModelSeeOwnWindow)
         hotkeys.start()
         refreshPermissions()
+        requestInitialPermissionsIfNeeded()
         bootAndConnect()
     }
 
@@ -362,6 +369,26 @@ final class MiniSkydiveViewModel: ObservableObject {
         hasScreenPermission = CGPreflightScreenCaptureAccess()
         hasAccessibilityPermission = AXIsProcessTrusted()
         hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
+    /// Trigger the native macOS permission prompts once on first launch instead of
+    /// requiring the user to discover the Settings -> Permissions tab first.
+    private func requestInitialPermissionsIfNeeded() {
+        guard !defaults.bool(forKey: "ms.didRequestInitialPermissions") else { return }
+        defaults.set(true, forKey: "ms.didRequestInitialPermissions")
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            requestMicPermission()
+        }
+        if !AXIsProcessTrusted() {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshPermissions()
+        }
     }
 
     func requestScreenPermission() {
