@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from skydive_agent._stdio import configure_windows_stdout
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.actions.windows_executor import (
     WindowsExecutor,
@@ -918,6 +919,7 @@ def _load_tk_or_fallback(http_console_url: str) -> Any:
 
 
 def main() -> None:
+    configure_windows_stdout()
     ap = argparse.ArgumentParser(description="MiniSkydive Native Windows Companion")
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)

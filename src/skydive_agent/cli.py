@@ -8,6 +8,7 @@ import json
 import uvicorn
 from PIL import Image, ImageDraw
 
+from ._stdio import configure_windows_stdout
 from .agent.runtime import SkyDiveRuntime
 from .api.server import create_app
 from .audio.asr import MockASR
@@ -31,6 +32,7 @@ def _make_synthetic_screen(label: str = "Desktop Ready") -> bytes:
 
 
 def main(argv: list[str] | None = None) -> None:
+    configure_windows_stdout()
     parser = argparse.ArgumentParser(prog="skydive-agent", description="Skydive-Agent 7x24 local streaming agent")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
