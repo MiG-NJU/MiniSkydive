@@ -89,3 +89,45 @@ def test_available_config_wins_even_when_device_endpoint_is_down(settings_dialog
     client._open_settings_dialog()
     assert [e.get() for e in entries[:2]] == ["https://live.example/v1", "live"]
     assert variables[-1].get() == "android"
+
+@pytest.mark.parametrize("outcome", ["local_failure", "offline", "device_rejected", "ok"])
+def test_save_keeps_edits_until_applied(settings_dialog, monkeypatch, outcome):
+    from io import BytesIO
+    from urllib.error import HTTPError, URLError
+    module, client, entries, buttons, labels, _, windows = settings_dialog
+    posts, persisted = [], []
+
+    def save(data):
+        persisted.append(data)
+        return outcome != "local_failure"
+
+    def open_request(request, **_kwargs):
+        if isinstance(request, str):
+            return BytesIO(b"{}")
+        posts.append(request.full_url)
+        if outcome == "offline":
+            raise URLError(ConnectionRefusedError("synthetic offline backend"))
+        if outcome == "device_rejected" and request.full_url.endswith("/device"):
+            raise HTTPError(request.full_url, 400, "synthetic rejection", {}, None)
+        return BytesIO(b"{}")
+
+    monkeypatch.setattr(module, "_save_win_settings", save)
+    monkeypatch.setattr(module._NO_PROXY_OPENER, "open", open_request)
+    client._open_settings_dialog()
+    entries[1].insert(0, "edited")
+    next(b for b in buttons if b["text"] == "Save & Apply")["command"]()
+    assert persisted[0]["model"] == "edited"
+    assert "token" not in persisted[0]
+    assert entries[1].get() == "edited"
+    if outcome == "local_failure":
+        assert "Not saved" in labels[-1].options["text"]
+        assert not posts
+    elif outcome == "offline":
+        assert "Saved locally, not applied" in labels[-1].options["text"]
+        assert len(posts) == 1
+    elif outcome == "device_rejected":
+        assert "control target" in labels[-1].options["text"]
+        assert len(posts) == 2
+    else:
+        assert len(posts) == 2
+    assert windows[-1].closed == (outcome == "ok")

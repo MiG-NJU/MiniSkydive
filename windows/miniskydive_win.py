@@ -82,15 +82,17 @@ def _load_saved_win_settings() -> dict[str, Any]:
     return {}
 
 
-def _save_win_settings(data: dict[str, Any]) -> None:
+def _save_win_settings(data: dict[str, Any]) -> bool:
     p = _win_settings_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         existing = _load_saved_win_settings()
         existing.update({k: v for k, v in data.items() if v is not None})
         p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as exc:
-        print(f"[WIN-SETTINGS] Persist warning: {exc}", flush=True)
+        return True
+    except OSError as exc:
+        print(f"[WIN-SETTINGS] Persist warning: {type(exc).__name__}", flush=True)
+        return False
 
 
 def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) -> float:
@@ -362,7 +364,7 @@ class MiniSkydiveWindowsClient:
 
         win = tk.Toplevel(self.root)
         win.title("MiniSkydive Settings")
-        win.geometry("500x430")
+        win.geometry("500x480")
         win.configure(bg="#111622")
         win.attributes("-topmost", True)
 
@@ -398,6 +400,10 @@ class MiniSkydiveWindowsClient:
         btn_row = tk.Frame(win, bg="#111622")
         btn_row.pack(fill="x", padx=18, pady=18)
 
+        apply_status = tk.Label(win, text="", fg="#FBBF24", bg="#111622", anchor="w",
+                                wraplength=455, justify="left")
+        apply_status.pack(fill="x", padx=18)
+
         def save_all() -> None:
             clean_url = _clean_ascii_field(url_e.get())
             clean_model = _clean_ascii_field(mod_e.get())
@@ -422,14 +428,31 @@ class MiniSkydiveWindowsClient:
                 persist_rec["token"] = clean_key
             if clean_asr_key:
                 persist_rec["asr_api_key"] = clean_asr_key
-            _save_win_settings(persist_rec)
-            try:
-                req1 = urllib.request.Request(f"{http_base}/v1/config", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                _NO_PROXY_OPENER.open(req1, timeout=3.0).read()
-                req2 = urllib.request.Request(f"{http_base}/v1/device", data=json.dumps({"device_target": tgt_var.get()}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                _NO_PROXY_OPENER.open(req2, timeout=3.0).read()
-            except Exception as exc:
-                print(f"[WIN-SETTINGS] Save failed: {exc}", flush=True)
+            if not _save_win_settings(persist_rec):
+                apply_status.configure(text="Not saved: the local settings file could not be written.")
+                return
+
+            failed = []
+            for endpoint, data, name in (
+                ("config", payload, "API / speech settings"),
+                ("device", {"device_target": tgt_var.get()}, "control target"),
+            ):
+                req = urllib.request.Request(f"{http_base}/v1/{endpoint}", data=json.dumps(data).encode(),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                try:
+                    with _NO_PROXY_OPENER.open(req, timeout=3.0) as response:
+                        response.read()
+                except OSError as exc:
+                    failed.append(name)
+                    print(f"[WIN-SETTINGS] Apply {endpoint} failed: {type(exc).__name__}", flush=True)
+                    # If the first request could not reach the backend at all,
+                    # sending the second request immediately cannot help.
+                    if isinstance(getattr(exc, "reason", exc), ConnectionRefusedError):
+                        apply_status.configure(text="Saved locally, not applied: the backend is offline. Retry when it is available.")
+                        return
+            if failed:
+                apply_status.configure(text=f"Saved locally. Could not apply: {', '.join(failed)}. Change or retry here.")
+                return
             win.destroy()
 
         tk.Button(btn_row, text="Open Web Mirror", command=lambda: webbrowser.open(f"{http_base}/console"), bg="#1E293B", fg="#E2E8F0", relief="flat", padx=10, pady=5).pack(side="left")
