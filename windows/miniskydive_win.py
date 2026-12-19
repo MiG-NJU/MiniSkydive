@@ -348,12 +348,16 @@ class MiniSkydiveWindowsClient:
         http_base = self._http_base()
         cfg_data: dict[str, Any] = {}
         dev_data: dict[str, Any] = {}
+        saved = _load_saved_win_settings()
         try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
                 cfg_data = json.loads(r.read())
+        except (OSError, ValueError):
+            pass
+        try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/device", timeout=2.0) as r:
                 dev_data = json.loads(r.read())
-        except Exception:
+        except (OSError, ValueError):
             pass
 
         win = tk.Toplevel(self.root)
@@ -372,10 +376,10 @@ class MiniSkydiveWindowsClient:
 
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        url_e = add_field("Vision LLM API Base URL (OpenAI-Compatible)", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Vision Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        url_e = add_field("Vision LLM API Base URL (OpenAI-Compatible)", str(llm_sec.get("base_url") or cfg_data.get("url") or saved.get("url") or "http://127.0.0.1:8000/v1"))
+        mod_e = add_field("Vision Model ID", str(llm_sec.get("model") or cfg_data.get("model") or saved.get("model") or ""))
         key_e = add_field("Vision LLM API Key (leave blank to keep existing)", "", secret=True)
-        asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
+        asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or saved.get("asr_mode") or "local"))
         tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
         asr_row = tk.Frame(win, bg="#111622")
         asr_row.pack(fill="x", padx=18)
@@ -383,7 +387,8 @@ class MiniSkydiveWindowsClient:
         tk.Radiobutton(asr_row, text="Remote ASR API", variable=asr_mode_var, value="http", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=12)
         asr_key_e = add_field("Remote ASR API Key (optional)", "", secret=True)
 
-        tgt_var = tk.StringVar(value="android" if dev_data.get("configured_target") == "android" else "windows")
+        target = dev_data.get("configured_target") or saved.get("device_target")
+        tgt_var = tk.StringVar(value="android" if target == "android" else "windows")
         tk.Label(win, text="Control Target", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
         tgt_row = tk.Frame(win, bg="#111622")
         tgt_row.pack(fill="x", padx=18)
