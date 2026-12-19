@@ -82,15 +82,17 @@ def _load_saved_win_settings() -> dict[str, Any]:
     return {}
 
 
-def _save_win_settings(data: dict[str, Any]) -> None:
+def _save_win_settings(data: dict[str, Any]) -> bool:
     p = _win_settings_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         existing = _load_saved_win_settings()
         existing.update({k: v for k, v in data.items() if v is not None})
         p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as exc:
-        print(f"[WIN-SETTINGS] Persist warning: {exc}", flush=True)
+        return True
+    except OSError as exc:
+        print(f"[WIN-SETTINGS] Persist warning: {type(exc).__name__}", flush=True)
+        return False
 
 
 def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) -> float:
@@ -348,17 +350,21 @@ class MiniSkydiveWindowsClient:
         http_base = self._http_base()
         cfg_data: dict[str, Any] = {}
         dev_data: dict[str, Any] = {}
+        saved = _load_saved_win_settings()
         try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
                 cfg_data = json.loads(r.read())
+        except (OSError, ValueError):
+            pass
+        try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/device", timeout=2.0) as r:
                 dev_data = json.loads(r.read())
-        except Exception:
+        except (OSError, ValueError):
             pass
 
         win = tk.Toplevel(self.root)
         win.title("MiniSkydive Settings")
-        win.geometry("500x430")
+        win.geometry("500x480")
         win.configure(bg="#111622")
         win.attributes("-topmost", True)
 
@@ -372,10 +378,10 @@ class MiniSkydiveWindowsClient:
 
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        url_e = add_field("Vision LLM API Base URL (OpenAI-Compatible)", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Vision Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        url_e = add_field("Vision LLM API Base URL (OpenAI-Compatible)", str(llm_sec.get("base_url") or cfg_data.get("url") or saved.get("url") or "http://127.0.0.1:8000/v1"))
+        mod_e = add_field("Vision Model ID", str(llm_sec.get("model") or cfg_data.get("model") or saved.get("model") or ""))
         key_e = add_field("Vision LLM API Key (leave blank to keep existing)", "", secret=True)
-        asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
+        asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or saved.get("asr_mode") or "local"))
         tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
         asr_row = tk.Frame(win, bg="#111622")
         asr_row.pack(fill="x", padx=18)
@@ -383,7 +389,8 @@ class MiniSkydiveWindowsClient:
         tk.Radiobutton(asr_row, text="Remote ASR API", variable=asr_mode_var, value="http", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=12)
         asr_key_e = add_field("Remote ASR API Key (optional)", "", secret=True)
 
-        tgt_var = tk.StringVar(value="android" if dev_data.get("configured_target") == "android" else "windows")
+        target = dev_data.get("configured_target") or saved.get("device_target")
+        tgt_var = tk.StringVar(value="android" if target == "android" else "windows")
         tk.Label(win, text="Control Target", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
         tgt_row = tk.Frame(win, bg="#111622")
         tgt_row.pack(fill="x", padx=18)
@@ -392,6 +399,10 @@ class MiniSkydiveWindowsClient:
 
         btn_row = tk.Frame(win, bg="#111622")
         btn_row.pack(fill="x", padx=18, pady=18)
+
+        apply_status = tk.Label(win, text="", fg="#FBBF24", bg="#111622", anchor="w",
+                                wraplength=455, justify="left")
+        apply_status.pack(fill="x", padx=18)
 
         def save_all() -> None:
             clean_url = _clean_ascii_field(url_e.get())
@@ -417,14 +428,31 @@ class MiniSkydiveWindowsClient:
                 persist_rec["token"] = clean_key
             if clean_asr_key:
                 persist_rec["asr_api_key"] = clean_asr_key
-            _save_win_settings(persist_rec)
-            try:
-                req1 = urllib.request.Request(f"{http_base}/v1/config", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                _NO_PROXY_OPENER.open(req1, timeout=3.0).read()
-                req2 = urllib.request.Request(f"{http_base}/v1/device", data=json.dumps({"device_target": tgt_var.get()}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                _NO_PROXY_OPENER.open(req2, timeout=3.0).read()
-            except Exception as exc:
-                print(f"[WIN-SETTINGS] Save failed: {exc}", flush=True)
+            if not _save_win_settings(persist_rec):
+                apply_status.configure(text="Not saved: the local settings file could not be written.")
+                return
+
+            failed = []
+            for endpoint, data, name in (
+                ("config", payload, "API / speech settings"),
+                ("device", {"device_target": tgt_var.get()}, "control target"),
+            ):
+                req = urllib.request.Request(f"{http_base}/v1/{endpoint}", data=json.dumps(data).encode(),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                try:
+                    with _NO_PROXY_OPENER.open(req, timeout=3.0) as response:
+                        response.read()
+                except OSError as exc:
+                    failed.append(name)
+                    print(f"[WIN-SETTINGS] Apply {endpoint} failed: {type(exc).__name__}", flush=True)
+                    # If the first request could not reach the backend at all,
+                    # sending the second request immediately cannot help.
+                    if isinstance(getattr(exc, "reason", exc), ConnectionRefusedError):
+                        apply_status.configure(text="Saved locally, not applied: the backend is offline. Retry when it is available.")
+                        return
+            if failed:
+                apply_status.configure(text=f"Saved locally. Could not apply: {', '.join(failed)}. Change or retry here.")
+                return
             win.destroy()
 
         tk.Button(btn_row, text="Open Web Mirror", command=lambda: webbrowser.open(f"{http_base}/console"), bg="#1E293B", fg="#E2E8F0", relief="flat", padx=10, pady=5).pack(side="left")
