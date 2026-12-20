@@ -63,7 +63,7 @@ def test_chat_requests(official):
     assert len(calls) == 3
 
 
-@pytest.mark.parametrize("backup_key", ["", "backup-key"])
+@pytest.mark.parametrize("backup_key", ["", "  ", "backup-key"])
 def test_cross_origin_fallback(backup_key, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "primary-key")
     cfg = LLMConfig(
@@ -79,7 +79,7 @@ def test_cross_origin_fallback(backup_key, monkeypatch):
             assert request.headers["authorization"] == "Bearer primary-key"
             return httpx.Response(503)
         assert str(request.url) == "https://backup.example/custom/chat/completions"
-        assert request.headers.get("authorization") == (f"Bearer {backup_key}" if backup_key else None)
+        assert request.headers.get("authorization") == (f"Bearer {backup_key}" if backup_key.strip() else None)
         assert "max_tokens" in json.loads(request.content)
         return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
 
@@ -109,4 +109,12 @@ def test_auto_preserves_existing_endpoints():
     cfg = LLMConfig(base_url="https://api.openai.com.example/v1")
     llm = UnifiedDualModeLLM(cfg)
     assert llm.build_fast_action_payload([])["chat_template_kwargs"]["thinking_mode"] == "chat"
+    asyncio.run(llm.aclose())
+
+
+def test_legacy_fallback_keeps_prefix_and_version():
+    cfg = LLMConfig(base_url="http://localhost:8000/v1", fallback_base_url="http://localhost:9000/backend")
+    llm = UnifiedDualModeLLM(cfg)
+    assert llm._activate_fallback("test")
+    assert llm._endpoint() == "http://localhost:9000/backend/v1/chat/completions"
     asyncio.run(llm.aclose())

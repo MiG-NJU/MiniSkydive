@@ -176,3 +176,28 @@ def test_independent_llm_and_asr_api_keys(tmp_path, monkeypatch):
         r4 = client.post("/v1/config", json={"llm": {"api_key": ""}}).json()
         assert r4["llm"]["has_api_key"] is False and r4["asr"]["has_api_key"] is False
         assert rt.cfg.llm.api_key() is None
+
+
+def test_live_profile_switch_after_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "primary-key")
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.llm.base_url = "https://api.openai.com/v1"
+    cfg.llm.fallback_base_url = "https://fallback.example/v1"
+    cfg.llm.fallback_api_key_value = "backup-key"
+    rt = SkyDiveRuntime(cfg, asr=MockASR("hi"), history=HistoryStore(tmp_path, session_id="profiles"))
+    with TestClient(create_app(runtime=rt)) as client:
+        assert rt.llm._activate_fallback("test")
+        assert rt.llm._headers()["Authorization"] == "Bearer backup-key"
+        updated = client.post("/v1/config", json={"url": "https://gateway.example/v1", "dialect": "compatible"})
+        assert updated.json()["llm"]["has_api_key"] is False
+        assert rt.llm._endpoint() == "https://gateway.example/v1/chat/completions"
+        assert "Authorization" not in rt.llm._headers()
+        assert "chat_template_kwargs" not in rt.llm.build_fast_action_payload([])
+        client.post("/v1/config", json={"llm": {"api_key": "gateway-key"}})
+        client.post("/v1/config", json={"url": "https://gateway.example:443/custom/v1"})
+        assert rt.llm._headers()["Authorization"] == "Bearer gateway-key"
+        client.post("/v1/config", json={"url": "https://gateway.example:8080/v1"})
+        assert "Authorization" not in rt.llm._headers()
+        bad = client.post("/v1/config", json={"url": "https://gateway.example:invalid", "dialect": "qwen4"})
+        assert bad.status_code == 400
+        assert rt.cfg.llm.dialect == "compatible"

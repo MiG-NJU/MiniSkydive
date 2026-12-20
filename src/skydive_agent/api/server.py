@@ -20,6 +20,7 @@ import signal
 from contextlib import asynccontextmanager
 from typing import Any
 
+from httpx import InvalidURL
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
@@ -31,6 +32,7 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.client import UnifiedDualModeLLM, endpoint_origin
 from .console_ui import CONSOLE_HTML
 from .skydive_session import SkydiveAppSession
 
@@ -242,22 +244,35 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "api_key" not in asr_in and isinstance(asr_in.get("token"), str):
             asr_in["api_key"] = asr_in["token"]
 
+        new_base = ""
+        if isinstance(llm_in.get("base_url"), str):
+            new_base = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
+            if new_base:
+                try:
+                    scheme, host, _ = endpoint_origin(new_base)
+                except InvalidURL:
+                    return JSONResponse({"error": "Invalid LLM base URL"}, status_code=400)
+                if scheme not in ("http", "https") or not host:
+                    return JSONResponse({"error": "Expected an HTTP(S) LLM base URL"}, status_code=400)
+
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
-            if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
-                r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
-                if hasattr(r.llm, "_dedup_checked"):
-                    r.llm._dedup_checked = False  # type: ignore[attr-defined]
-                    r.llm._dedup_enabled = False  # type: ignore[attr-defined]
-                    r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
+            if new_base:
+                if endpoint_origin(new_base) != endpoint_origin(r.cfg.llm.base_url):
+                    # An explicit token below may replace it, but never reuse an env key.
+                    r.cfg.llm.api_key_value = ""
+                    r.cfg.llm.api_key_cleared = True
+                r.cfg.llm.base_url = new_base
             if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
                 r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
             if isinstance(llm_in.get("api_key"), str):
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
+            if llm_in and isinstance(r.llm, UnifiedDualModeLLM):
+                r.llm.apply_config(r.cfg.llm)
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
                 r.cfg.asr.mode = asr_in["mode"].strip()
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():

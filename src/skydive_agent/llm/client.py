@@ -1,12 +1,7 @@
-"""Unified OpenAI-compatible Vision LLM client supporting fast chat & low-thinking modes.
+"""Stream fast actions and request JSON reflections using a shared vision model.
 
-Supports two execution modes against the SAME deployed model & shared KV-cache prefix:
-1. `stream_fast_action(messages)`:
-   - Disables CoT/thinking (`enable_thinking=False`) for sub-second token streaming.
-   - Streams content deltas immediately so actions execute line-by-line without waiting for full generation.
-2. `reflect_low_thinking(messages)`:
-   - Enables thinking at `low` effort (`enable_thinking=True`, `reasoning_effort="low"`).
-   - Requests JSON output (`response_format={"type": "json_object"}`) to decide whether to continue and plan the next step.
+DeepSeek and Qwen use server-side chat templates. Hosted Chat Completions
+profiles omit template controls and keep reasoning overrides opt-in.
 """
 from __future__ import annotations
 
@@ -21,6 +16,11 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+
+
+def endpoint_origin(url: str) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(sanitize_ascii_field(url))
+    return parsed.scheme, parsed.host, parsed.port
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -85,6 +85,14 @@ class UnifiedDualModeLLM:
         child._fallback_active = self._fallback_active
         return child
 
+    def apply_config(self, cfg: LLMConfig) -> None:
+        """Leave any session-local fallback and discard endpoint-specific cache state."""
+        self.cfg = cfg
+        self._fallback_active = False
+        self._dedup_checked = False
+        self._dedup_enabled = False
+        self._uploaded_img_keys.clear()
+
     def _can_fallback(self) -> bool:
         fb_url = (self.cfg.fallback_base_url or "").strip().rstrip("/")
         return bool(fb_url) and not self._fallback_active and fb_url != self.cfg.base_url.rstrip("/")
@@ -93,24 +101,24 @@ class UnifiedDualModeLLM:
         if not self._can_fallback():
             return False
         fb_url = self.cfg.fallback_base_url.strip().rstrip("/")
-        if httpx.URL(fb_url).path == "/":
-            fb_url = f"{fb_url}/v1"
         # Keep the parent and sibling sessions on the original endpoint.
-        primary = httpx.URL(self.cfg.base_url)
-        backup = httpx.URL(fb_url)
+        cross_origin = endpoint_origin(self.cfg.base_url) != endpoint_origin(fb_url)
         self.cfg = replace(
             self.cfg,
             base_url=fb_url,
             dialect=self.cfg.fallback_dialect.strip() or self.cfg.dialect,
         )
-        if (primary.scheme, primary.host, primary.port) != (backup.scheme, backup.host, backup.port):
+        # Preserve legacy prefix + /v1 behavior for template servers.
+        if httpx.URL(fb_url).path == "/" or (not self._standard_chat() and not fb_url.endswith("/v1")):
+            self.cfg.base_url = f"{fb_url}/v1"
+        if cross_origin:
             # Never resolve the primary token from the environment on another origin.
             self.cfg.api_key_value = ""
             self.cfg.api_key_cleared = True
         if self.cfg.fallback_model:
             self.cfg.model = self.cfg.fallback_model.strip()
-        if self.cfg.fallback_api_key_value:
-            self.cfg.api_key_value = self.cfg.fallback_api_key_value.strip()
+        if token := sanitize_api_token(self.cfg.fallback_api_key_value):
+            self.cfg.api_key_value = token
             self.cfg.api_key_cleared = False
         self._fallback_active = True
         self._dedup_checked = True
@@ -183,13 +191,9 @@ class UnifiedDualModeLLM:
         return out_msgs, newly_sent
 
     def _headers(self) -> dict[str, str]:
-        safe_sid = sanitize_ascii_field(self.session_id) or "default"
-        headers = {
-            "Content-Type": "application/json",
-            "X-SkyDive-Session-Id": safe_sid,
-        }
-        if self._standard_chat():
-            headers.pop("X-SkyDive-Session-Id")
+        headers = {"Content-Type": "application/json"}
+        if not self._standard_chat():
+            headers["X-SkyDive-Session-Id"] = sanitize_ascii_field(self.session_id) or "default"
         if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
         return headers
@@ -459,7 +463,7 @@ class UnifiedDualModeLLM:
 
     async def release_remote_session(self) -> None:
         """Best-effort cleanup of this session's image-dedup bucket on the remote proxy."""
-        if not self._dedup_enabled or not self._uploaded_img_keys:
+        if self._standard_chat() or not self._dedup_enabled or not self._uploaded_img_keys:
             return
         try:
             await self._client.delete(

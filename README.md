@@ -85,7 +85,7 @@ Set `[llm].dialect` in TOML, `SKYDIVE_LLM_DIALECT` in the environment, or
 - `openai` uses `max_completion_tokens`, streamed usage and JSON mode for reflection. Use `https://api.openai.com/v1` or a gateway supporting these fields. Set `openai_action_effort` and `openai_reflect_effort` in TOML only when the model accepts the chosen values.
 - `compatible` sends only `model`, `messages`, `stream` and `max_tokens`. The model must follow JSON instructions without enforced JSON mode.
 
-Both profiles require image data URLs and streaming Chat Completions (SSE). They skip local cache probes and warm-up requests. Use a trusted endpoint since screenshots are sent to it. Set `SKYDIVE_FALLBACK_DIALECT` for a different backup profile and `SKYDIVE_FALLBACK_API_TOKEN` for its credentials. Primary credentials are never inherited across origins during failover.
+Both profiles require image data URLs and streaming Chat Completions (SSE). They skip local cache probes and warm-up requests. Use a trusted endpoint since screenshots are sent to it. Set `SKYDIVE_FALLBACK_DIALECT` for a different backup profile and `SKYDIVE_FALLBACK_API_TOKEN` for its credentials. Primary credentials are never inherited across origins during failover. When changing origins via `POST /v1/config`, supply the new token in the same request or the client will send no token.
 
 > **Model Requirements:**
 > - **Vision Reasoning LLM**: Must support **vision / image input** (`image_url` via OpenAI-compatible `/v1/chat/completions`).
