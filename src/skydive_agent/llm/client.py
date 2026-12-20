@@ -15,7 +15,7 @@ import json
 import os
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Protocol
 
 import httpx
@@ -93,9 +93,20 @@ class UnifiedDualModeLLM:
         if not self._can_fallback():
             return False
         fb_url = self.cfg.fallback_base_url.strip().rstrip("/")
-        if not fb_url.endswith("/v1"):
+        if httpx.URL(fb_url).path == "/":
             fb_url = f"{fb_url}/v1"
-        self.cfg.base_url = fb_url
+        # Keep the parent and sibling sessions on the original endpoint.
+        primary = httpx.URL(self.cfg.base_url)
+        backup = httpx.URL(fb_url)
+        self.cfg = replace(
+            self.cfg,
+            base_url=fb_url,
+            dialect=self.cfg.fallback_dialect.strip() or self.cfg.dialect,
+        )
+        if (primary.scheme, primary.host, primary.port) != (backup.scheme, backup.host, backup.port):
+            # Never resolve the primary token from the environment on another origin.
+            self.cfg.api_key_value = ""
+            self.cfg.api_key_cleared = True
         if self.cfg.fallback_model:
             self.cfg.model = self.cfg.fallback_model.strip()
         if self.cfg.fallback_api_key_value:
@@ -111,11 +122,23 @@ class UnifiedDualModeLLM:
         )
         return True
 
+    def _dialect(self) -> str:
+        dialect = self.cfg.dialect.strip().lower()
+        if dialect == "auto":
+            host = httpx.URL(sanitize_ascii_field(self.cfg.base_url)).host
+            return "openai" if host == "api.openai.com" else "deepseek"
+        return dialect
+
+    def _standard_chat(self) -> bool:
+        return self._dialect() in ("openai", "compatible")
+
     def _base_root(self) -> str:
         b = self.cfg.base_url.rstrip("/")
         return b[:-3] if b.endswith("/v1") else b
 
     async def _ensure_dedup_probe(self) -> bool:
+        if self._standard_chat():
+            return False
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
@@ -130,7 +153,7 @@ class UnifiedDualModeLLM:
 
     def _compress_images(self, messages: list[dict[str, Any]], *, force_upload_keys: set[str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
         """Replace previously uploaded base64 screenshots with `cache://<sha256>` references."""
-        if not self._dedup_enabled:
+        if self._standard_chat() or not self._dedup_enabled:
             return messages, []
         force = force_upload_keys or set()
         newly_sent: list[str] = []
@@ -165,17 +188,46 @@ class UnifiedDualModeLLM:
             "Content-Type": "application/json",
             "X-SkyDive-Session-Id": safe_sid,
         }
+        if self._standard_chat():
+            headers.pop("X-SkyDive-Session-Id")
         if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def _endpoint(self) -> str:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+        if self._standard_chat() and base.endswith("/chat/completions"):
+            return base
         return f"{base}/chat/completions"
 
+    def _chat_payload(
+        self, messages: list[dict[str, Any]], *, reflect: bool, limit: int
+    ) -> dict[str, Any]:
+        """Keep the portable profile small for gateways with strict schemas."""
+        payload: dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": messages,
+            "stream": not reflect,
+        }
+        if self._dialect() == "compatible":
+            payload["max_tokens"] = limit
+            return payload
+
+        payload["max_completion_tokens"] = limit
+        effort = self.cfg.openai_reflect_effort if reflect else self.cfg.openai_action_effort
+        if effort:
+            payload["reasoning_effort"] = effort
+        if reflect:
+            payload["response_format"] = {"type": "json_object"}
+        else:
+            payload["stream_options"] = {"include_usage": True}
+        return payload
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._standard_chat():
+            return self._chat_payload(messages, reflect=False, limit=self.cfg.action_max_tokens)
         template_kwargs: dict[str, Any] = {"enable_thinking": False}
-        if self.cfg.dialect.lower() == "deepseek":
+        if self._dialect() == "deepseek":
             template_kwargs["thinking_mode"] = "chat"
         return {
             "model": self.cfg.model,
@@ -188,6 +240,8 @@ class UnifiedDualModeLLM:
         }
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._standard_chat():
+            return self._chat_payload(messages, reflect=True, limit=self.cfg.reflect_max_tokens)
         template_kwargs: dict[str, Any] = {
             "enable_thinking": True,
             "reasoning_effort": self.cfg.reflect_reasoning_effort,
@@ -201,7 +255,7 @@ class UnifiedDualModeLLM:
             "response_format": {"type": "json_object"},
             "chat_template_kwargs": template_kwargs,
         }
-        if self.cfg.dialect.lower() == "deepseek":
+        if self._dialect() == "deepseek":
             template_kwargs["thinking_mode"] = "thinking"
         else:
             payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
@@ -220,7 +274,7 @@ class UnifiedDualModeLLM:
             yielded_any = False
             try:
                 async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
-                    if resp.status_code == 409 and attempt == 0:
+                    if resp.status_code == 409 and attempt == 0 and not self._standard_chat():
                         raw_err = await resp.aread()
                         try:
                             missing = set(json.loads(raw_err).get("missing_keys") or [])
@@ -283,7 +337,7 @@ class UnifiedDualModeLLM:
                     force_keys = None
                     continue
                 raise
-            if resp.status_code == 409 and attempt == 0:
+            if resp.status_code == 409 and attempt == 0 and not self._standard_chat():
                 try:
                     missing = set(resp.json().get("missing_keys") or [])
                 except Exception:
@@ -320,11 +374,15 @@ class UnifiedDualModeLLM:
                     ),
                 }
             ]
-            rescue_payload = self.build_fast_action_payload(rescue_msgs)
-            rescue_payload["stream"] = False
-            rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
-            rescue_payload["response_format"] = {"type": "json_object"}
+            if self._standard_chat():
+                rescue_payload = self._chat_payload(rescue_msgs, reflect=True, limit=512)
+                rescue_payload.pop("reasoning_effort", None)
+            else:
+                rescue_payload = self.build_fast_action_payload(rescue_msgs)
+                rescue_payload["stream"] = False
+                rescue_payload.pop("stream_options", None)
+                rescue_payload["max_tokens"] = 512
+                rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
                 c2 = r2.json().get("choices") or []
@@ -345,6 +403,9 @@ class UnifiedDualModeLLM:
         warms BOTH the fast (`chat`) and slow (`thinking/low`) prefix trees so the next fast AND
         slow calls both hit 100% of the rolled-over KV cache immediately.
         """
+        # Hosted APIs do not expose the local KV cache and may bill the full prompt.
+        if self._standard_chat():
+            return 0.0
         import asyncio
 
         await self._ensure_dedup_probe()
@@ -364,7 +425,7 @@ class UnifiedDualModeLLM:
         fast_payload["max_tokens"] = 1
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self._dialect() == "deepseek":
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
             slow_payload["max_tokens"] = 1
@@ -376,6 +437,8 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        if self._standard_chat():
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)

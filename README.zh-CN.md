@@ -76,6 +76,16 @@ curl -X POST http://127.0.0.1:8790/v1/config \
   }'
 ```
 
+**Chat Completions 请求格式**
+
+可通过 TOML 的 `[llm].dialect`、环境变量 `SKYDIVE_LLM_DIALECT` 或 `serve --dialect` 设置。也可以向 `POST /v1/config` 提交 `{"dialect":"compatible"}`。
+
+- 默认 `auto` 仅对主机名完全匹配 `api.openai.com` 的地址使用 `openai`，其他地址沿用 DeepSeek 模板。仍可显式选择 `deepseek` 或 `qwen4`。
+- `openai` 使用 `max_completion_tokens`、流式用量统计及反思阶段的 JSON 模式。适用于 `https://api.openai.com/v1` 和支持这些字段的网关。只有模型支持相应档位时才在 TOML 中设置 `openai_action_effort` 和 `openai_reflect_effort`。
+- `compatible` 仅发送 `model`、`messages`、`stream` 和 `max_tokens`。模型需能按提示输出 JSON。
+
+两种新格式都要求支持图像数据 URL 和流式 Chat Completions（SSE），并跳过本地缓存探测和预热。屏幕截图会发送到所选服务，请使用可信地址。可用 `SKYDIVE_FALLBACK_DIALECT` 指定备用格式，用 `SKYDIVE_FALLBACK_API_TOKEN` 设置备用密钥。故障切换时，跨源备用地址不会继承主站密钥。
+
 > **模型配置说明：**
 > - **视觉推理大模型**：所选模型**必须支持视觉/图像输入**（兼容 OpenAI `/v1/chat/completions` 的 `image_url` 多模态格式）。
 > - **语音识别模型（ASR）**：**默认内置本地 `SenseVoice-Small int8` 流式语音模型**（本机 CPU 约 `20 ms` 实时切片、零 API Key 开箱即用、首次运行自动缓存）；同时支持在 App 界面随时切换为 **Remote API** 并单独配置独立 ASR Key（如在 [硅基流动 SiliconFlow](https://cloud.siliconflow.cn) 获取 `FunAudioLLM/SenseVoiceSmall` 的 API Key）。

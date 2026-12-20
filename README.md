@@ -76,6 +76,17 @@ curl -X POST http://127.0.0.1:8790/v1/config \
   }'
 ```
 
+**Chat Completions profiles**
+
+Set `[llm].dialect` in TOML, `SKYDIVE_LLM_DIALECT` in the environment, or
+`serve --dialect`. The existing `POST /v1/config` also accepts `{"dialect":"compatible"}`.
+
+- `auto` (default) selects `openai` for the exact host `api.openai.com` and retains the DeepSeek template elsewhere. Explicit `deepseek` and `qwen4` remain available.
+- `openai` uses `max_completion_tokens`, streamed usage and JSON mode for reflection. Use `https://api.openai.com/v1` or a gateway supporting these fields. Set `openai_action_effort` and `openai_reflect_effort` in TOML only when the model accepts the chosen values.
+- `compatible` sends only `model`, `messages`, `stream` and `max_tokens`. The model must follow JSON instructions without enforced JSON mode.
+
+Both profiles require image data URLs and streaming Chat Completions (SSE). They skip local cache probes and warm-up requests. Use a trusted endpoint since screenshots are sent to it. Set `SKYDIVE_FALLBACK_DIALECT` for a different backup profile and `SKYDIVE_FALLBACK_API_TOKEN` for its credentials. Primary credentials are never inherited across origins during failover.
+
 > **Model Requirements:**
 > - **Vision Reasoning LLM**: Must support **vision / image input** (`image_url` via OpenAI-compatible `/v1/chat/completions`).
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required, auto-cached on first run). You can also switch to **Remote API** anytime in the App UI with an **independent ASR API key** (e.g. `FunAudioLLM/SenseVoiceSmall` on [SiliconFlow](https://cloud.siliconflow.cn)).

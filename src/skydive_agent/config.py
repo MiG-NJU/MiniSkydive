@@ -52,7 +52,7 @@ class ServerConfig:
 
 @dataclass
 class LLMConfig:
-    dialect: str = "deepseek"  # OpenAI-compatible wire dialect ("deepseek" | "qwen4")
+    dialect: str = "auto"  # auto, deepseek, qwen4, openai, compatible
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "your-vision-model"
     api_key_env: str = "SKYDIVE_API_TOKEN"
@@ -66,6 +66,9 @@ class LLMConfig:
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    fallback_dialect: str = ""
+    openai_action_effort: str = ""
+    openai_reflect_effort: str = ""
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -249,8 +252,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.host = v
     if v := os.environ.get("SKYDIVE_DS_PORT"):
         cfg.server.port = int(v)
-    if v := os.environ.get("SKYDIVE_DS_DIALECT"):
+    if v := (os.environ.get("SKYDIVE_LLM_DIALECT") or os.environ.get("SKYDIVE_DS_DIALECT")):
         cfg.llm.dialect = v
+    if v := os.environ.get("SKYDIVE_FALLBACK_DIALECT"):
+        cfg.llm.fallback_dialect = v
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):
