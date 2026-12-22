@@ -11,9 +11,10 @@ import inspect
 import io
 import math
 import time
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
 from ..actions.executor import (
@@ -48,6 +49,14 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+
+
+@dataclass(frozen=True)
+class _LastClick:
+    point: tuple[float, float]
+    target: tuple[str, str]
+    frame: ScreenFrame | None
+    deadline: float
 
 
 class SkyDiveRuntime:
@@ -512,6 +521,53 @@ class SkyDiveRuntime:
                 return self._latest_frame, False
         return self._latest_frame, True
 
+    async def _recheck_click(self, click: _LastClick) -> tuple[ScreenFrame | None, bool, bool]:
+        """Return the latest frame, whether it is fresh and whether the click area changed and settled."""
+        window = self.cfg.agent.repeat_click_window_ms / 1000.0
+        await asyncio.sleep(min(window, max(0.0, click.deadline - time.time())))
+
+        def patch(frame: ScreenFrame, w: int, h: int) -> Image.Image:
+            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+                x, y = round(click.point[0] * im.width), round(click.point[1] * im.height)
+                dx, dy = round(192 * im.width / w), round(192 * im.height / h)
+                area = im.crop((x - dx, y - dy, x + dx, y + dy)).convert("L")
+                return area.resize((96, 96), Image.Resampling.BOX)
+
+        def changed(a: Image.Image, b: Image.Image) -> bool:
+            return sum(ImageChops.difference(a, b).histogram()[24:]) >= 12
+
+        deadline = time.monotonic() + min(1.0, 2 * window)
+        before = click.frame
+        initial = previous = None
+        frame = None
+        while self._resume_event.is_set() and not self._cancel_event.is_set():
+            cutoff = time.time()
+            fresh, ok = await self._capture_post_action_frame("repeat_check", fresh_after=cutoff)
+            if not ok or fresh is None or fresh.ts <= cutoff:
+                return frame or fresh, False, False
+            frame = fresh
+            try:
+                if initial is None:
+                    w, h = frame.width, frame.height
+                    if before is None or min(w, h) <= 0 or abs(before.width * h - before.height * w) > max(w, h):
+                        break
+                    initial = patch(before, w, h)
+                elif (frame.width, frame.height) != (w, h):
+                    break
+                current = patch(frame, w, h)
+            except (OSError, ValueError):
+                break
+            # Two identical frames can both predate a delayed menu.
+            moved = changed(initial, current)
+            if moved and previous is not None and not changed(previous, current):
+                return frame, True, True
+            previous = current if moved else None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, 0.1 if moved else 0.25))
+        return frame, frame is not None, False
+
     # ----------------------------------------------------------------- intake
     async def feed_audio_pcm(self, pcm16: bytes, sample_rate: int | None = None) -> list[dict[str, Any]]:
         rate = sample_rate or self.cfg.vad.sample_rate
@@ -958,6 +1014,7 @@ class SkyDiveRuntime:
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
         post_action_stale_note = ""
+        last_click: _LastClick | None = None
         recent_signatures: list[str] = []
         consecutive_waits = 0
         from_reflect = False
@@ -1162,6 +1219,9 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                    # Check when the model saw the screen, even if decoding takes longer than the window.
+                    if last_click is not None and latest_attached.ts >= last_click.deadline:
+                        last_click = None
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1194,7 +1254,8 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
-                async def executor_worker() -> None:
+                async def executor_worker() -> _LastClick | None:
+                    nonlocal last_click
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1216,6 +1277,25 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        ag = self.cfg.agent
+                        point = None
+                        if (
+                            cmd.verb == "click" and cmd.args.get("button", "left") == "left"
+                            and ag.repeat_click_window_ms > 0 and not ag.dry_run
+                        ):
+                            # The initial screenshot may be downscaled while the post-action frame is full size.
+                            frame = latest_attached or self._latest_frame
+                            w, h = (frame.width, frame.height) if frame is not None else (1000, 1000)
+                            sx, sy = (w, h) if ag.coord_space == "pixel" else (1000, 1000)
+                            point = (cmd.args["x"] / max(1, sx), cmd.args["y"] / max(1, sy))
+                            target = (ag.device_target, ag.adb_serial)
+                            if last_click is not None and target == last_click.target:
+                                dx = round(point[0] * w) - round(last_click.point[0] * w)
+                                dy = round(point[1] * h) - round(last_click.point[1] * h)
+                                if math.hypot(dx, dy) <= ag.repeat_click_radius_px:
+                                    # Skip the click and any later lines planned against the same screenshot.
+                                    return last_click
+                            before = self._latest_frame
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1250,6 +1330,10 @@ class SkyDiveRuntime:
                             )
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
+                        if point is not None and res.ok and not res.simulated:
+                            last_click = _LastClick(point, target, before, res.finished_at + ag.repeat_click_window_ms / 1000.0)
+                        elif cmd.verb not in ("say", "done", "noop", "escalate", "wait", *_OVERLAY_VERBS):
+                            last_click = None
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1271,7 +1355,7 @@ class SkyDiveRuntime:
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
-                    await worker
+                    recheck_click = await worker
                 except BaseException:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
@@ -1297,6 +1381,9 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if recheck_click:
+                    executed_lines = [r.command.raw for r in step_results]
+                    raw_action_text = "\n".join(executed_lines + ["# repeat click not executed"])
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
@@ -1359,29 +1446,34 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                had_gui_action = any(
+                had_gui_action = recheck_click is not None or any(
                     r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
-                is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
+                is_pure_wait = not recheck_click and bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
-
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
-                if had_gui_action and not (is_pure_wait and self._live_stream_frames):
+                if recheck_click:
+                    post_frame, post_frame_fresh, settled = await self._recheck_click(recheck_click)
+                    if post_frame_fresh:
+                        last_click = None
+                    if not settled:
+                        fast_escalated = True
+                elif had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
+                        if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
+                            await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
-                if had_gui_action and not is_pure_wait and not post_frame_fresh:
+                if not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
@@ -1397,6 +1489,8 @@ class SkyDiveRuntime:
                 burst_action_results.extend(step_results)
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
+                if recheck_click:
+                    step_signature = "recheck_click"
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
@@ -1418,10 +1512,9 @@ class SkyDiveRuntime:
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
                 fast_stopped = (
-                    (not step_results)
+                    not had_gui_action
                     or fast_emitted_done
                     or fast_escalated
-                    or (not had_gui_action)
                     or repeated_same_action
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (step >= self.cfg.agent.max_steps_per_task)
@@ -1435,6 +1528,8 @@ class SkyDiveRuntime:
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                    if recheck_click:
+                        summary += " Repeated click not executed. Check the new screen and retry only if still needed."
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({
@@ -1453,7 +1548,7 @@ class SkyDiveRuntime:
                 had_error = any(not r.ok for r in burst_action_results)
                 hit_burst_cap = (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps)) and not fast_emitted_done
                 empty_stop = not step_results
-                fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
+                fast_gave_up_noop = (not has_real_action) and (not proactive_watch) and (not recheck_click)
                 needs_reflect = (
                     self.cfg.agent.reflect_mode.lower() == "always"
                     or any_gui_executed_in_task
@@ -1530,7 +1625,9 @@ class SkyDiveRuntime:
                 #     Records changed live frames in background while thinking
                 #     so real-time dynamic apps/games have ZERO visual blind spots.
                 # ============================================================
-                if cycle_len > 0:
+                if recheck_click:
+                    loop_note = "Repeated click not executed. Check the result and wait if the UI is still updating."
+                elif cycle_len > 0:
                     loop_note = (
                         f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
                         "Abandon this failing sequence and choose a completely different strategy toward the main goal."
