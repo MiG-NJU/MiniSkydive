@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import pytest
 from PIL import Image
 
 from skydive_agent.actions.bash_tool import parse_bash_directive, run_safe_bash
@@ -115,6 +117,13 @@ def test_run_safe_bash_blocks_dangerous_commands(tmp_path: Path) -> None:
     heredoc_plan = "run_bash cat <<'EOF' > sample.py\ndef add(a, b):\n    return a + b\nEOF"
     parsed_cmd = parse_bash_directive(heredoc_plan)
     assert parsed_cmd is not None and "return a + b" in parsed_cmd and parsed_cmd.endswith("EOF")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="heredoc needs a POSIX shell; run_safe_bash uses cmd.exe on Windows")
+def test_run_safe_bash_executes_heredoc(tmp_path: Path) -> None:
+    heredoc_plan = "run_bash cat <<'EOF' > sample.py\ndef add(a, b):\n    return a + b\nEOF"
+    parsed_cmd = parse_bash_directive(heredoc_plan)
+    assert parsed_cmd is not None
     hd = asyncio.run(run_safe_bash(parsed_cmd, cwd=tmp_path))
     assert hd.exit_code == 0 and "return a + b" in (tmp_path / "sample.py").read_text(encoding="utf-8")
 
@@ -143,8 +152,13 @@ class _RecallAndBashSlowLLM:
                 content='{"task_completed": false, "should_continue": true, "next_action_plan": "recall_history last 10m"}'
             )
         if n == 2:
+            inspect_cmd = "type history.txt events.jsonl" if sys.platform == "win32" else "wc -l history.txt events.jsonl"
             return LLMCallResult(
-                content='{"task_completed": false, "should_continue": true, "next_action_plan": "run_bash wc -l history.txt events.jsonl"}'
+                content=json.dumps({
+                    "task_completed": False,
+                    "should_continue": True,
+                    "next_action_plan": f"run_bash {inspect_cmd}",
+                })
             )
         return LLMCallResult(
             content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
@@ -227,11 +241,12 @@ def test_fast_escalate_hands_project_inspection_directly_to_slow_bash(tmp_path: 
         async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
             self.slow_n += 1
             if self.slow_n == 1:
+                list_cmd = f'dir "{tmp_path}"' if sys.platform == "win32" else f"ls {tmp_path}"
                 return LLMCallResult(
                     content=json.dumps({
                         "task_completed": False,
                         "should_continue": True,
-                        "next_action_plan": f"run_bash ls {tmp_path}",
+                        "next_action_plan": f"run_bash {list_cmd}",
                     })
                 )
             return LLMCallResult(
