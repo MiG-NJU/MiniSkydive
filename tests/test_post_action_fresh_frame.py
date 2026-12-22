@@ -8,6 +8,7 @@ import json
 import time
 from typing import Any, AsyncIterator
 
+import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -22,9 +23,9 @@ from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
 
-def _jpeg(color: tuple[int, int, int]) -> bytes:
+def _jpeg(color: tuple[int, int, int], size: tuple[int, int] = (320, 180)) -> bytes:
     buf = io.BytesIO()
-    Image.new("RGB", (320, 180), color).save(buf, format="JPEG", quality=75)
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=75)
     return buf.getvalue()
 
 
@@ -267,3 +268,157 @@ def test_post_action_frame_preserved_when_newer_motion_frames_arrive(tmp_path):
     assert len(img_parts) == 2, f"Expected both post-click frame and newer motion frame, got {len(img_parts)}"
     assert "Motion sequence attached (2 chronological frames" in _prompt_text(llm.fast_messages[1])
 
+
+_CLICK = "click 80 60"
+_CLOSED = _jpeg((20, 30, 40))
+_OPEN = _jpeg((220, 180, 40))
+
+
+def _click_runtime(tmp_path, replies, frames, size=(320, 180), *, retry=False):
+    commands, screenshots = iter(replies), iter(frames)
+    executed: list[str] = []
+    captures: list[float] = []
+    prompts: list[str] = []
+
+    class _ClickLLM(_ToggleLLM):
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            self.fast_messages.append(list(messages))
+            yield next(commands, 'done "finished"') + "\n"
+
+        async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+            prompts.append(_prompt_text(messages))
+            if retry and len(prompts) == 1:
+                plan = {"task_completed": False, "should_continue": True, "next_action_plan": _CLICK}
+                return LLMCallResult(content=json.dumps(plan), elapsed_ms=1)
+            return await super().reflect_low_thinking(messages)
+
+    def fresh_prov(seq: int) -> ScreenFrame | None:
+        captures.append(time.monotonic())
+        jpg = next(screenshots, None)
+        return ScreenFrame(jpeg_bytes=jpg, width=320, height=180, seq=seq) if jpg else None
+
+    async def execute(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        executed.append(cmd.raw)
+        return ActionResult(command=cmd, ok=True)
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.dry_run = False
+    cfg.agent.post_action_settle_ms = 0
+    cfg.agent.repeat_click_window_ms = 200
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=_ClickLLM(),
+        asr=MockASR(),
+        executor=CallbackExecutor(execute),
+        history=HistoryStore(tmp_path, session_id="repeat-click"),
+        fresh_frame_provider=fresh_prov,
+    )
+    rt.update_frame(_jpeg((20, 30, 40), size), *size)
+    return rt, executed, captures, prompts
+
+
+@pytest.mark.parametrize("second, size, space", [
+    ("click 83 64 left", (320, 180), "pixel"),
+    ("click 160 120", (160, 90), "pixel"),  # Same point on the full-size screenshot
+    ("click 90 80", (320, 180), "normalized"),
+])
+def test_repeat_click_waits_for_menu_even_with_live_motion(tmp_path, second, size, space):
+    def replies():
+        yield _CLICK
+        # A live frame arrives during decoding, but the menu is still opening.
+        rt.push_live_stream_update(frame=ScreenFrame(jpeg_bytes=_jpeg((40, 50, 60)), width=320, height=180))
+        yield second + '\ntype "stale"\ndone "stale"'
+
+    frames = [_CLOSED, _CLOSED, _CLOSED, _jpeg((80, 100, 120)), _OPEN, _OPEN]
+    rt, executed, captures, _ = _click_runtime(tmp_path, replies(), frames, size)
+    rt.cfg.agent.repeat_click_window_ms = 500
+    rt.cfg.agent.coord_space = space
+    emitted: list[str] = []
+    rt.on_event(lambda ev: emitted.append(ev.data["raw"]) if ev.type == "action.emit" else None)
+
+    start = time.monotonic()
+    res = asyncio.run(rt.submit_text("Open the menu", wait=True))
+
+    assert res["status"] == "completed"
+    assert executed == emitted == [_CLICK, 'done "finished"']
+    assert len(captures) == len(frames) and captures[1] - start >= 0.5
+    assert _last_image_b64(rt.llm.fast_messages[-1]) == base64.b64encode(_OPEN).decode("ascii")
+    assert res["steps"][1]["actions"] == []
+    assert 'type "stale"' not in str(rt.llm.fast_messages[2])
+
+
+def test_failed_recheck_still_blocks_planner_retry(tmp_path):
+    rt, executed, captures, prompts = _click_runtime(tmp_path, [_CLICK] * 3, [_CLOSED, None, _OPEN, _OPEN], retry=True)
+    res = asyncio.run(rt.submit_text("Open the menu", wait=True))
+
+    assert res["status"] == "completed"
+    assert executed == [_CLICK, 'done "finished"']
+    assert len(captures) == 4
+    assert "could NOT be confirmed as fresh" in prompts[0]
+    assert "emitted `noop`" not in prompts[0]
+
+
+@pytest.mark.parametrize("middle", [[], ["wait 50"]])
+def test_retry_after_recheck_is_not_a_loop(tmp_path, middle):
+    def frames():
+        while executed.count(_CLICK) == 1:
+            yield _CLOSED
+        yield _OPEN
+
+    replies = [_CLICK, *middle, _CLICK, _CLICK]
+    rt, executed, captures, prompts = _click_runtime(tmp_path, replies, frames(), retry=True)
+    res = asyncio.run(rt.submit_text("Open the menu", wait=True))
+
+    assert res["status"] == "completed"
+    assert executed == [_CLICK, _CLICK, 'done "finished"']
+    assert len(rt.llm.fast_messages) == len(replies) + 1
+    assert len(captures) >= 4
+    assert "Repeated click not executed" in prompts[0]
+    assert "repeating loop" not in prompts[0]
+
+
+def test_same_point_click_can_be_requested_again_after_update(tmp_path):
+    replies = [_CLICK + "\n" + _CLICK, _CLICK]
+    rt, executed, _, _ = _click_runtime(tmp_path, replies, [_OPEN, _OPEN, _CLOSED])
+    res = asyncio.run(rt.submit_text("Click twice", wait=True))
+
+    assert res["status"] == "completed"
+    assert executed == [_CLICK, _CLICK, 'done "finished"']
+    assert [len(s["actions"]) for s in res["steps"]] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("second, window, settle", [
+    ("click 87 60", 500, 0),
+    ("double_click 80 60", 500, 0),
+    ("click 80 60 right", 500, 0),
+    (_CLICK, 0, 0),  # recheck disabled
+    (_CLICK, 5, 25),  # frame already settled
+])
+def test_no_extra_capture_or_inference(tmp_path, second, window, settle):
+    rt, executed, captures, _ = _click_runtime(tmp_path, [_CLICK, second], [_CLOSED, _OPEN])
+    rt.cfg.agent.repeat_click_window_ms = window
+    rt.cfg.agent.post_action_settle_ms = settle
+
+    res = asyncio.run(rt.submit_text("Click twice", wait=True))
+
+    assert res["status"] == "completed"
+    expected = [_CLICK, second] if second == _CLICK else [_CLICK, second, 'done "finished"']
+    assert executed == expected
+    assert len(captures) == 2
+    assert len(rt.llm.fast_messages) == len(executed)
+
+
+def test_stop_during_click_recheck(tmp_path):
+    async def run() -> None:
+        rt, executed, captures, _ = _click_runtime(tmp_path, [_CLICK, _CLICK], [_CLOSED])
+        rt.cfg.agent.repeat_click_window_ms = 30_000
+        await rt.submit_text("Open the menu", wait=False)
+        while "repeat click not executed" not in str(rt.memory.messages()):
+            await asyncio.sleep(0)
+        await rt.stop_current()
+
+        assert rt.is_idle
+        assert executed == [_CLICK]
+        assert len(captures) == 1
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
