@@ -330,6 +330,9 @@ class MiniSkydiveWindowsClient:
         self.live_on = True
         self.task_active = False
         self.status_label = "Connecting"
+        # 最近一次语音转写会通过本地控制通道同步给嵌入宿主，
+        # 这样 Atoll 胶囊能直接展示正在说的话，而无需读取 Tk 窗口。
+        self.latest_transcript = ""
         self.executor = WindowsExecutor(coord_space="pixel")
 
         _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
@@ -1084,6 +1087,7 @@ class MiniSkydiveWindowsClient:
                     "connected": self._connected,
                     "status": self.status_label,
                     "live": bool(self.live_on),
+                    "text": self.latest_transcript,
                     "session": self.session_id,
                 }
             if self.out_queue is None or not self._connected:
@@ -1341,6 +1345,7 @@ class MiniSkydiveWindowsClient:
                             elif etype == "live.transcript":
                                 t_txt = str(d.get("text") or "").strip()
                                 if t_txt:
+                                    self.latest_transcript = t_txt[:400]
                                     self.ui_queue.put(("say", f"🎙 {t_txt}"))
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
