@@ -572,22 +572,83 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+class WindowsScreenCapture:
+    """Reusable primary-display capture session.
+
+    Creating an ``mss.mss()`` object opens the Windows display capture handles.
+    The old helper recreated that object for every frame, which made the live
+    loop pay setup and teardown cost even when the screen was mostly idle.
+    Keeping one instance per capture loop matches the lifetime model used by
+    the native Windows client and leaves the GDI fallback available.
+    """
+
+    def __init__(self) -> None:
+        self._mss: Any | None = None
+        self._mss_unavailable = False
+
+    def close(self) -> None:
+        mss_obj = self._mss
+        self._mss = None
+        if mss_obj is not None:
+            try:
+                mss_obj.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "WindowsScreenCapture":
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+    def _capture_rgb(self) -> Image.Image | None:
+        if self._mss_unavailable:
+            return None
+        if self._mss is None:
+            try:
+                import mss  # type: ignore[import-not-found]
+
+                self._mss = mss.mss()
+            except Exception:
+                self._mss_unavailable = True
+                return None
+        try:
+            monitors = self._mss.monitors
+            mon = monitors[1] if len(monitors) > 1 else monitors[0]
+            raw = self._mss.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            # A display switch, lock screen, or driver reset can invalidate an
+            # mss session. Reopen it on the next frame instead of forcing the
+            # whole client to reconnect.
+            self.close()
+            return None
+
+    def capture(self, *, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
+        return _capture_windows_screen(
+            max_edge=max_edge,
+            jpeg_quality=jpeg_quality,
+            seq=seq,
+            capture=self,
+        )
+
+
+def _capture_windows_screen(
+    *,
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    capture: WindowsScreenCapture | None = None,
+) -> ScreenFrame:
+    """Capture the primary Windows display via reusable mss or native GDI."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
-    rgb: Image.Image | None = None
-    try:
-        import mss  # type: ignore[import-not-found]
-
-        with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(mon)
-            rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except Exception:
-        rgb = None
+    rgb: Image.Image | None = capture._capture_rgb() if capture is not None else None
+    if capture is None:
+        with WindowsScreenCapture() as transient:
+            rgb = transient._capture_rgb()
 
     if rgb is None:
         _, _, w, h = get_windows_primary_bounds()
@@ -644,6 +705,13 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
     return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
+
+
+def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
+    """Capture one frame, preserving the original stateless API."""
+    return _capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+
+
 
 
 def map_windows_coords(

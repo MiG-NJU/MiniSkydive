@@ -32,7 +32,7 @@ from PIL import Image
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.actions.windows_executor import (
     WindowsExecutor,
-    capture_windows_screen,
+    WindowsScreenCapture,
     enable_windows_dpi_awareness,
     get_windows_primary_bounds,
     is_windows_admin_or_high_integrity,
@@ -303,6 +303,7 @@ class MiniSkydiveWindowsClient:
         tk_module: Any = None,
         owns_backend: bool = False,
         virtual_cursor: bool = True,
+        control_port: int = 0,
     ) -> None:
         enable_windows_dpi_awareness()
         if tk_module is None:
@@ -314,6 +315,7 @@ class MiniSkydiveWindowsClient:
         self.ws_url = ws_url
         self.max_edge = max_edge
         self.owns_backend = bool(owns_backend)
+        self.control_port = max(0, int(control_port))
         saved_init = _load_saved_win_settings()
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
         self.session_id: str = ""
@@ -322,6 +324,8 @@ class MiniSkydiveWindowsClient:
         self.net_loop: asyncio.AbstractEventLoop | None = None
         self._live_state_event: asyncio.Event | None = None
         self.stop_flag = threading.Event()
+        self._connected = False
+        self._screen_capture = WindowsScreenCapture()
 
         self.live_on = True
         self.task_active = False
@@ -978,6 +982,11 @@ class MiniSkydiveWindowsClient:
                 self._show_ripple(int(payload[0]), int(payload[1]))
             elif kind == "cursor":
                 self._move_virtual_cursor(int(payload[0]), int(payload[1]), str(payload[2]))
+            elif kind == "shutdown":
+                try:
+                    self.root.destroy()
+                except Exception:
+                    self.stop_flag.set()
 
         # Auto-expire on-screen drawings, virtual cursor & captions
         if self._ink_items:
@@ -1066,10 +1075,72 @@ class MiniSkydiveWindowsClient:
         seq = 0
         t0 = time.monotonic()
 
+        async def control_request(row: dict[str, Any]) -> dict[str, Any]:
+            action = str(row.get("action") or "status").strip().lower()
+            if action == "status":
+                return {
+                    "ok": True,
+                    "running": not self.stop_flag.is_set(),
+                    "connected": self._connected,
+                    "status": self.status_label,
+                    "live": bool(self.live_on),
+                    "session": self.session_id,
+                }
+            if self.out_queue is None or not self._connected:
+                return {"ok": False, "error": "MiniSkydive 尚未连接"}
+            if action == "text":
+                text = str(row.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    return {"ok": False, "error": "文本为空或过长"}
+                await self.out_queue.put(("json", {"type": "input.text.append", "data": {"text": text}}))
+                return {"ok": True}
+            if action == "stop":
+                await self.out_queue.put(("json", {"type": "computer.input.nack", "data": {"scope": "user"}}))
+                return {"ok": True}
+            if action == "live.toggle":
+                next_live = not self.live_on
+                await self.out_queue.put(("json", {
+                    "type": "live.start" if next_live else "live.stop",
+                    "id": f"atoll_live_{int(time.time() * 1000)}",
+                    "ts": time.monotonic() - t0,
+                    "data": {},
+                }))
+                return {"ok": True, "live": next_live}
+            if action == "quit":
+                self.stop_flag.set()
+                self.ui_queue.put(("shutdown", None))
+                return {"ok": True}
+            return {"ok": False, "error": "未知控制命令"}
+
+        async def control_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                row = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(row, dict):
+                    row = {}
+                writer.write((json.dumps(await control_request(row), ensure_ascii=False) + "\n").encode("utf-8"))
+                await writer.drain()
+            except Exception as exc:
+                writer.write((json.dumps({"ok": False, "error": str(exc)[:120]}, ensure_ascii=False) + "\n").encode("utf-8"))
+                try:
+                    await writer.drain()
+                except Exception:
+                    pass
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        if self.control_port:
+            await asyncio.start_server(control_client, "127.0.0.1", self.control_port)
+
         while not self.stop_flag.is_set():
             try:
                 await asyncio.to_thread(self._hydrate_saved_settings_to_backend)
                 async with websockets.connect(self.ws_url, max_size=24 * 1024 * 1024) as ws:
+                    self._connected = True
                     self.ui_queue.put(("status", "Listening" if self.live_on else "Paused"))
                     await ws.send(json.dumps({
                         "type": "session.create",
@@ -1128,7 +1199,7 @@ class MiniSkydiveWindowsClient:
                             await asyncio.sleep(0.24)
                             try:
                                 frame = await asyncio.to_thread(
-                                    capture_windows_screen,
+                                    self._screen_capture.capture,
                                     max_edge=self.max_edge,
                                     jpeg_quality=58,
                                     seq=seq + 1,
@@ -1291,7 +1362,7 @@ class MiniSkydiveWindowsClient:
                                 try:
                                     seq += 1
                                     fresh = await asyncio.to_thread(
-                                        capture_windows_screen,
+                                        self._screen_capture.capture,
                                         max_edge=self.max_edge,
                                         jpeg_quality=58,
                                         seq=seq,
@@ -1338,10 +1409,12 @@ class MiniSkydiveWindowsClient:
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        self._connected = False
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except Exception:
+                self._connected = False
                 self.ui_queue.put(("status", "Offline"))
                 await asyncio.sleep(1.5)
 
@@ -1351,6 +1424,7 @@ class MiniSkydiveWindowsClient:
         self.root.after(40, self._ui_tick)
         self.root.mainloop()
         self.stop_flag.set()
+        self._screen_capture.close()
 
 
 class _HeadlessTkStub:
@@ -1438,14 +1512,17 @@ def main() -> None:
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true", help="Shut down launcher-spawned local backend on Quit if no other sessions are active")
+    ap.add_argument("--headless", action="store_true", help="Run the Windows session without creating a floating companion window")
+    ap.add_argument("--control-port", type=int, default=0, help="Listen for local JSON control requests from an embedding host")
     args = ap.parse_args()
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
-    tk_mod, _ = _load_tk_or_fallback(http_console)
+    tk_mod = _HeadlessTkStub if args.headless else _load_tk_or_fallback(http_console)[0]
     MiniSkydiveWindowsClient(
         args.url,
         max_edge=args.max_edge,
         tk_module=tk_mod,
         owns_backend=bool(args.owns_backend),
+        control_port=int(args.control_port),
     ).run()
 
 
