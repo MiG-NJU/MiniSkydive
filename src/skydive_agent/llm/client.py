@@ -37,6 +37,185 @@ def _ensure_loopback_no_proxy() -> None:
             os.environ[key] = ",".join(items)
 
 
+_RESPONSES_DIALECTS = ("openai_responses", "openai-responses", "responses")
+
+_RESPONSES_COMPUTER_NOTE = (
+    "\n\n[Responses API computer tool]\n"
+    "This session also exposes OpenAI's Responses `computer` tool. You may call it for pure GUI actions "
+    "(click / double_click / drag / move / scroll / keypress / type / wait); its action coordinates use the "
+    "SAME screenshot pixel coordinates (X, Y) as the command lines above and are executed exactly like the "
+    "equivalent commands. Keep emitting plain-text command lines for `say`, `done`, `escalate`, `noop`, "
+    "overlay ink (`pen` / `marker` / `circle` / `ellipse` / `label` / `caption` / `clear`), `open_app`, "
+    "`open_url`, `stroke` and `wait`.\n"
+)
+
+
+def _is_responses_dialect(dialect: str | None) -> bool:
+    return (dialect or "").strip().lower() in _RESPONSES_DIALECTS
+
+
+def _responses_input_from_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Convert OpenAI chat-completions messages -> Responses API `(instructions, input items)`."""
+    instructions_parts: list[str] = []
+    items: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").lower()
+        content = msg.get("content")
+        if role in ("system", "developer"):
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            else:
+                text = str(content or "")
+            if text.strip():
+                instructions_parts.append(text)
+            continue
+        if role == "assistant":
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            else:
+                text = str(content or "")
+            items.append({"role": "assistant", "content": text})
+            continue
+        if isinstance(content, str):
+            items.append({"role": "user", "content": [{"type": "input_text", "text": content}]})
+            continue
+        parts: list[dict[str, Any]] = []
+        for p in content or []:
+            if not isinstance(p, dict):
+                continue
+            ptype = p.get("type")
+            if ptype in ("text", "input_text"):
+                text = p.get("text")
+                if isinstance(text, str) and text:
+                    parts.append({"type": "input_text", "text": text})
+            elif ptype in ("image_url", "input_image"):
+                iu = p.get("image_url")
+                url = iu.get("url") if isinstance(iu, dict) else iu
+                if isinstance(url, str) and url:
+                    parts.append({"type": "input_image", "image_url": url})
+        if parts:
+            items.append({"role": "user", "content": parts})
+    return "\n\n".join(instructions_parts), items
+
+
+def _computer_actions_to_command_lines(actions: Any) -> list[str]:
+    """Translate OpenAI Responses `computer_call.actions[]` into MiniSkydive text command lines."""
+    lines: list[str] = []
+    if not isinstance(actions, list):
+        return lines
+
+    def _xy(obj: dict[str, Any]) -> tuple[int, int] | None:
+        try:
+            return int(round(float(obj.get("x")))), int(round(float(obj.get("y"))))
+        except (TypeError, ValueError):
+            return None
+
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        atype = str(act.get("type") or "").lower()
+        if atype == "click":
+            xy = _xy(act)
+            if xy is None:
+                continue
+            btn = str(act.get("button") or "left").lower()
+            lines.append(f"click {xy[0]} {xy[1]} {btn}" if btn in ("right", "middle") else f"click {xy[0]} {xy[1]}")
+        elif atype == "double_click":
+            xy = _xy(act)
+            if xy is not None:
+                lines.append(f"double_click {xy[0]} {xy[1]}")
+        elif atype == "move":
+            xy = _xy(act)
+            if xy is not None:
+                lines.append(f"move {xy[0]} {xy[1]}")
+        elif atype == "drag":
+            pts: list[tuple[int, int]] = []
+            for p in act.get("path") or []:
+                if isinstance(p, dict) and (xy := _xy(p)) is not None:
+                    pts.append(xy)
+                elif isinstance(p, (list, tuple)) and len(p) >= 2:
+                    try:
+                        pts.append((int(round(float(p[0]))), int(round(float(p[1])))))
+                    except (TypeError, ValueError):
+                        pass
+            if len(pts) >= 2:
+                lines.append(f"drag {pts[0][0]} {pts[0][1]} {pts[-1][0]} {pts[-1][1]}")
+        elif atype == "scroll":
+            xy = _xy(act)
+            if xy is None:
+                continue
+            try:
+                sx = int(round(float(act.get("scroll_x") or 0)))
+                sy = int(round(float(act.get("scroll_y") or 0)))
+            except (TypeError, ValueError):
+                continue
+            lines.append(f"scroll {xy[0]} {xy[1]} {sx} {sy}")
+        elif atype == "type":
+            text = act.get("text")
+            if isinstance(text, str) and text:
+                lines.append("type " + json.dumps(text, ensure_ascii=False))
+        elif atype == "keypress":
+            keys = [str(k).strip().lower() for k in (act.get("keys") or []) if str(k).strip()]
+            if len(keys) == 1:
+                lines.append(f"press {keys[0]}")
+            elif len(keys) > 1:
+                lines.append("hotkey " + "+".join(keys))
+        elif atype == "wait":
+            lines.append("wait 500")
+        elif atype == "screenshot":
+            lines.append("noop")
+    return lines
+
+
+def _normalize_responses_usage(usage: Any) -> dict[str, Any]:
+    """Map Responses API usage -> chat-completions-style keys used by memory.record_usage()."""
+    if not isinstance(usage, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(usage.get("input_tokens"), int):
+        out["prompt_tokens"] = usage["input_tokens"]
+    if isinstance(usage.get("output_tokens"), int):
+        out["completion_tokens"] = usage["output_tokens"]
+    if isinstance(usage.get("total_tokens"), int):
+        out["total_tokens"] = usage["total_tokens"]
+    itd = usage.get("input_tokens_details")
+    if isinstance(itd, dict) and isinstance(itd.get("cached_tokens"), int):
+        out["prompt_tokens_details"] = {"cached_tokens": itd["cached_tokens"]}
+    otd = usage.get("output_tokens_details")
+    if isinstance(otd, dict):
+        out["completion_tokens_details"] = {"reasoning_tokens": otd.get("reasoning_tokens", 0)}
+    return out
+
+
+def _extract_responses_output(output: Any) -> tuple[str, str]:
+    """Extract `(answer_text, reasoning_text)` from a Responses API `output` array."""
+    texts: list[str] = []
+    reasoning_parts: list[str] = []
+    if not isinstance(output, list):
+        return "", ""
+    for item in output:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            for c in item.get("content") or []:
+                if isinstance(c, dict) and c.get("type") in ("output_text", "text") and isinstance(c.get("text"), str):
+                    texts.append(c["text"])
+        elif itype == "reasoning":
+            for s in item.get("summary") or []:
+                if isinstance(s, dict) and isinstance(s.get("text"), str):
+                    reasoning_parts.append(s["text"])
+                elif isinstance(s, str):
+                    reasoning_parts.append(s)
+    return "".join(texts), "\n".join(reasoning_parts)
+
+
 @dataclass
 class LLMCallResult:
     content: str
@@ -116,6 +295,10 @@ class UnifiedDualModeLLM:
         return b[:-3] if b.endswith("/v1") else b
 
     async def _ensure_dedup_probe(self) -> bool:
+        if self._is_responses():
+            self._dedup_checked = True
+            self._dedup_enabled = False
+            return False
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
@@ -178,18 +361,62 @@ class UnifiedDualModeLLM:
 
     def _endpoint(self) -> str:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+        if _is_responses_dialect(self.cfg.dialect):
+            return base if base.endswith("/responses") else f"{base}/responses"
         return f"{base}/chat/completions"
+
+    def _is_responses(self) -> bool:
+        return _is_responses_dialect(self.cfg.dialect)
 
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
+        if _is_responses_dialect(d):
+            return False
         if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
             return False
         if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
             return False
         return True
 
+    def _build_responses_payload(self, messages: list[dict[str, Any]], *, fast: bool) -> dict[str, Any]:
+        """Build an OpenAI Responses API (`/v1/responses`) request body.
+
+        Fast mode exposes the native `computer` tool so computer-use models (e.g. gpt-6.1-sol/terra)
+        can return structured `computer_call.actions[]`; those actions are translated back into the
+        existing line-command stream. Reflection mode asks for a JSON object with low reasoning effort.
+        """
+        instructions, input_items = _responses_input_from_messages(messages)
+        if fast and instructions and _RESPONSES_COMPUTER_NOTE.strip() not in instructions:
+            instructions = instructions + _RESPONSES_COMPUTER_NOTE
+        payload: dict[str, Any] = {
+            "model": self.cfg.model,
+            "input": input_items,
+        }
+        if instructions:
+            payload["instructions"] = instructions
+        if fast:
+            payload.update(
+                {
+                    "stream": True,
+                    "max_output_tokens": self.cfg.action_max_tokens,
+                    "tools": [{"type": "computer"}],
+                }
+            )
+        else:
+            payload.update(
+                {
+                    "stream": False,
+                    "max_output_tokens": self.cfg.reflect_max_tokens,
+                    "text": {"format": {"type": "json_object"}},
+                    "reasoning": {"effort": self.cfg.reflect_reasoning_effort or "low"},
+                }
+            )
+        return payload
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._is_responses():
+            return self._build_responses_payload(messages, fast=True)
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -206,6 +433,8 @@ class UnifiedDualModeLLM:
         return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._is_responses():
+            return self._build_responses_payload(messages, fast=False)
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -226,7 +455,68 @@ class UnifiedDualModeLLM:
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 
+    async def _stream_responses_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Stream one OpenAI Responses API call; yields text deltas AND converted computer_call action lines."""
+        self._dedup_checked = True
+        self._dedup_enabled = False
+        self.last_usage = {}
+        self.last_ttft_ms = None
+        t0 = time.perf_counter()
+        for attempt in range(3):
+            yielded_any = False
+            payload = self.build_fast_action_payload(messages)
+            try:
+                async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
+                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                        continue
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        etype = ev.get("type")
+                        if etype in ("error", "response.failed"):
+                            raise RuntimeError("Fast action LLM stream error")
+                        if etype == "response.output_text.delta":
+                            delta = ev.get("delta")
+                            if isinstance(delta, str) and delta:
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                yielded_any = True
+                                yield delta
+                        elif etype == "response.output_item.done":
+                            item = ev.get("item")
+                            if isinstance(item, dict) and item.get("type") == "computer_call":
+                                for cmd_line in _computer_actions_to_command_lines(item.get("actions")):
+                                    if self.last_ttft_ms is None:
+                                        self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                    yielded_any = True
+                                    yield cmd_line + "\n"
+                        elif etype == "response.completed":
+                            resp_obj = ev.get("response")
+                            if isinstance(resp_obj, dict):
+                                self.last_usage = _normalize_responses_usage(resp_obj.get("usage"))
+                    break
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                if not yielded_any and self._activate_fallback(type(exc).__name__):
+                    continue
+                raise
+
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        if self._is_responses():
+            async for chunk in self._stream_responses_fast_action(messages):
+                yield chunk
+            return
         await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
@@ -287,7 +577,65 @@ class UnifiedDualModeLLM:
                     continue
                 raise
 
+    async def _reflect_responses_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        """Non-streaming Responses API reflective call returning the JSON completion as LLMCallResult."""
+        self._dedup_checked = True
+        self._dedup_enabled = False
+        t0 = time.perf_counter()
+        resp: httpx.Response | None = None
+        for attempt in range(3):
+            payload = self.build_low_reflect_payload(messages)
+            try:
+                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                if self._activate_fallback(type(exc).__name__):
+                    continue
+                raise
+            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                continue
+            break
+        assert resp is not None
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        usage = _normalize_responses_usage(data.get("usage"))
+        self.last_usage = usage
+        content, reasoning = _extract_responses_output(data.get("output"))
+        content = content.strip()
+        reasoning = reasoning.strip()
+        if not content:
+            # Reasoning may have consumed the whole budget; ask again for plain strict JSON.
+            rescue_msgs = list(messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
+                        "Output ONLY the final valid JSON object with exact keys: "
+                        "task_completed, should_continue, next_action_plan."
+                    ),
+                }
+            ]
+            rescue_payload = self.build_low_reflect_payload(rescue_msgs)
+            r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
+            if r2.status_code < 400:
+                d2 = r2.json()
+                c2, r2_txt = _extract_responses_output(d2.get("output"))
+                content = c2.strip()
+                if not reasoning:
+                    reasoning = r2_txt.strip()
+                self.last_usage = _normalize_responses_usage(d2.get("usage")) or usage
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return LLMCallResult(
+            content=content,
+            reasoning_content=reasoning,
+            elapsed_ms=elapsed_ms,
+            usage=self.last_usage,
+        )
+
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        if self._is_responses():
+            return await self._reflect_responses_low_thinking(messages)
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -370,6 +718,15 @@ class UnifiedDualModeLLM:
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
             req_msgs.append({"role": "user", "content": "[PREFILL]"})
+        if self._is_responses():
+            payload = self.build_fast_action_payload(req_msgs)
+            payload["stream"] = False
+            payload["max_output_tokens"] = 1
+            t0 = time.perf_counter()
+            resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Prefill HTTP {resp.status_code}: {resp.text[:200]}")
+            return (time.perf_counter() - t0) * 1000.0
         req_msgs, newly_sent = self._compress_images(req_msgs)
 
         async def _send(payload: dict[str, Any]) -> None:
