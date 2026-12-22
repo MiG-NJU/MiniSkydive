@@ -7,8 +7,12 @@ catastrophic destructive commands and bounding execution time & output size.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import shutil
+import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +86,43 @@ def check_bash_safety(command: str) -> str | None:
     return None
 
 
+def _windows_bash_candidates() -> list[str]:
+    """Candidate Git Bash locations on Windows (PATH first, then default install dirs)."""
+    candidates: list[str] = []
+    which = shutil.which("bash")
+    if which:
+        candidates.append(which)
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_key)
+        if base:
+            candidates.append(os.path.join(base, "Git", "bin", "bash.exe"))
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(os.path.join(local, "Programs", "Git", "bin", "bash.exe"))
+    return candidates
+
+
+def find_windows_bash(candidates: Iterable[str] | None = None) -> str | None:
+    """Return Git Bash's ``bash.exe`` on Windows, or None when only ``cmd.exe`` is available.
+
+    ``asyncio.create_subprocess_shell`` runs ``cmd.exe`` on Windows, which has no POSIX
+    heredocs / ``wc`` / ``ls``. When Git Bash is installed we prefer it so the slow model's
+    ``run_bash`` commands work like on macOS/Linux. The Microsoft Store ``WindowsApps``
+    ``bash.exe`` is the WSL launcher stub, not a drop-in shell, so it is skipped.
+    """
+    if sys.platform != "win32":
+        return None
+    for path in (candidates if candidates is not None else _windows_bash_candidates()):
+        if path and os.path.isfile(path) and "windowsapps" not in path.replace("\\", "/").lower():
+            return path
+    return None
+
+
+def uses_posix_shell() -> bool:
+    """True when ``run_safe_bash`` executes commands through a POSIX shell (sh/bash)."""
+    return sys.platform != "win32" or find_windows_bash() is not None
+
+
 async def run_safe_bash(
     command: str,
     *,
@@ -103,12 +144,23 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
-    proc = await asyncio.create_subprocess_shell(
-        command,
-        cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    bash = find_windows_bash()
+    if bash:
+        proc = await asyncio.create_subprocess_exec(
+            bash,
+            "-c",
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    else:
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
     try:
         raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
         elapsed = (time.perf_counter() - t0) * 1000.0

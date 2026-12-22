@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +12,12 @@ from typing import Any, AsyncIterator
 import pytest
 from PIL import Image
 
-from skydive_agent.actions.bash_tool import parse_bash_directive, run_safe_bash
+from skydive_agent.actions.bash_tool import (
+    find_windows_bash,
+    parse_bash_directive,
+    run_safe_bash,
+    uses_posix_shell,
+)
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig
@@ -119,13 +123,38 @@ def test_run_safe_bash_blocks_dangerous_commands(tmp_path: Path) -> None:
     assert parsed_cmd is not None and "return a + b" in parsed_cmd and parsed_cmd.endswith("EOF")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="heredoc needs a POSIX shell; run_safe_bash uses cmd.exe on Windows")
+@pytest.mark.skipif(not uses_posix_shell(), reason="no POSIX shell available (Windows without Git Bash falls back to cmd.exe)")
 def test_run_safe_bash_executes_heredoc(tmp_path: Path) -> None:
     heredoc_plan = "run_bash cat <<'EOF' > sample.py\ndef add(a, b):\n    return a + b\nEOF"
     parsed_cmd = parse_bash_directive(heredoc_plan)
     assert parsed_cmd is not None
     hd = asyncio.run(run_safe_bash(parsed_cmd, cwd=tmp_path))
     assert hd.exit_code == 0 and "return a + b" in (tmp_path / "sample.py").read_text(encoding="utf-8")
+
+
+def test_find_windows_bash_skips_wsl_stub(monkeypatch, tmp_path: Path) -> None:
+    from skydive_agent.actions import bash_tool
+
+    stub = tmp_path / "WindowsApps" / "bash.exe"
+    stub.parent.mkdir()
+    stub.write_text("", encoding="utf-8")
+    git_bash = tmp_path / "Git" / "bin" / "bash.exe"
+    git_bash.parent.mkdir(parents=True)
+    git_bash.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(bash_tool.sys, "platform", "win32")
+    assert find_windows_bash([str(stub)]) is None
+    assert find_windows_bash([str(tmp_path / "missing" / "bash.exe")]) is None
+    assert find_windows_bash([str(stub), str(git_bash)]) == str(git_bash)
+
+
+def test_find_windows_bash_returns_none_off_windows(monkeypatch, tmp_path: Path) -> None:
+    from skydive_agent.actions import bash_tool
+
+    fake = tmp_path / "bash.exe"
+    fake.write_text("", encoding="utf-8")
+    monkeypatch.setattr(bash_tool.sys, "platform", "linux")
+    assert find_windows_bash([str(fake)]) is None
 
 
 class _RecallAndBashSlowLLM:
@@ -152,7 +181,7 @@ class _RecallAndBashSlowLLM:
                 content='{"task_completed": false, "should_continue": true, "next_action_plan": "recall_history last 10m"}'
             )
         if n == 2:
-            inspect_cmd = "type history.txt events.jsonl" if sys.platform == "win32" else "wc -l history.txt events.jsonl"
+            inspect_cmd = "wc -l history.txt events.jsonl" if uses_posix_shell() else "type history.txt events.jsonl"
             return LLMCallResult(
                 content=json.dumps({
                     "task_completed": False,
@@ -241,7 +270,7 @@ def test_fast_escalate_hands_project_inspection_directly_to_slow_bash(tmp_path: 
         async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
             self.slow_n += 1
             if self.slow_n == 1:
-                list_cmd = f'dir "{tmp_path}"' if sys.platform == "win32" else f"ls {tmp_path}"
+                list_cmd = f'ls "{tmp_path}"' if uses_posix_shell() else f'dir "{tmp_path}"'
                 return LLMCallResult(
                     content=json.dumps({
                         "task_completed": False,
