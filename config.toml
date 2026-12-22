@@ -62,6 +62,9 @@ coord_space = "pixel"
 dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
+# Recheck repeated left clicks against a fresh frame (0 ms disables the check)
+repeat_click_window_ms = 500
+repeat_click_radius_px = 6
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)
 proactive_screen_watch = true
