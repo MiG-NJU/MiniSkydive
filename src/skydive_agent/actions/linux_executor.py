@@ -1,8 +1,9 @@
 """Native Linux (X11 / Wayland / Xvfb) executor (`LinuxExecutor`) and screen capture.
 
 Works out-of-the-box across Ubuntu, Debian, Fedora, Arch, and Xvfb virtual displays:
-  - Screen capture fallback chain: `mss` (XShm) -> `PIL.ImageGrab` -> `grim` (Wayland) ->
-    `gnome-screenshot` / `spectacle` -> `scrot` -> ImageMagick `import -window root`
+  - Screen capture fallback chain: XDG portal `ScreenCast` (GNOME Wayland, no capture sound) ->
+    `mss` (XShm) -> `PIL.ImageGrab` -> `grim` (Wayland) -> `gnome-screenshot` / `spectacle` ->
+    `scrot` -> ImageMagick `import -window root`
   - Input injection: `xdotool` (X11) / `ydotool` + `wtype` (Wayland) / `ctypes` `libX11+libXtst` fallback
   - Cross-platform shortcut normalization (`cmd+c` -> `ctrl+c`, `cmd+l` -> `ctrl+l` on Linux)
   - Full CJK / Unicode text entry (`wtype` / `xdotool type` / `wl-copy` & `xclip` clipboard fallback)
@@ -249,6 +250,17 @@ def capture_linux_screen(
     seq: int = 0,
 ) -> ScreenFrame:
     """Capture primary Linux desktop screen across X11, Wayland, and Xvfb."""
+    # 0. GNOME Wayland: reuse one long-lived XDG portal ScreenCast stream. Every one-shot
+    #    screenshot tool (gnome-screenshot, Pillow's ImageGrab fallback, grim, scrot) makes
+    #    GNOME Shell play the `screen-capture` event sound, which a capture loop repeats forever.
+    if detect_linux_session_type() == "wayland":
+        from .portal_screencast import PortalUnavailable, capture_screen_via_portal
+
+        try:
+            return capture_screen_via_portal(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        except PortalUnavailable:
+            pass
+
     # 1. Fast XShm capture via `mss` if installed (works on X11 & XWayland & Xvfb)
     if os.environ.get("DISPLAY") and detect_linux_session_type() != "wayland":
         try:
@@ -329,12 +341,21 @@ def check_linux_permissions() -> dict[str, Any]:
     except Exception:
         pass
 
+    portal_reason = None
+    if session_type == "wayland":
+        from .portal_screencast import portal_unavailable_reason
+
+        portal_reason = portal_unavailable_reason()
     capture_tool = (
-        "mss"
-        if has_mss
-        else next(
-            (t for t in ("grim", "scrot", "gnome-screenshot", "spectacle", "import") if shutil.which(t)),
-            "pil_imagegrab",
+        "portal_screencast"
+        if portal_reason is None
+        else (
+            "mss"
+            if has_mss
+            else next(
+                (t for t in ("grim", "scrot", "gnome-screenshot", "spectacle", "import") if shutil.which(t)),
+                "pil_imagegrab",
+            )
         )
     )
     input_backend = (
@@ -348,6 +369,7 @@ def check_linux_permissions() -> dict[str, Any]:
         "display": os.environ.get("DISPLAY", ""),
         "wayland_display": os.environ.get("WAYLAND_DISPLAY", ""),
         "capture_backend": capture_tool,
+        "portal_capture_unavailable_reason": portal_reason,
         "input_backend": input_backend,
         "screen_recording": session_type in ("x11", "wayland") and (has_mss or capture_tool != "none"),
         "accessibility": input_backend != "none" or has_wtype,
