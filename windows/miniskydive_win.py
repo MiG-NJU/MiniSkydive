@@ -690,6 +690,13 @@ class MiniSkydiveWindowsClient:
                 if cur_m in _known_default_models:
                     mod_e.delete(0, "end")
                     mod_e.insert(0, "gemini-2.0-flash-live-001")
+            elif sel == "openai_responses":
+                if cur_u in _known_default_urls:
+                    url_e.delete(0, "end")
+                    url_e.insert(0, "https://api.openai.com/v1")
+                if cur_m in _known_default_models:
+                    mod_e.delete(0, "end")
+                    mod_e.insert(0, "gpt-6.1-terra")
             else:
                 if cur_u in _known_default_urls:
                     url_e.delete(0, "end")
@@ -698,6 +705,7 @@ class MiniSkydiveWindowsClient:
         tk.Radiobutton(dial_row, text="HTTP VLM", variable=dialect_var, value="deepseek", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
         tk.Radiobutton(dial_row, text="OpenAI Realtime", variable=dialect_var, value="openai_realtime", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=sp(10))
         tk.Radiobutton(dial_row, text="Gemini Live", variable=dialect_var, value="gemini_live", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
+        tk.Radiobutton(dial_row, text="OpenAI Responses", variable=dialect_var, value="openai_responses", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=sp(10))
 
         url_e = add_field("Vision LLM Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
         mod_e = add_field("Vision / Realtime Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))

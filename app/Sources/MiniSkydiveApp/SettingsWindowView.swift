@@ -66,11 +66,12 @@ struct SettingsWindowView: View {
                     Text("HTTP VLM").tag("deepseek")
                     Text("OpenAI Realtime").tag("openai_realtime")
                     Text("Gemini Live").tag("gemini_live")
+                    Text("OpenAI Responses").tag("openai_responses")
                 }
                 .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                TextField(vm.llmDialect == "deepseek" || vm.llmDialect == "openai_responses" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                TextField(vm.llmDialect == "deepseek" || vm.llmDialect == "openai_responses" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
