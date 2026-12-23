@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -74,7 +75,7 @@ def build(uv: Path, models: Path) -> None:
             "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
             "默认启用本地唤醒，悬浮球亮绿点时麦克风正在本地待机。说“你好，奶龙”或点球展开语音条，可连续说指令。\n"
             "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
-            "右键打开中文面板，点击设置配置模型和唤醒词。检查更新可前往 GitHub 下载新版。\n"
+            "右键打开中文面板，点击设置配置模型和唤醒词。点击检查更新、下载更新，再点安装并重启。\n"
             "语音识别模型已内置。复杂任务可能向所选模型服务发送屏幕内容，可能产生费用。\n"
             "API 密钥保存在当前用户的本机设置中。更多说明请查看 docs/windows.zh-CN.md。",
             encoding="utf-8-sig",
@@ -91,6 +92,8 @@ def build(uv: Path, models: Path) -> None:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as bundle:
             for path in sorted(pkg.rglob("*")):
                 if path.is_file():
+                    if re.search(rb"sk-[0-9a-fA-F]{32}", path.read_bytes()):
+                        raise ValueError(f"Possible API key in package: {path.name}")
                     bundle.write(path, path.relative_to(stage))
         copy(archive, launcher / "cmd/installer/payload.zip")
         compile_go(installer, "./cmd/installer")

@@ -217,7 +217,8 @@ class Companion:
         mirror=None,
         version="",
         check_updates=None,
-        open_release=None,
+        download_update=None,
+        install_update=None,
     ):
         import tkinter as tk
         import tkinter.font as tkfont
@@ -227,7 +228,9 @@ class Companion:
         self.mute = mute
         self.standby = False
         self.restart, self.mirror = restart, mirror
-        self.version, self.update_callback, self.open_release = version, check_updates, open_release
+        self.version, self.update_callback = version, check_updates
+        self.download_update, self.install_update = download_update, install_update
+        self.downloaded = None
         self.checking = False
         self.update_status, self.new_version = "", None
         self.page = "模型"
@@ -363,6 +366,21 @@ class Companion:
         self.layout("设置")
         if not self.new_version:
             self.check_updates()
+
+    def start_update(self):
+        if self.checking or not self.new_version or self.preview:
+            return
+        if self.downloaded:
+            if self.install_update:
+                self.install_update(self.downloaded)
+            else:
+                import os
+                os.startfile(self.downloaded[0].parent)
+            return
+        self.checking = True
+        self.update_status = "正在连接…"
+        self.draw()
+        self.download_update(self.new_version)
 
     def open_mic(self):
         if self.live:
@@ -519,10 +537,22 @@ class Companion:
         self.draw()
 
     def receive(self, kind, value):
+        if kind == "update_progress":
+            self.update_status = value
+            if self.tab == "设置" and self.page == "通用":
+                self.draw()
+            return
+        if kind == "update_download":
+            self.checking = False
+            self.update_status, self.downloaded = value
+            self.draw()
+            return
         if kind == "update_result":
             self.checking = False
             self.update_status, tag = value
             if tag or self.update_status == "已是最新版本":
+                if tag != self.new_version:
+                    self.downloaded = None
                 self.new_version = tag
             self.draw()
             return
@@ -917,9 +947,15 @@ class Companion:
             else:
                 self.text(20, 206, "启动时检查更新", WHITE, 13)
                 self.options(191, "auto_update_check", [("1", "开启"), ("0", "关闭")], 150, 200)
-                self.text(20, 244, f"v{self.version}  {self.update_status}", MUTED, 12, limit=211)
+                status = self.update_status if self.new_version else f"v{self.version}  {self.update_status}"
+                self.text(20, 244, status, MUTED, 12, limit=208)
                 if self.new_version:
-                    self.button(232, 229, 118, 30, "前往下载", self.open_release, BG, AQUA)
+                    title = "安装并重启" if self.install_update else "打开下载目录"
+                    if self.checking:
+                        self.text(291, 244, self.new_version, AQUA, 13, True, "center")
+                    else:
+                        self.button(232, 229, 118, 30, title if self.downloaded else "下载更新",
+                                    self.start_update, BG, AQUA)
                 else:
                     self.button(232, 229, 118, 30, "检查更新", self.check_updates, AQUA)
                 self.button(18, 273, 158, 34, "打开网页控制台", self.mirror, LILAC)

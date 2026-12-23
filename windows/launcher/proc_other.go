@@ -4,6 +4,10 @@ package launcher
 
 import "os/exec"
 
+func LogInUse(string) bool { return false }
+
+func InstallDialog(string, bool) bool { return false }
+
 func ConfigureBackgroundProcess(_ *exec.Cmd) {}
 
 func TerminateProcessTree(cmd *exec.Cmd) {

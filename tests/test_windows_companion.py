@@ -93,7 +93,8 @@ def test_panel_submit_after_disconnect_and_restore_settings(tk_host):
         muted = []
         view = Companion(root, send=send, stop=lambda: None, close=root.destroy, settings=settings.append,
                          mute=lambda: muted.append(True),
-                         check_updates=lambda: updates.append("check"), open_release=lambda: updates.append("open"),
+                         check_updates=lambda: updates.append("check"), download_update=updates.append,
+                         install_update=updates.append,
                          version="0.3.0")
         view.receive("connected", True)
         view.open_panel()
@@ -109,6 +110,16 @@ def test_panel_submit_after_disconnect_and_restore_settings(tk_host):
         assert updates == ["check"] and view.page == "通用"
         view.receive("update_result", ("发现新版 v0.4.0", "v0.4.0"))
         assert view.new_version == "v0.4.0" and not view.checking
+        update_button = SimpleNamespace(x=view.p(291), y=view.p(244))
+        view.hit(update_button)()
+        view.start_update()
+        assert updates == ["check", "v0.4.0"]
+        view.receive("update_progress", "下载中 50%")
+        assert view.checking
+        view.receive("update_download", ("已校验", ("test.exe", "digest")))
+        assert len(updates) == 2
+        view.hit(update_button)()
+        assert updates[-1] == ("test.exe", "digest")
         view.choose("auto_update_check", "0")
         view.choose("page", "语音与控制")
         assert view.vars["wake_word"].get() == "1" and view.wake_supported()

@@ -12,12 +12,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import http.client
 import io
 import json
 import os
 import queue
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -42,9 +44,10 @@ from skydive_agent.actions.windows_executor import (
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
 from skydive_agent import __version__
-from skydive_agent.windows_updates import check_release, RELEASES
+from skydive_agent.windows_updates import check_release, download_setup, verified
 
 MEDIA_HEADER = struct.Struct(">BdI")
+APP_ROOT = Path(__file__).resolve().parents[1]
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
@@ -379,7 +382,8 @@ class MiniSkydiveWindowsClient:
                 mute=self._mute_mic,
                 mirror=lambda: webbrowser.open(self._http_base() + "/console"),
                 check_updates=self._check_updates, version=__version__,
-                open_release=lambda: webbrowser.open(RELEASES + "/latest"),
+                download_update=self._download_update,
+                install_update=self._install_update if self._can_update_in_place() else None,
                 restart=None if is_windows_admin_or_high_integrity() else self._restart_admin,
             )
             self.entry = self.panel.entry
@@ -731,14 +735,70 @@ class MiniSkydiveWindowsClient:
 
     def _check_updates(self) -> None:
         def worker() -> None:
-            try:
-                tag = check_release()
-                status = f"发现新版 {tag}" if tag else "已是最新版本"
-            except (OSError, ValueError, TimeoutError):
-                tag, status = None, "检查失败，请稍后重试"
+            for attempt in range(3):
+                try:
+                    tag = check_release()
+                    status = f"发现新版 {tag}" if tag else "已是最新版本"
+                    break
+                except (OSError, ValueError, http.client.HTTPException):
+                    tag, status = None, "检查失败，请稍后重试"
+                    if attempt < 2:
+                        time.sleep(1)
             self.ui_queue.put(("update_result", (status, tag)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _can_update_in_place(self) -> bool:
+        return (not is_windows_admin_or_high_integrity() and not (APP_ROOT / ".git").exists()
+                and (APP_ROOT / "MiniSkydive.exe").is_file() and (APP_ROOT / "runtime/uv.exe").is_file()
+                and urlsplit(self.ws_url).hostname == "127.0.0.1")
+
+    def _download_update(self, tag: str) -> None:
+        def worker():
+            try:
+                result = download_setup(tag, _win_settings_path().parent / "updates",
+                                        lambda text: self.ui_queue.put(("update_progress", text)))
+                status = f"{tag} 已校验"
+            except ValueError:
+                result, status = None, "校验失败，请重新下载"
+            except (OSError, http.client.HTTPException):
+                result, status = None, "下载失败，请检查网络和磁盘"
+            self.ui_queue.put(("update_download", (status, result)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_update(self, package: tuple[Path, str]) -> None:
+        if self.panel.chat.active or self.panel.saving:
+            self.panel.receive("update_download", ("请先完成任务或保存设置", package))
+            return
+        if not self.owns_backend or not self.session_id or not self.panel.ready:
+            self.panel.receive("update_download", ("请从主实例更新并关闭其他连接", package))
+            return
+        path, digest = package
+        try:
+            if not self._can_update_in_place() or not verified(path, digest):
+                self.panel.receive("update_download", ("文件已变更，请重新下载", None))
+                return
+            port = urlsplit(self.ws_url).port
+            proc = subprocess.Popen(
+                [str(path), "--update-dir", str(APP_ROOT), "--port", str(port)],
+                cwd=path.parent, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except (OSError, ValueError):
+            self.panel.receive("update_download", ("安装程序无法启动，请重试", package))
+            return
+        # The installer must receive an explicit go-ahead. Closing the pipe aborts it.
+        try:
+            with proc.stdin as pipe:
+                if not self._request_owned_backend_shutdown():
+                    self.panel.receive("update_download", ("请先关闭其他实例或会话", package))
+                    return
+                pipe.write(b"install\n")
+        except OSError:
+            self.panel.receive("update_download", ("安装启动失败，请重启后重试", package))
+            return
+        self.owns_backend = False
+        self._quit_app()
 
     def _read_panel_settings(self) -> None:
         try:
@@ -1224,7 +1284,8 @@ class MiniSkydiveWindowsClient:
                 self.wake_word = bool(payload)
                 if changed and not self.live_on:
                     self._mute_mic(standby=self.wake_word)
-            elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing", "saved", "config", "level", "update_result"):
+            elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing",
+                                         "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 self.panel.receive(kind, payload)
             elif kind == "status":
                 self._apply_status_badge(str(payload))

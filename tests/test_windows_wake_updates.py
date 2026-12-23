@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import queue
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 import urllib.error
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from skydive_agent import windows_updates as updates
@@ -170,3 +172,76 @@ def test_update_rate_limit_and_untrusted_redirect(monkeypatch):
         check("https://invalid.example/tag/v9.0.0")
     with pytest.raises(ValueError):
         check(updates.RELEASES + "/tag/v9.0.0-beta")
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_setup_download_and_integrity(monkeypatch, tmp_path, corrupt):
+    data = b"example installer"
+    digest = hashlib.sha256(data).hexdigest()
+    sums = f"{digest}  {updates.SETUP}\n".encode()
+    response = httpx.Response(200, content=data if not corrupt else b"X" * len(data))
+    handler = Mock(side_effect=[httpx.Response(200, content=sums), response, httpx.Response(200, content=sums)])
+    monkeypatch.setattr(updates, "_asset_client", lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    progress = []
+    if corrupt:
+        with pytest.raises(ValueError, match="checksum mismatch"):
+            updates.download_setup("v9.0.0", tmp_path, progress.append)
+        assert not list(tmp_path.iterdir())
+        return
+    path, actual = updates.download_setup("v9.0.0", tmp_path, progress.append)
+    assert path.read_bytes() == data and actual == digest
+    assert progress == ["下载中 100%", "正在校验…"]
+    assert updates.download_setup("v9.0.0", tmp_path, progress.append) == (path, digest)
+    assert handler.call_count == 3
+    assert str(handler.call_args_list[1].args[0].url) == updates.RELEASES + "/download/v9.0.0/" + updates.SETUP
+    with pytest.raises(ValueError):
+        updates.download_setup("v0.1.0", tmp_path, progress.append)
+    with pytest.raises(ValueError):
+        updates._check_asset_url(httpx.Request("GET", "https://github.com.example/setup"))
+
+
+def test_setup_resumes_after_disconnect(monkeypatch, tmp_path):
+    monkeypatch.setattr(updates.time, "sleep", lambda seconds: None)
+    digest = hashlib.sha256(b"abcde").hexdigest()
+    sums = httpx.Response(200, content=f"{digest}  {updates.SETUP}\n".encode())
+    first = httpx.Response(200, content=b"ab", headers={"Content-Length": "5"})
+    second = httpx.Response(206, content=b"cde", headers={"Content-Range": "bytes 2-4/5"})
+    handler = Mock(side_effect=[sums, first, second])
+    monkeypatch.setattr(updates, "_asset_client", lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    path, _ = updates.download_setup("v9.0.0", tmp_path, lambda text: None)
+    assert path.read_bytes() == b"abcde"
+    assert handler.call_args.args[0].headers["Range"] == "bytes=2-"
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_install_waits_for_shutdown(monkeypatch, tmp_path, allowed):
+    from windows import miniskydive_win as win
+
+    path = tmp_path / "test.exe"
+    path.write_bytes(b"installer")
+    package = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    client = object.__new__(win.MiniSkydiveWindowsClient)
+    client.panel = Mock(saving=False, ready=True)
+    client.panel.chat.active = False
+    client.owns_backend = True
+    client.session_id = "local"
+    client.ws_url = "ws://127.0.0.1:8790/v1/session"
+    client._can_update_in_place = Mock(return_value=True)
+    client._request_owned_backend_shutdown = Mock(return_value=allowed)
+    client._quit_app = Mock()
+    from unittest.mock import MagicMock
+    child = MagicMock()
+    spawn = Mock(return_value=child)
+    monkeypatch.setattr(win.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(win.subprocess, "Popen", spawn)
+    client.panel.chat.active = True
+    client._install_update(package)
+    spawn.assert_not_called()
+    client.panel.chat.active = False
+    client._install_update(package)
+    assert client._quit_app.called == allowed
+    assert child.stdin.__enter__.return_value.write.called == allowed
+    path.write_bytes(b"changed")
+    client.owns_backend = True
+    client._install_update(package)
+    assert spawn.call_count == 1
