@@ -24,6 +24,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '
   "$ROOT/src" "$PKG/"
 rsync -a --exclude '.DS_Store' "$ROOT/plugin" "$PKG/"
 cp "$ROOT/windows/miniskydive_win.py" "$PKG/windows/miniskydive_win.py"
+cp "$ROOT/windows/mac_ui_render.py" "$PKG/windows/mac_ui_render.py"
 cp "$ROOT/windows/install_windows.bat" "$PKG/windows/install_windows.bat"
 cp "$ROOT/windows/start_windows.bat" "$PKG/windows/start_windows.bat"
 cp "$ROOT/windows/build_exe.bat" "$PKG/build_exe.bat"

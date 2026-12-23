@@ -21,5 +21,5 @@ if exist "windows\miniskydive_win.py" (
     set "ENTRY=miniskydive_win.py"
 )
 
-"%PY%" -m PyInstaller --noconfirm --clean --noconsole --onefile --name MiniSkydive %ICON_ARG% "%ENTRY%"
+"%PY%" -m PyInstaller --noconfirm --clean --noconsole --onefile --name MiniSkydive --hidden-import mac_ui_render --paths windows %ICON_ARG% "%ENTRY%"
 echo [OK] Standalone executable ready at dist\MiniSkydive.exe
