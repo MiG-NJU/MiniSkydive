@@ -89,14 +89,29 @@ def test_panel_submit_after_disconnect_and_restore_settings(tk_host):
             sent.append(text)
             return len(sent) > 1
 
-        view = Companion(root, send=send, stop=lambda: None, close=root.destroy, settings=settings.append)
+        updates = []
+        view = Companion(root, send=send, stop=lambda: None, close=root.destroy, settings=settings.append,
+                         check_updates=lambda: updates.append("check"), open_release=lambda: updates.append("open"),
+                         version="0.3.0")
         view.receive("connected", True)
+        view.open_panel()
+        view.show_updates()
+        view.check_updates()
+        assert updates == ["check"] and view.page == "通用"
+        view.receive("update_result", ("发现新版 v0.4.0", "v0.4.0"))
+        assert view.new_version == "v0.4.0" and not view.checking
+        view.choose("auto_update_check", "0")
+        view.choose("page", "语音与控制")
+        assert view.vars["wake_word"].get() == "1" and view.wake_supported()
+        view.choose("wake_word", "0")
+        view.layout("对话")
         view.receive("config", {"thinking_mode": "on", "capture_max_edge": 1920})
         view.layout("设置")
         assert view.vars["thinking_mode"].get() == "on"
         view.choose("thinking_mode", "off")
         view.save()
         assert settings[0]["thinking_mode"] == "off" and settings[0]["capture_max_edge"] == 1920
+        assert not settings[0]["auto_update_check"] and not settings[0]["wake_word"]
         view.receive("saved", "已保存并应用")
         view.layout("对话")
         view.entry.insert("end", "打开记事本")

@@ -40,6 +40,8 @@ from skydive_agent.actions.windows_executor import (
 )
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
+from skydive_agent import __version__
+from skydive_agent.windows_updates import check_release, RELEASES
 
 MEDIA_HEADER = struct.Struct(">BdI")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -335,6 +337,9 @@ class MiniSkydiveWindowsClient:
         self.owns_backend = bool(owns_backend)
         self.backend_id = backend_id
         saved_init = _load_saved_win_settings()
+        self.wake_word = (saved_init.get("wake_word", True) and saved_init.get("asr_mode", "local") == "local"
+                          and saved_init.get("dialect") not in ("openai_realtime", "gemini_live"))
+        self.auto_update_check = saved_init.get("auto_update_check", True)
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
         self.session_id: str = ""
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -369,6 +374,8 @@ class MiniSkydiveWindowsClient:
                 close=self._quit_app, settings=self._save_panel_settings,
                 microphone=self._toggle_mic, live=self.live_on, initial=saved_init,
                 mirror=lambda: webbrowser.open(self._http_base() + "/console"),
+                check_updates=self._check_updates, version=__version__,
+                open_release=lambda: webbrowser.open(RELEASES + "/latest"),
                 restart=None if is_windows_admin_or_high_integrity() else self._restart_admin,
             )
             self.entry = self.panel.entry
@@ -685,6 +692,17 @@ class MiniSkydiveWindowsClient:
             self.panel.tip = "未完成管理员授权"
             self.panel.draw()
 
+    def _check_updates(self) -> None:
+        def worker() -> None:
+            try:
+                tag = check_release()
+                status = f"发现新版 {tag}" if tag else "已是最新版本"
+            except (OSError, ValueError, TimeoutError):
+                tag, status = None, "检查失败，请稍后重试"
+            self.ui_queue.put(("update_result", (status, tag)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _read_panel_settings(self) -> None:
         try:
             base = self._http_base()
@@ -704,6 +722,11 @@ class MiniSkydiveWindowsClient:
             pass  # Leave the locally saved values intact when the backend isn't ready.
 
     def _save_panel_settings(self, data: dict[str, Any]) -> None:
+        if "wake_word" in data:
+            self.wake_word = data["wake_word"]
+            self._post_net("json", {"type": "client.state", "data": {"wake_word": self.wake_word}})
+        if "auto_update_check" in data:
+            self.auto_update_check = data["auto_update_check"]
         self.virtual_cursor_enabled = data["virtual_cursor"]
         if not self.virtual_cursor_enabled:
             self._clear_virtual_cursor()
@@ -1159,7 +1182,7 @@ class MiniSkydiveWindowsClient:
                 if self.live_on:
                     self._toggle_mic()
                 self._show_caption("麦克风不可用，请检查设备和 Windows 麦克风权限。")
-            elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing", "saved", "config", "level"):
+            elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing", "saved", "config", "level", "update_result"):
                 self.panel.receive(kind, payload)
             elif kind == "status":
                 self._apply_status_badge(str(payload))
@@ -1331,6 +1354,7 @@ class MiniSkydiveWindowsClient:
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
+                            "wake_word": getattr(self, "wake_word", False),
                             "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript"],
                             "displays": [{
                                 "id": 1,
@@ -1612,6 +1636,8 @@ class MiniSkydiveWindowsClient:
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
+        if self.panel and self.auto_update_check:
+            self.root.after(2000, self.panel.check_updates)
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self.root.after(40, self._ui_tick)

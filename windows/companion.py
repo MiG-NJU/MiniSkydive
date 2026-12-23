@@ -214,6 +214,9 @@ class Companion:
         initial=None,
         restart=None,
         mirror=None,
+        version="",
+        check_updates=None,
+        open_release=None,
     ):
         import tkinter as tk
         import tkinter.font as tkfont
@@ -221,6 +224,9 @@ class Companion:
         self.root, self.send, self.stop, self.close = root, send, stop, close
         self.settings, self.microphone, self.live = settings, microphone, live
         self.restart, self.mirror = restart, mirror
+        self.version, self.update_callback, self.open_release = version, check_updates, open_release
+        self.checking = False
+        self.update_status, self.new_version = "", None
         self.page = "模型"
         self.tip, self.saving = "", False
         self.show_reply = False
@@ -291,6 +297,8 @@ class Companion:
             for k, v in {
                 "dialect": "deepseek",
                 "thinking_mode": "auto",
+                "wake_word": "1",
+                "auto_update_check": "1",
                 "capture_max_edge": "1280",
                 "capture_jpeg_quality": "58",
                 "url": "http://127.0.0.1:8000/v1",
@@ -338,6 +346,20 @@ class Companion:
             self.layout("对话")
         self.root.deiconify()
         self.root.lift()
+
+    def check_updates(self):
+        if self.checking or not self.update_callback or self.preview:
+            return
+        self.checking = True
+        self.update_status = "正在检查…"
+        self.update_callback()
+        self.draw()
+
+    def show_updates(self):
+        self.page = "通用"
+        self.layout("设置")
+        if not self.new_version:
+            self.check_updates()
 
     def open_mic(self):
         if self.live:
@@ -490,6 +512,13 @@ class Companion:
         self.draw()
 
     def receive(self, kind, value):
+        if kind == "update_result":
+            self.checking = False
+            self.update_status, tag = value
+            if tag or self.update_status == "已是最新版本":
+                self.new_version = tag
+            self.draw()
+            return
         if kind == "level":
             if self.live:
                 self.wave.envelope.update(value, time.monotonic())
@@ -691,6 +720,9 @@ class Companion:
                 self.box(x + 6, 89, 32, 3, AQUA, 1)
         if busy and self.tab != "对话":
             self.button(286, 56, 66, 29, "停止", self.stop, RED, "#402836")
+        elif self.update_callback and not self.preview:
+            self.button(244, 56, 108, 29, "发现新版本" if self.new_version else "检查更新",
+                        self.show_updates, AQUA if self.new_version else LILAC)
         if self.tab == "设置":
             self.body.place_forget()
             self.entry.place_forget()
@@ -726,7 +758,7 @@ class Companion:
 
     def set_config(self, data):
         for key in ("url", "model", "dialect", "asr_mode", "device_target", "virtual_cursor",
-                    "thinking_mode", "capture_max_edge", "capture_jpeg_quality"):
+                    "thinking_mode", "capture_max_edge", "capture_jpeg_quality", "wake_word", "auto_update_check"):
             if key in data:
                 value = data[key]
                 self.vars[key].set(str(int(value)) if isinstance(value, bool) else value)
@@ -780,6 +812,8 @@ class Companion:
             return
         data = {k: v.get().strip() for k, v in self.vars.items()}
         data["virtual_cursor"] = data["virtual_cursor"] == "1"
+        data["wake_word"] = data["wake_word"] == "1" and self.wake_supported()
+        data["auto_update_check"] = data["auto_update_check"] == "1"
         data["completion_sound"] = self.chat.sound
         for key, low, high, label in (
             ("capture_max_edge", 640, 3840, "截图长边"),
@@ -807,6 +841,10 @@ class Companion:
             self.tip = "正在保存…"
             self.settings(data)
         self.draw()
+
+    def wake_supported(self):
+        return (self.vars["asr_mode"].get() == "local"
+                and self.vars["dialect"].get() not in ("openai_realtime", "gemini_live"))
 
     def draw_settings(self):
         self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
@@ -848,8 +886,12 @@ class Companion:
                 field(
                     226, "远程识别密钥（可选）" if not self.preview else "预览请勿填写真实密钥", "asr_api_key"
                 )
+            elif self.wake_supported():
+                self.text(20, 232, "唤醒词「你好，奶龙」", WHITE, 13)
+                self.options(217, "wake_word", [("1", "开启"), ("0", "关闭")], 181, 169)
+                self.text(20, 262, "开麦后说唤醒词，接着说指令，或在 10 秒内说。", MUTED, 12)
             else:
-                self.text(20, 236, "使用本地 SenseVoice，无需语音密钥。", MUTED, 13)
+                self.text(20, 236, "实时语音协议不支持本地唤醒词。", MUTED, 13)
             self.text(20, 299, "控制目标", WHITE, 13)
             self.options(284, "device_target", [("windows", "Windows"), ("android", "安卓 ADB")], 126, 224)
             self.text(20, 345, "虚拟光标", WHITE, 13)
@@ -861,10 +903,17 @@ class Companion:
                 self.text(20, 220, "离线预览不会操作电脑或保存密钥。", MUTED, 13)
                 self.text(20, 247, "发送「失败」可查看失败提示。", MUTED, 13)
             else:
-                self.button(18, 207, 158, 34, "打开网页控制台", self.mirror, LILAC)
+                self.text(20, 206, "启动时检查更新", WHITE, 13)
+                self.options(191, "auto_update_check", [("1", "开启"), ("0", "关闭")], 150, 200)
+                self.text(20, 244, f"v{self.version}  {self.update_status}", MUTED, 12, limit=211)
+                if self.new_version:
+                    self.button(232, 229, 118, 30, "前往下载", self.open_release, BG, AQUA)
+                else:
+                    self.button(232, 229, 118, 30, "检查更新", self.check_updates, AQUA)
+                self.button(18, 273, 158, 34, "打开网页控制台", self.mirror, LILAC)
                 if self.restart:
-                    self.button(186, 207, 164, 34, "以管理员身份重启", self.restart, LILAC)
-            self.button(18, 307, 332, 38, "退出预览" if self.preview else "退出 MiniSkydive", self.close, RED)
+                    self.button(186, 273, 164, 34, "以管理员身份重启", self.restart, LILAC)
+            self.button(18, 319, 332, 38, "退出预览" if self.preview else "退出 MiniSkydive", self.close, RED)
         self.text(
             19,
             394,
