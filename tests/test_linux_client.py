@@ -10,17 +10,23 @@ from __future__ import annotations
 """
 import asyncio
 import base64
+import ctypes
 import io
 import json
+import select
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -29,6 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from linux.miniskydive_linux import MiniSkydiveLinuxClient, _HeadlessLinuxTkStub
+from skydive_agent.actions.esc_monitor import GlobalEscMonitor
 from skydive_agent.actions.executor import make_platform_executor, normalize_device_target
 from skydive_agent.actions.linux_executor import LinuxExecutor, coords_to_linux_screen, normalize_linux_keys
 from skydive_agent.actions.parser import parse_action_line
@@ -59,6 +66,98 @@ def _free_port() -> int:
 # ---------------------------------------------------------------------------
 # 1. Linux Executor + Linux Companion UI tests
 # ---------------------------------------------------------------------------
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sessions")
+def test_linux_esc_unavailable(monkeypatch):
+    async def check():
+        monitor = GlobalEscMonitor(asyncio.get_running_loop(), lambda _: pytest.fail("unexpected Esc"))
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        assert not monitor.start()
+        monkeypatch.setenv("DISPLAY", ":12345")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        with patch("ctypes.CDLL") as load:
+            assert not monitor.start()
+            load.assert_not_called()
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        with patch("ctypes.CDLL", side_effect=OSError("library unavailable")):
+            assert not monitor.start()
+        monitor.stop()
+
+    asyncio.run(check())
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("Xvfb"), reason="requires Xvfb")
+def test_linux_global_esc(monkeypatch):
+    """Never inject into the developer's display. Use Xvfb's two distinct keyboard sources."""
+    try:
+        xi = ctypes.CDLL("libXi.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+    except OSError as exc:
+        pytest.skip(str(exc))
+
+    async def check():
+        from skydive_agent.actions.x11_esc import _keyboards
+
+        events = asyncio.Queue()
+        monitor = GlobalEscMonitor(asyncio.get_running_loop(), events.put_nowait)
+        with ExitStack() as stack:
+            assert monitor.start()
+            stack.callback(monitor.stop)
+            assert not monitor.start()
+
+            x = ctypes.CDLL("libX11.so.6")
+            x.XOpenDisplay.restype = xi.XOpenDevice.restype = ctypes.c_void_p
+            x.XKeysymToKeycode.restype = ctypes.c_ubyte
+            display = ctypes.c_void_p(x.XOpenDisplay(None))
+            assert display
+            stack.callback(x.XCloseDisplay, display)
+            keyboard = next(k for k, name in _keyboards(xi, display).items() if name == b"Xvfb keyboard")
+            device = ctypes.c_void_p(xi.XOpenDevice(display, keyboard))
+            assert device
+            stack.callback(xi.XCloseDevice, display, device)
+            key = x.XKeysymToKeycode(display, ctypes.c_ulong(0xFF1B))
+            assert key
+
+            def send(*states):
+                for down in states:
+                    assert xtst.XTestFakeDeviceKeyEvent(display, device, key, down, None, 0, 0)
+                x.XSync(display, 0)
+
+            # Use the companion's real injection path, then immediately press
+            # Escape twice on the ordinary keyboard. No suppression timeout.
+            LinuxExecutor()._press_keys_sync(["esc"])
+            send(1, 0, 1)
+            assert await asyncio.wait_for(events.get(), 2) is False
+            assert await asyncio.wait_for(events.get(), 2) is True
+            await asyncio.sleep(0.85)  # Hold past auto-repeat and the double-Esc interval.
+            assert events.empty()
+            send(0, 1, 0)
+            assert await asyncio.wait_for(events.get(), 2) is False
+            assert events.empty()
+            monitor.stop()
+            send(1, 0)
+            await asyncio.sleep(0.05)
+            assert events.empty()
+            assert monitor.start()
+            send(1, 0)
+            assert await asyncio.wait_for(events.get(), 2) is False
+
+    cmd = ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-noreset"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as server:
+        try:
+            assert server.stdout is not None
+            assert select.select([server.stdout], [], [], 5)[0]
+            number = server.stdout.readline().strip().decode("ascii")
+            assert number.isdigit()
+            monkeypatch.setenv("DISPLAY", ":" + number)
+            monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+            monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+            asyncio.run(check())
+        finally:
+            server.terminate()
+
+
 def test_linux_target_executor_verbs_and_companion_ui(monkeypatch):
     assert normalize_device_target("linux") == "linux"
     assert normalize_device_target("auto", platform_override="linux") == "linux"
