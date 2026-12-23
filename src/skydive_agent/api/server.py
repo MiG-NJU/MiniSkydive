@@ -160,6 +160,89 @@ def _is_loopback_request(req: Request) -> bool:
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+_TEST_HOSTNAMES = frozenset({"testserver", "testclient"})
+
+
+def _host_without_port(raw: str) -> str:
+    """Return the lowercase hostname of a Host header or origin authority (IPv6 brackets kept)."""
+    value = (raw or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[: end + 1] if end >= 0 else value
+    if ":" in value:
+        return value.split(":", 1)[0]
+    return value
+
+
+def _host_header_allowed(host_header: str, bound_host: str = "") -> bool:
+    """Reject DNS-rebinding Host headers when the server is bound to loopback."""
+    hostname = _host_without_port(host_header)
+    if not hostname:
+        return False
+    if hostname in _LOOPBACK_HOSTNAMES or hostname in _TEST_HOSTNAMES:
+        return True
+    bound = (bound_host or "").strip().lower()
+    if bound in ("", "0.0.0.0", "::"):
+        return True  # Explicitly bound to all interfaces: Host validation is the deployer's job.
+    if bound in _LOOPBACK_HOSTNAMES:
+        return False
+    return hostname == _host_without_port(bound)
+
+
+def _origin_allowed(origin: str, host_header: str) -> bool:
+    """Only loopback, same-origin, or non-browser (no Origin header) requests are accepted."""
+    value = (origin or "").strip().lower()
+    if not value:
+        return True  # Native clients (Tk / Swift / curl) do not send Origin.
+    if value == "null":
+        return False
+    match = re.match(r"^https?://([^/]+)$", value)
+    if not match:
+        return False
+    origin_host = _host_without_port(match.group(1))
+    if origin_host in _LOOPBACK_HOSTNAMES:
+        return True
+    return origin_host == _host_without_port(host_header)
+
+
+class _LocalRequestGuardMiddleware:
+    """Block cross-site browser requests (CSRF/CSWSH) and DNS-rebinding Host headers on the local API."""
+
+    def __init__(self, app: Any, *, bound_host: str = "") -> None:
+        self.app = app
+        self.bound_host = bound_host
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") in ("http", "websocket"):
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            host_header = headers.get("host", "")
+            origin = headers.get("origin", "")
+            blocked: str | None = None
+            if host_header and not _host_header_allowed(host_header, self.bound_host):
+                blocked = "host_not_allowed"
+            elif origin and not _origin_allowed(origin, host_header):
+                blocked = "cross_origin_blocked"
+            if blocked:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    body = json.dumps({"ok": False, "error": blocked}).encode("utf-8")
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 403,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode("ascii")),
+                            ],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -616,4 +699,5 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     )
     app.state.runtime = rt
     app.state.sessions = sessions
+    app.add_middleware(_LocalRequestGuardMiddleware, bound_host=str(rt.cfg.server.host))
     return app

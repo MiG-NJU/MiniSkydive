@@ -1332,3 +1332,34 @@ def test_watch_metadata_resolves_its_frame_not_the_latest_frame(tmp_path):
         assert session._maybe_trigger_screen_watch.await_count == 1
 
     asyncio.run(check())
+
+
+def test_local_api_blocks_cross_origin_host_and_websocket(tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=StubLLM(), asr=MockASR("hi"), history=HistoryStore(tmp_path, session_id="sec"))
+    app = create_app(runtime=rt)
+
+    with TestClient(app) as client:
+        # Non-browser clients (no Origin) keep working; TestClient's Host: testserver is allowed
+        assert client.get("/v1/config").status_code == 200
+
+        # Same-origin / loopback origins are allowed
+        assert client.post("/v1/config", json={"virtual_cursor": True}, headers={"Origin": "http://testserver"}).status_code == 200
+        assert client.post("/v1/config", json={"virtual_cursor": True}, headers={"Origin": "http://127.0.0.1:8790"}).status_code == 200
+
+        # Cross-site browser requests (CSRF / CSWSH) are rejected
+        r = client.post("/v1/config", json={"virtual_cursor": False}, headers={"Origin": "https://evil.example"})
+        assert r.status_code == 403 and r.json()["error"] == "cross_origin_blocked"
+        assert client.post("/v1/config", json={"virtual_cursor": False}, headers={"Origin": "null"}).status_code == 403
+
+        # DNS-rebinding Host header is rejected while bound to loopback
+        r_host = client.get("/v1/config", headers={"Host": "evil.example"})
+        assert r_host.status_code == 403 and r_host.json()["error"] == "host_not_allowed"
+
+        # WebSocket handshake with a cross-origin Origin is refused before accept
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/v1/stream", headers={"Origin": "https://evil.example"}):
+                pass
