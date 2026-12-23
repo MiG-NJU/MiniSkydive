@@ -199,6 +199,8 @@ def test_issue16_windows_live_state_sync_mic_close_and_muted_reconnect(tmp_path,
         tk_module=_HeadlessTkStub,
         owns_backend=False,
     )
+    assert not win_client.live_on
+    win_client._toggle_mic()
     assert win_client.live_on is True
     assert win_client.mic_btn.get() == "🎙 Mic ON"
 

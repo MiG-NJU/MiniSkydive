@@ -2,16 +2,17 @@
 setlocal
 cd /d "%~dp0\.."
 
-echo [INFO] MiniSkydive Windows 10/11 Installer
-where python >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Python 3.11+ not found in PATH. Install Python 3.11 or 3.12 from python.org ^(check "Add Python to PATH"^).
-    exit /b 1
-)
+echo [..] MiniSkydive Windows 10/11 Installer
+if not defined PYTHON_EXE set "PYTHON_EXE=python"
 
 if not exist ".venv\Scripts\python.exe" (
+    "%PYTHON_EXE%" -c "import sys; sys.exit(sys.version_info < (3, 11))"
+    if errorlevel 1 (
+        echo [ERROR] Set PYTHON_EXE to the path of Python 3.11 or newer.
+        exit /b 1
+    )
     echo [..] Creating virtual environment .venv...
-    python -m venv .venv || exit /b 1
+    "%PYTHON_EXE%" -m venv .venv || exit /b 1
 )
 
 echo [..] Installing MiniSkydive brain + local SenseVoice ASR + Windows companion dependencies...

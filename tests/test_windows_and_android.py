@@ -952,16 +952,19 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
     monkeypatch.setitem(sys.modules, "mss", None)
 
     # Simulate sounddevice streaming 24kHz PCM16 mic chunks
+    recording = threading.Event()
     class FakeRawInputStream:
         def __init__(self, *, callback: Any, blocksize: int = 960, **_kw: Any) -> None:
             self.cb = callback
             self.blocksize = blocksize
 
         def __enter__(self) -> "FakeRawInputStream":
+            recording.set()
             self.cb(b"\x00\x00" * self.blocksize, self.blocksize, None, None)
             return self
 
         def __exit__(self, *_a: Any) -> None:
+            recording.clear()
             return None
 
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(RawInputStream=FakeRawInputStream))
@@ -1021,7 +1024,13 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         assert sessions and sessions[0].latest_app_frame is not None
         assert win_client.max_edge == 1600, "Windows client must follow /v1/config capture.max_edge"
         assert win_client.jpeg_quality == 82, "Windows client must follow /v1/config capture.jpeg_quality"
-        assert sessions[0].live_on is True, "Windows client must auto-send live.start on connect so voice works immediately"
+        assert not sessions[0].live_on and not recording.is_set()
+        win_client._toggle_mic()
+        assert recording.wait(2)
+        deadline = time.monotonic() + 2
+        while not sessions[0].live_on and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert sessions[0].live_on
         assert "fresh_frame" in sessions[0].client_capabilities
 
         # 2. Submit task through the Windows Floating Bar entry widget!
@@ -1040,6 +1049,11 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
             time.sleep(0.04)
 
         assert llm.calls == 2, "Expected Step 1 actions + fresh_frame confirmation + Step 2 done"
+        win_client._toggle_mic()
+        deadline = time.monotonic() + 2
+        while (recording.is_set() or sessions[0].live_on) and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert not recording.is_set() and not sessions[0].live_on
         assert saw_working_stop_btn or not win_client.stop_btn.packed
 
         # 3. Verify `type "double check 中文"` was NOT corrupted by `"double "` replacement!

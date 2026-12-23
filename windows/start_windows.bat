@@ -7,5 +7,8 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-".venv\Scripts\python.exe" -X utf8 "windows\launch_windows.py"
+set "MIC_ARG="
+if /i "%~1"=="--paused" set "MIC_ARG=--paused"
+if /i "%~1"=="--live" set "MIC_ARG=--live"
+".venv\Scripts\python.exe" -X utf8 "windows\launch_windows.py" %MIC_ARG%
 exit /b %errorlevel%
