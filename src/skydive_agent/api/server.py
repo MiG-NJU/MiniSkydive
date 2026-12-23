@@ -207,6 +207,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "model": rt.cfg.asr.model,
                     "has_api_key": bool(rt.cfg.asr.api_key()),
                 },
+                "voiceprint": {
+                    "gate": bool(rt.cfg.asr.voiceprint_gate),
+                    "profile": rt.cfg.asr.voiceprint_profile,
+                    "threshold": float(rt.cfg.asr.voiceprint_threshold),
+                    "model_dir": rt.cfg.asr.voiceprint_model_dir,
+                },
                 "capture": {
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
@@ -260,6 +266,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
 
+        vp_in = dict(body.get("voiceprint")) if isinstance(body.get("voiceprint"), dict) else {}
+        for src_k, dst_k in (
+            ("voiceprint_gate", "gate"),
+            ("voiceprint_profile", "profile"),
+            ("voiceprint_threshold", "threshold"),
+            ("voiceprint_model_dir", "model_dir"),
+        ):
+            if dst_k not in vp_in and body.get(src_k) is not None:
+                vp_in[dst_k] = body[src_k]
+        vp_dirty = any(vp_in.get(k) is not None for k in ("profile", "threshold", "model_dir"))
+
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):
@@ -298,6 +315,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+            if isinstance(vp_in.get("gate"), bool):
+                r.cfg.asr.voiceprint_gate = vp_in["gate"]
+            if isinstance(vp_in.get("profile"), str):
+                r.cfg.asr.voiceprint_profile = vp_in["profile"].strip()
+            if vp_in.get("threshold") is not None:
+                try:
+                    r.cfg.asr.voiceprint_threshold = max(0.0, min(1.0, float(vp_in["threshold"])))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(vp_in.get("model_dir"), str):
+                r.cfg.asr.voiceprint_model_dir = vp_in["model_dir"].strip()
+            if vp_dirty:
+                r.reset_voiceprint()
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):

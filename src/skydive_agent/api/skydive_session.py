@@ -980,6 +980,8 @@ class SkydiveAppSession:
                 await self._close_active_tasks("stopped", outcome=stop_outcome, reason=stop_reason)
                 if stop_reason not in ("superseded_by_new_input", "superseded_by_partial_speech"):
                     await self.set_label("Listening" if self.live_on else "Paused")
+            elif ev.type == "voiceprint.rejected":
+                await self.emit("voiceprint.rejected", **ev.data)
             elif ev.type == "error":
                 stage = str(ev.data.get("stage", "runtime"))
                 msg = str(ev.data.get("message") or "Unknown error")[:200]
@@ -1073,6 +1075,9 @@ class SkydiveAppSession:
 
         async def _run_partial() -> None:
             try:
+                gate_rate = int(self.runtime.cfg.vad.sample_rate or 16000)
+                if not await self.runtime.voiceprint_allow(pcm16k, gate_rate, quiet=True):
+                    return
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
@@ -1135,6 +1140,13 @@ class SkydiveAppSession:
 
         async def _run() -> None:
             try:
+                gate_rate = int(self.runtime.cfg.vad.sample_rate or 16000)
+                if not await self.runtime.voiceprint_allow(pcm16k, gate_rate):
+                    if cancel_gen != self._speech_cancel_gen:
+                        return
+                    self.runtime.set_soft_pause(False)
+                    await self.set_label("Listening" if self.live_on else "Idle")
+                    return
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if cancel_gen != self._speech_cancel_gen:
                     return

@@ -121,6 +121,12 @@ class SkyDiveRuntime:
         self._live_stream_frames: list[ScreenFrame] = []
         self._live_stream_event = asyncio.Event()
         self._live_speech_event = asyncio.Event()
+        # Optional local CAM++ voiceprint gate (lazy; zero cost while disabled)
+        self._voiceprint_verifier: Any | None = None
+        self._voiceprint_init_failed: bool = False
+        self._voiceprint_accepted: int = 0
+        self._voiceprint_rejected: int = 0
+        self._last_voiceprint_sim: float = 0.0
 
     @property
     def session_id(self) -> str:
@@ -292,6 +298,9 @@ class SkyDiveRuntime:
             "asr_mode": self.cfg.asr.mode,
             "asr_endpoint": self.cfg.asr.endpoint,
             "asr_model": self.cfg.asr.model,
+            "voiceprint_gate": bool(self.cfg.asr.voiceprint_gate),
+            "voiceprint_rejected": self._voiceprint_rejected,
+            "voiceprint_last_similarity": round(self._last_voiceprint_sim, 4),
             "dry_run": self.cfg.agent.dry_run,
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "device_target": normalize_device_target(self.cfg.agent.device_target),
@@ -517,6 +526,68 @@ class SkyDiveRuntime:
                 return self._latest_frame, False
         return self._latest_frame, True
 
+    # ----------------------------------------------------------- voiceprint
+    def reset_voiceprint(self) -> None:
+        """Drop the cached voiceprint verifier (profile/model/threshold changed via /v1/config)."""
+        self._voiceprint_verifier = None
+        self._voiceprint_init_failed = False
+
+    def _get_voiceprint_verifier(self) -> Any | None:
+        if self._voiceprint_verifier is not None:
+            return self._voiceprint_verifier
+        if self._voiceprint_init_failed:
+            return None
+        try:
+            from ..audio.voiceprint import VoiceprintVerifier, default_voiceprint_profile
+        except Exception as exc:
+            self._voiceprint_init_failed = True
+            print(f"[VOICEPRINT] Failed to import voiceprint module ({exc}); gate disabled.", flush=True)
+            return None
+        acfg = self.cfg.asr
+        profile = acfg.voiceprint_profile.strip() or str(default_voiceprint_profile())
+        try:
+            self._voiceprint_verifier = VoiceprintVerifier(
+                profile,
+                model_dir=acfg.voiceprint_model_dir.strip() or None,
+                threshold=float(acfg.voiceprint_threshold),
+            )
+        except Exception as exc:
+            self._voiceprint_init_failed = True
+            print(f"[VOICEPRINT] Failed to initialize verifier ({exc}); gate disabled (allowing audio).", flush=True)
+            return None
+        return self._voiceprint_verifier
+
+    async def voiceprint_allow(self, pcm16: bytes, sample_rate: int, *, quiet: bool = False) -> bool:
+        """Return True if an utterance may proceed to ASR. Zero overhead when the gate is off."""
+        if not self.cfg.asr.voiceprint_gate:
+            return True
+        verifier = self._get_voiceprint_verifier()
+        if verifier is None:
+            return True
+        threshold = float(self.cfg.asr.voiceprint_threshold)
+        try:
+            ok, sim = await asyncio.to_thread(verifier.verify, pcm16, sample_rate, threshold)
+        except Exception as exc:
+            if not quiet:
+                print(f"[VOICEPRINT] Verification error ({exc}); allowing audio.", flush=True)
+            return True
+        self._last_voiceprint_sim = float(sim)
+        if ok:
+            self._voiceprint_accepted += 1
+            return True
+        self._voiceprint_rejected += 1
+        if not quiet:
+            print(
+                f"[VOICEPRINT] Ignored non-enrolled speaker (similarity={sim:.3f} < threshold={threshold:.2f})",
+                flush=True,
+            )
+            await self._emit(
+                "voiceprint.rejected",
+                similarity=round(float(sim), 4),
+                threshold=threshold,
+            )
+        return False
+
     # ----------------------------------------------------------------- intake
     async def feed_audio_pcm(self, pcm16: bytes, sample_rate: int | None = None) -> list[dict[str, Any]]:
         rate = sample_rate or self.cfg.vad.sample_rate
@@ -526,6 +597,8 @@ class SkyDiveRuntime:
                 await self._emit("vad.speech_start", duration_ms=round(ev.duration_ms, 1), prob=ev.speech_prob)
             elif ev.kind == "speech_end":
                 await self._emit("vad.speech_end", duration_ms=round(ev.duration_ms, 1))
+                if not await self.voiceprint_allow(ev.pcm, rate):
+                    continue
                 try:
                     asr_ev = await self.asr.transcribe(ev.pcm, rate)
                 except Exception as exc:
@@ -543,6 +616,8 @@ class SkyDiveRuntime:
         for ev in self.vad.flush():
             if ev.kind == "speech_end":
                 await self._emit("vad.speech_end", duration_ms=round(ev.duration_ms, 1))
+                if not await self.voiceprint_allow(ev.pcm, rate):
+                    continue
                 try:
                     asr_ev = await self.asr.transcribe(ev.pcm, rate)
                 except Exception as exc:

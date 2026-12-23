@@ -53,6 +53,13 @@ endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
 language = ""
+# Optional local CAM++ voiceprint gate: only respond to the enrolled speaker (drop other voices in the room).
+# Enroll once (WAV must be 16-bit PCM): python -m skydive_agent.audio.voiceprint enroll --wav my_voice.wav
+# (not applied to cloud realtime voice mode, which streams audio straight to the realtime provider)
+# voiceprint_gate = false          # set true to enable the gate
+# voiceprint_profile = ""          # empty = default profile in the user data dir
+# voiceprint_threshold = 0.5       # cosine similarity threshold (higher = stricter)
+# voiceprint_model_dir = ""        # empty = default dir; CAM++ ONNX auto-downloads on first use
 
 [agent]
 max_steps_per_task = 36

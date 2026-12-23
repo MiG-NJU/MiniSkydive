@@ -132,6 +132,11 @@ class ASRConfig:
     api_key_cleared: bool = False
     language: str = ""
     timeout_s: float = 15.0
+    # Optional local CAM++ voiceprint gate: only respond to the enrolled speaker (drop other voices)
+    voiceprint_gate: bool = False
+    voiceprint_profile: str = ""
+    voiceprint_threshold: float = 0.5
+    voiceprint_model_dir: str = ""
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -283,6 +288,17 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("SKYDIVE_DS_ASR_API_KEY")
     ):
         cfg.asr.api_key_value = v
+    if v := os.environ.get("SKYDIVE_VOICEPRINT_GATE"):
+        cfg.asr.voiceprint_gate = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_VOICEPRINT_PROFILE"):
+        cfg.asr.voiceprint_profile = v.strip()
+    if v := os.environ.get("SKYDIVE_VOICEPRINT_THRESHOLD"):
+        try:
+            cfg.asr.voiceprint_threshold = float(v)
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_VOICEPRINT_MODEL_DIR"):
+        cfg.asr.voiceprint_model_dir = v.strip()
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):

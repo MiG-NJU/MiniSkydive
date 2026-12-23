@@ -89,6 +89,7 @@ class EngineEvent:
         "vad.speech_end",
         "asr.partial",
         "asr.final",
+        "voiceprint.rejected",
         "frame.captured",
         "input.accepted",
         "task.started",
