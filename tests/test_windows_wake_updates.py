@@ -1,7 +1,8 @@
 import asyncio
 import io
 import json
-import time
+import queue
+from types import SimpleNamespace
 import urllib.error
 from unittest.mock import AsyncMock, Mock
 
@@ -10,12 +11,12 @@ import pytest
 from skydive_agent import windows_updates as updates
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent.runtime import SkyDiveRuntime
-from skydive_agent.api.skydive_session import SkydiveAppSession
+from skydive_agent.api.skydive_session import SkydiveAppSession, MEDIA_HEADER
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 
 
-def test_wake_word_gates_live_audio_only(tmp_path):
+def test_wake_word_opens_continuous_conversation(tmp_path):
     async def run():
         cfg = AppConfig(vad=VADConfig(backend="energy"))
         cfg.asr.mode = "local"
@@ -25,7 +26,12 @@ def test_wake_word_gates_live_audio_only(tmp_path):
         base = SkyDiveRuntime(cfg, asr=MockASR(), llm=object(), executor=DryRunExecutor())
         session = SkydiveAppSession(AsyncMock(), base)
         session._start_task = AsyncMock()
-        await session.handle_json(json.dumps({"type": "session.create", "data": {"wake_word": True, "live": True}}))
+        async def send(event, **data):
+            await session.handle_json(json.dumps({"type": event, "data": data}))
+
+        await send("session.create", live=False)
+        await send("live.standby")
+        assert session.wake_standby and not session.live_on
         session._spawn_partial_asr_job(b"", 0)
         assert session._partial_asr_task is None
 
@@ -38,29 +44,110 @@ def test_wake_word_gates_live_audio_only(tmp_path):
             await speak(noise)
         session._start_task.assert_not_called()
         assert "打开微信" not in str([json.loads(c.args[0]) for c in session.ws.send_text.await_args_list])
-        await speak("你好，奶龙！打开记事本。")
-        session._start_task.assert_awaited_once_with("打开记事本。", source="voice")
         await speak("你 好 奶 龍。")
+        assert session.live_on and not session.wake_standby
+        session._start_task.assert_not_called()
+        events = [json.loads(c.args[0]) for c in session.ws.send_text.await_args_list]
+        assert any(e["type"] == "live.state" and e["data"].get("awakened") for e in events)
         await speak("打开计算器")
         session._start_task.assert_awaited_with("打开计算器", source="voice")
         await speak("下一首")
-        await speak("你好奶龙")
-        session._wake_until = time.monotonic() - 1
-        await speak("下一首")
-        await speak("你好奶龙")
-        await session.handle_json('{"type":"live.stop","data":{}}')
-        await session.handle_json('{"type":"live.start","data":{}}')
+        session._start_task.assert_awaited_with("下一首", source="voice")
+        await send("live.standby")
         await speak("下一首")
         assert session._start_task.await_count == 2
-        await session.handle_json('{"type":"input.text.append","data":{"text":"下一首"}}')
+        await send("input.text.append", text="下一首")
         session._start_task.assert_awaited_with("下一首", source="text")
-        await session.handle_json('{"type":"client.state","data":{"wake_word":false}}')
+        assert session.wake_standby
+        await speak("你好，奶龙！打开记事本。")
+        session._start_task.assert_awaited_with("打开记事本。", source="voice")
+        await speak("打开微信")
+        session._start_task.assert_awaited_with("打开微信", source="voice")
+        await send("live.standby")
+        await send("live.start")
         await speak("打开画图")
         session._start_task.assert_awaited_with("打开画图", source="voice")
+        await send("live.standby")
+        await session._handle_global_esc(True)
+        assert not session.wake_standby and not session.live_on
+        await send("live.standby")
+        session.runtime.cfg.asr.mode = "http"
+        await session.notify_config_updated()
+        assert not session.wake_standby and not session.live_on
+        await send("live.standby")
+        assert not session.wake_standby
+        session.runtime.cfg.asr.mode = "local"
+        session.runtime.cfg.llm.dialect = "openai_realtime"
+        await send("live.standby")
+        assert not session.wake_standby
         await session.runtime.aclose()
         await base.aclose()
 
     asyncio.run(run())
+
+
+def test_standby_wake_packet_then_follow_up_and_cancel(tmp_path):
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.context.persistent_desktop_memory = False
+        cfg.agent.device_target = "windows"
+        base = SkyDiveRuntime(cfg, asr=MockASR(), llm=object(), executor=DryRunExecutor())
+        session = SkydiveAppSession(AsyncMock(), base)
+        session._start_task = AsyncMock()
+        session.runtime.vad = Mock()
+        session.runtime.vad.feed.return_value = [
+            SimpleNamespace(kind="speech_start", speech_prob=1.0),
+            SimpleNamespace(kind="speech_partial", pcm=bytes(640)),
+            SimpleNamespace(kind="speech_end", pcm=bytes(640), duration_ms=300),
+        ]
+        await session.handle_json('{"type":"live.standby","data":{}}')
+        session.runtime.asr.transcribe = AsyncMock(side_effect=[
+            SimpleNamespace(text=t, elapsed_ms=32) for t in ("你好奶龙", "打开画图")
+        ])
+        packet = MEDIA_HEADER.pack(2, 1.0, 1) + bytes(960)
+        await session.handle_binary(packet)
+        await session.handle_binary(packet)
+        await asyncio.gather(*session._asr_tasks)
+        assert session.live_on and not session.wake_standby
+        session._start_task.assert_awaited_once_with("打开画图", source="voice")
+        await session.handle_json('{"type":"live.standby","data":{}}')
+        await session.handle_binary(packet)
+        jobs = tuple(session._asr_tasks)
+        await session.handle_json('{"type":"live.stop","data":{}}')
+        await asyncio.gather(*jobs, return_exceptions=True)
+        assert not session.live_on and not session.wake_standby and not session._asr_in_flight
+        await session.runtime.aclose()
+        await base.aclose()
+
+    asyncio.run(run())
+
+
+def test_orb_and_mic_are_independent_and_late_wake_is_ignored():
+    from windows.miniskydive_win import MiniSkydiveWindowsClient
+
+    client = object.__new__(MiniSkydiveWindowsClient)
+    client.panel = Mock()
+    client.ws_url = "ws://127.0.0.1:8790/v1/session"
+    client.wake_word = True
+    client._post_net = Mock()
+    client._live_state_event = client.net_loop = None
+    client.ui_queue = queue.Queue()
+    client._mute_mic(standby=True)
+    assert not client._mic_enabled
+    client._receive_live_state({"on": False, "standby": True})
+    assert client._mic_enabled and not client.live_on
+    client._receive_live_state({"on": True, "awakened": True})
+    assert client.live_on and not client.standby
+    client._toggle_mic()
+    client._post_net.assert_called_with("json", {"type": "live.standby", "data": {}})
+    client._receive_live_state({"on": False, "standby": True})
+    client._mute_mic()
+    client._receive_live_state({"on": True, "awakened": True})
+    client._receive_live_state({"on": False, "standby": True})
+    assert not client._mic_enabled and not client.live_on
+    client.ws_url = "ws://remote.example/v1/session"
+    assert not client._can_standby()
 
 
 @pytest.mark.parametrize("tag, expected", [("v0.2.0", None), ("v0.3.0", None), ("v0.10.0", "v0.10.0")])

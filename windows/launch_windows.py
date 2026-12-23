@@ -195,7 +195,7 @@ def cleanup(root: Path, port: int, proc: subprocess.Popen, launch_id: str, *, st
         note(root, f"后端 PID {proc.pid} 仍在退出，请检查 runs/brain.log。")
 
 
-def launch(root: Path, port: int, *, live: bool = False) -> int:
+def launch(root: Path, port: int, *, live: bool = False, paused: bool = False) -> int:
     brain = None
     client = None
     launch_id = ""
@@ -223,7 +223,8 @@ def launch(root: Path, port: int, *, live: bool = False) -> int:
                 raise LaunchError(f"端口 {port} 的服务无响应或模式不兼容。可修改 PORT_BRAIN 后重试。")
 
             args = [str(root / "windows/miniskydive_win.py"), "--url", f"ws://{HOST}:{port}/v1/session"]
-            args.append("--live" if live else "--paused")
+            if live or paused:
+                args.append("--live" if live else "--paused")
             if brain is not None:
                 args += ["--owns-backend", "--backend-id", launch_id]
             client = spawn(root, args)
@@ -252,14 +253,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="MiniSkydive Windows launcher")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Start listening with continuous screen updates")
-    mode.add_argument("--paused", action="store_true", help="Start muted (default)")
+    mode.add_argument("--paused", action="store_true", help="Start muted, including wake-word detection")
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         (ROOT / "runs").mkdir(exist_ok=True)
-        return launch(ROOT, validate(ROOT), live=args.live)
+        return launch(ROOT, validate(ROOT), live=args.live, paused=args.paused)
     except (LaunchError, OSError) as exc:
         note(ROOT, f"启动失败：{exc}（日志目录 {ROOT / 'runs'}）")
         return 1

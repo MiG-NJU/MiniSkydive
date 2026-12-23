@@ -71,8 +71,9 @@ def build(uv: Path, models: Path) -> None:
         with Image.open(ROOT / "app/Resources/AppIcon.icns") as icon:
             icon.convert("RGBA").save(pkg / "assets/MiniSkydive.ico", format="ICO")
         (pkg / "使用说明.txt").write_text(
-            "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。启动时默认关麦。\n"
-            "左键点击悬浮球开麦，说“你好，奶龙，打开记事本”。左键点击声波关麦。\n"
+            "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
+            "默认启用本地唤醒，悬浮球亮绿点时麦克风正在本地待机。说“你好，奶龙”或点球展开语音条，可连续说指令。\n"
+            "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
             "右键打开中文面板，点击设置配置模型和唤醒词。检查更新可前往 GitHub 下载新版。\n"
             "语音识别模型已内置。复杂任务可能向所选模型服务发送屏幕内容，可能产生费用。\n"
             "API 密钥保存在当前用户的本机设置中。更多说明请查看 docs/windows.zh-CN.md。",

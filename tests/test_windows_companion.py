@@ -90,11 +90,20 @@ def test_panel_submit_after_disconnect_and_restore_settings(tk_host):
             return len(sent) > 1
 
         updates = []
+        muted = []
         view = Companion(root, send=send, stop=lambda: None, close=root.destroy, settings=settings.append,
+                         mute=lambda: muted.append(True),
                          check_updates=lambda: updates.append("check"), open_release=lambda: updates.append("open"),
                          version="0.3.0")
         view.receive("connected", True)
         view.open_panel()
+        view.set_live(False, standby=True)
+        assert view.standby and not view.live
+        from types import SimpleNamespace
+        view.hit(SimpleNamespace(x=view.p(265), y=view.p(27)))()
+        assert muted == [True]
+        view.set_live(False)
+        assert not view.standby
         view.show_updates()
         view.check_updates()
         assert updates == ["check"] and view.page == "通用"

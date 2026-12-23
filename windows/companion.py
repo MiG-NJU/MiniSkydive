@@ -209,6 +209,7 @@ class Companion:
         close: Callable,
         settings=None,
         microphone=None,
+        mute=None,
         live=False,
         preview=False,
         initial=None,
@@ -223,6 +224,8 @@ class Companion:
 
         self.root, self.send, self.stop, self.close = root, send, stop, close
         self.settings, self.microphone, self.live = settings, microphone, live
+        self.mute = mute
+        self.standby = False
         self.restart, self.mirror = restart, mirror
         self.version, self.update_callback, self.open_release = version, check_updates, open_release
         self.checking = False
@@ -381,8 +384,12 @@ class Companion:
         else:
             self.microphone()
 
-    def set_live(self, enabled):
+    def set_live(self, enabled, *, standby=False):
+        changed = self.standby != standby
+        self.standby = standby
         if self.live == enabled:
+            if changed:
+                self.draw()
             return
         self.live = enabled
         self.hearing = False
@@ -546,6 +553,7 @@ class Companion:
             self.chat.notice = ""
         elif kind == "status" and value == "Offline":
             self.ready = False
+            self.standby = False
             self.set_live(False)
         was_busy = bool(self.chat.active)
         self.chat.receive(kind, value)
@@ -653,13 +661,13 @@ class Companion:
             self.orb_timer = self.root.after(48, flow)
 
         flow()
-        if not self.ready or self.preview:
+        if not self.ready or self.preview or self.standby:
             self.canvas.create_oval(
                 p(x + 43),
                 p(42),
                 p(x + 54),
                 p(53),
-                fill=LILAC if self.preview else RED,
+                fill=LILAC if self.preview else AQUA if self.standby else RED,
                 outline=BG,
                 width=p(1),
             )
@@ -710,7 +718,11 @@ class Companion:
             if self.preview
             else ("未连接" if not self.ready else ("麦克风已开" if self.live else "麦克风已关"))
         )
-        self.text(304, 27, status, AQUA if self.preview or self.live else MUTED, 12, False, "e")
+        if self.ready and self.mute and (self.standby or self.live):
+            self.text(227, 27, "唤醒待机" if self.standby else "对话中", AQUA, 12, False, "e")
+            self.button(235, 12, 76, 30, "关麦", self.mute, RED)
+        else:
+            self.text(304, 27, status, AQUA if self.preview or self.live else MUTED, 12, False, "e")
         self.button(319, 12, 34, 30, "—", self.layout, MUTED)
         for i, name in enumerate(("对话", "历史", "设置")):
             x = 17 + i * 68
@@ -889,7 +901,7 @@ class Companion:
             elif self.wake_supported():
                 self.text(20, 232, "唤醒词「你好，奶龙」", WHITE, 13)
                 self.options(217, "wake_word", [("1", "开启"), ("0", "关闭")], 181, 169)
-                self.text(20, 262, "开麦后说唤醒词，接着说指令，或在 10 秒内说。", MUTED, 12)
+                self.text(20, 262, "开启后悬浮球会用麦克风本地待机，唤醒后可连续说。", MUTED, 12)
             else:
                 self.text(20, 236, "实时语音协议不支持本地唤醒词。", MUTED, 13)
             self.text(20, 299, "控制目标", WHITE, 13)

@@ -238,7 +238,7 @@ from pathlib import Path
 from launch_windows import shutdown_owned
 port = int(os.environ['PORT_BRAIN'])
 assert sys.argv[1:3] == ['--url', f'ws://127.0.0.1:{port}/v1/session']
-assert sys.argv[3] == os.environ['TEST_MIC_ARG']
+assert [arg for arg in sys.argv if arg in ('--live','--paused')] == ([os.environ['TEST_MIC_ARG']] if os.environ['TEST_MIC_ARG'] else [])
 if '--owns-backend' in sys.argv:
     instance = sys.argv[sys.argv.index('--backend-id')+1]
     Path('owner').write_text(instance)
@@ -260,7 +260,7 @@ else:
                PYTHONPATH=os.pathsep.join([str(launcher.ROOT / "src"), sysconfig.get_path("purelib")]))
     jobs = [subprocess.Popen(
         ["cmd.exe", "/d", "/c", r"windows\start_windows.bat", *([mode] if mode else [])],
-        cwd=root, env=dict(env, TEST_MIC_ARG=mode or "--paused"),
+        cwd=root, env=dict(env, TEST_MIC_ARG=mode),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
     ) for mode in (["--paused"] if crash else ["", "--live"])]
     try:

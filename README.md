@@ -6,21 +6,21 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 [**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
 
-![左键点击悬浮球展开麦克风声波，再次点击声波关麦](docs/WIN-001-wave.gif)
+![悬浮球展开语音条，点击声波收回](docs/WIN-001-wave.gif)
 
 ## 第一次使用
 
 适用于 **Windows 10 / 11 x64**。安装版运行下载的 `Setup.exe` 即可。ZIP 版请完整解压到可写目录，再双击 `MiniSkydive.exe`。两个版本都包含 SenseVoice 语音识别模型和 Silero 语音检测模型，首次启动需要联网安装 Python 和依赖。
 
 1. **试一条文字指令。** 右键点击悬浮球，在「对话」里输入「打开计算器」，按 Enter。看到「本地执行」就说明指令已交给 Windows。这一步无需 API Key。
-2. **试一条语音指令。** 默认关麦。左键点击悬浮球，看到声波后说「你好，奶龙，打开记事本」。也可以先说「你好，奶龙」，等提示后在 **10 秒内**说一条指令。
-3. **停止或关麦。** 点击「停止」或按一次 `Esc` 可中断当前任务。左键点击声波可以关麦。双击 `Esc` 可停止任务并暂停监听。
+2. **唤醒语音条。** v0.3.1 默认启用本地唤醒。悬浮球亮绿点时，麦克风正在本地待机。说「你好，奶龙」或左键点球，看到声波后就能连续说「打开记事本」「打开计算器」。也可以直接说「你好，奶龙，打开记事本」。
+3. **收回或关麦。** 点声波收回语音条，启用唤醒词时会返回本地待机。要彻底关麦，右键打开面板，点击顶部「关麦」，或连按两次 `Esc`。只想中断当前任务时，点击「停止」或按一次 `Esc`。
 
-每次唤醒只接收一条语音指令。想直接说指令，可以右键打开 **设置 → 语音与控制**，关闭唤醒词并点击「保存并应用」。唤醒词仅在「本地识别」和「视觉 HTTP」组合下生效，文字输入始终无需唤醒。
+**语音条展开后无需重复唤醒，也没有 10 秒限制。** 唤醒词仅适用于「本地识别」和「视觉 HTTP」组合。若不希望待机时使用麦克风，在 **设置 → 语音与控制** 关闭唤醒词并点击「保存并应用」，之后用左键点球开始对话。文字输入始终无需唤醒。
 
 ## 可以试试这些指令
 
-下表中的每条指令都可以直接输入。使用语音时，默认在指令前加上「你好，奶龙」。
+下表中的每条指令都可以直接输入，也可以在语音条展开后直接说出。
 
 | 想做什么 | 指令示例 |
 | --- | --- |
@@ -63,12 +63,12 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 | 遇到的问题 | 可以先检查 |
 | --- | --- |
-| 说话没有响应 | 确认声波已展开，Windows 已允许访问麦克风。先试「你好，奶龙，打开计算器」。 |
+| 说话没有响应 | 确认 Windows 已允许访问麦克风。若悬浮球没有绿点，先点球展开语音条，再直接说「打开计算器」。 |
 | 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
 | 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
-[v0.3.0](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.0) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.0/SHA256SUMS.txt)。
+[v0.3.1](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.1) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.1/SHA256SUMS.txt)。
 
 ## 从源码开发
 

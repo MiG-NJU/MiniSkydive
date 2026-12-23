@@ -46,7 +46,6 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 _WAKE_PREFIX = re.compile(r"^你[\s，,。.!！、]*好[\s，,。.!！、]*奶\s*[龙龍][\s，,。.!！、？?：:]*")
-_WAKE_SECONDS = 10
 _VOICE_FILLERS = {
     "嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ",
     "uh", "um", "hm", "hmm", "ah", "oh", "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
@@ -576,8 +575,7 @@ class SkydiveAppSession:
         self._ptt_audio = bytearray()
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
-        self._wake_required = False
-        self._wake_until = 0.0
+        self.wake_standby = False
         self._wake_lock = asyncio.Lock()
         self._asr_in_flight: int = 0
         self._utterance_gen: int = 0
@@ -656,6 +654,9 @@ class SkydiveAppSession:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
     async def notify_config_updated(self) -> None:
+        if self.wake_standby and not self._can_listen_for_wake():
+            self._reset_voice_input()
+            await self.emit("live.state", on=False)
         if self._realtime is not None:
             await self._realtime.on_config_updated()
 
@@ -1070,7 +1071,7 @@ class SkydiveAppSession:
         self._partial_asr_task = None
 
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
-        if self._wake_required:
+        if self.wake_standby:
             return  # Never speculate on speech before the wake check.
         if self._partial_asr_task is not None and not self._partial_asr_task.done():
             return
@@ -1131,46 +1132,47 @@ class SkydiveAppSession:
         t = asyncio.create_task(_run_partial())
         self._partial_asr_task = t
 
-    def _set_wake_mode(self, enabled: bool) -> None:
-        self._wake_until = 0.0
-        if enabled != self._wake_required:
-            self._wake_required = enabled
-            self._utterance_gen += 1
-            self._cancel_partial_asr()
-            for task in list(self._asr_tasks):
-                task.cancel()
-            self.runtime.vad.reset()
-            self.runtime.set_soft_pause(False)
+    def _can_listen_for_wake(self) -> bool:
+        return self.runtime.cfg.asr.mode == "local" and not self._realtime_active()
 
-    async def _wake_command(self, pcm16k: bytes, received: float) -> tuple[str, float]:
+    def _reset_voice_input(self) -> None:
+        self.wake_standby = False
+        self._utterance_gen += 1
+        self._cancel_partial_asr()
+        for task in list(self._asr_tasks):
+            task.cancel()
+        self._ptt_audio.clear()
+        self.runtime.vad.reset()
+        self.runtime.set_soft_pause(False)
+
+    async def _wake_command(self, pcm16k: bytes) -> tuple[str, float]:
         # Keep separate utterances in order even when the first ASR call is cold.
         async with self._wake_lock:
-            if self.runtime.cfg.asr.mode != "local" or self._realtime_active():
+            if not self._can_listen_for_wake():
                 return "", 0.0
             ev = await self.runtime.asr.transcribe(pcm16k, 16000)
             text = ev.text.strip()
+            if self.live_on:
+                # A previous queued utterance already expanded the voice bar.
+                return text, ev.elapsed_ms
             prefix = _WAKE_PREFIX.match(text)
-            if prefix:
-                text = text[prefix.end():].strip()
-                if not text:
-                    self._wake_until = time.monotonic() + _WAKE_SECONDS
-                    await self.emit("say", text="我在，请在 10 秒内说指令。")
-                    return "", ev.elapsed_ms
-            elif received > self._wake_until:
+            if not self.wake_standby or not prefix:
                 return "", ev.elapsed_ms
-            if not text or _is_voice_filler(text):
-                return "", ev.elapsed_ms
-            self._wake_until = 0.0
-            return text, ev.elapsed_ms
+            self.wake_standby = False
+            self.live_on = True
+            self._watch_paused_by_escape = False
+            await self.emit("live.state", on=True, awakened=True)
+            await self.set_label("Listening")
+            return text[prefix.end():].strip(), ev.elapsed_ms
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
-        received = time.monotonic()
+        standby = self.wake_standby
 
         async def _run() -> None:
             try:
-                if self._wake_required:
-                    transcript, elapsed_ms = await self._wake_command(pcm16k, received)
+                if standby:
+                    transcript, elapsed_ms = await self._wake_command(pcm16k)
                     if not transcript:
                         return  # No transcript, task, history or model call for ambient speech.
                 else:
@@ -1197,12 +1199,15 @@ class SkydiveAppSession:
                     message=f"Voice transcription unavailable: {str(exc)[:100]}",
                 )
                 await self.set_label("Listening" if self.live_on else "Idle")
-            finally:
-                self._asr_in_flight = max(0, self._asr_in_flight - 1)
+
+        def finished(task: asyncio.Task[None]) -> None:
+            # Cancellation can happen before _run enters its first line.
+            self._asr_tasks.discard(task)
+            self._asr_in_flight -= 1
 
         t = asyncio.create_task(_run())
         self._asr_tasks.add(t)
-        t.add_done_callback(self._asr_tasks.discard)
+        t.add_done_callback(finished)
 
     async def handle_binary(self, raw: bytes) -> None:
         if len(raw) < MEDIA_HEADER.size:
@@ -1238,8 +1243,8 @@ class SkydiveAppSession:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
-            if self.live_on:
-                if self._wake_required and (self._realtime_active() or self.runtime.cfg.asr.mode != "local"):
+            if self.live_on or self.wake_standby:
+                if self.wake_standby and not self._can_listen_for_wake():
                     return
                 if self._realtime_active():
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
@@ -1262,7 +1267,9 @@ class SkydiveAppSession:
                         self._cancel_partial_asr()
                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
-                        if not self._wake_required and self.runtime._state in ("running", "watching"):
+                        if self.wake_standby:
+                            continue
+                        if self.runtime._state in ("running", "watching"):
                             self.runtime.set_soft_pause(True)
                         await self.emit("live.activity", who="user", active=True)
                         await self.set_label("Listening")
@@ -1272,7 +1279,8 @@ class SkydiveAppSession:
                         self._utterance_gen += 1
                         self._cancel_partial_asr()
                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
-                        await self.emit("live.activity", who="user", active=False)
+                        if not self.wake_standby:
+                            await self.emit("live.activity", who="user", active=False)
                         self._spawn_asr_job(ev.pcm)
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
@@ -1290,7 +1298,6 @@ class SkydiveAppSession:
             return
 
         if etype == "session.create":
-            self._set_wake_mode(d.get("wake_word") is True)
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
@@ -1354,8 +1361,6 @@ class SkydiveAppSession:
 
         if etype == "client.state":
             self.client_state.update(d)
-            if "wake_word" in d:
-                self._set_wake_mode(d["wake_word"] is True)
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
@@ -1381,10 +1386,12 @@ class SkydiveAppSession:
             return
 
         if etype == "live.start":
-            self._wake_until = 0.0
+            if self.wake_standby:
+                self._reset_voice_input()
+            else:
+                self.runtime.vad.reset()
             self.live_on = True
             self._watch_paused_by_escape = False
-            self.runtime.vad.reset()
             if hasattr(self.runtime.asr, "prewarm"):
                 asyncio.create_task(self._prewarm_asr())
             asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
@@ -1397,19 +1404,15 @@ class SkydiveAppSession:
             await self.set_label("Listening")
             return
 
-        if etype == "live.stop":
-            self._wake_until = 0.0
+        if etype in ("live.stop", "live.standby"):
             self.live_on = False
-            self._utterance_gen += 1
-            self._cancel_partial_asr()
-            self.runtime.vad.reset()
-            for t in list(self._asr_tasks):
-                t.cancel()
+            self._reset_voice_input()
+            self.wake_standby = etype == "live.standby" and self._can_listen_for_wake()
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason="live_stop")
             if self.runtime._state == "watching":
                 await self.runtime.stop_current(reason="live_stop")
-            await self.emit("live.state", on=False)
+            await self.emit("live.state", on=False, standby=self.wake_standby)
             await self.set_label("Idle")
             return
 
@@ -1437,9 +1440,9 @@ class SkydiveAppSession:
             await self.runtime.stop_current(reason=f"nack:{scope}")
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
             if scope == "escape":
-                if self.live_on:
+                if self.live_on or self.wake_standby:
                     self.live_on = False
-                    self.runtime.vad.reset()
+                    self._reset_voice_input()
                     await self.emit("live.state", on=False)
                 await self.set_label("Paused")
             else:
@@ -1500,7 +1503,7 @@ class SkydiveAppSession:
             return
 
         # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
-        if self._wake_required or not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
+        if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
             return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
@@ -1589,7 +1592,7 @@ class SkydiveAppSession:
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
         while True:
             await asyncio.sleep(0.65)
-            if self._wake_required or not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
+            if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
                 continue
             # Do not compete with slow-thinking frame recorder; only poll when idle or waiting in fast stream
             if not self.runtime.is_idle and not getattr(self.runtime, "_waiting_for_stream", False):
@@ -1638,7 +1641,6 @@ class SkydiveAppSession:
         asyncio.create_task(self._handle_global_esc(is_double))
 
     async def _handle_global_esc(self, is_double: bool) -> None:
-        self._wake_until = 0.0
         self._watch_paused_by_escape = True
         self._utterance_gen += 1
         self._cancel_partial_asr()
@@ -1649,9 +1651,9 @@ class SkydiveAppSession:
         await self.runtime.stop_current(reason="user_esc")
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
-            if self.live_on:
+            if self.live_on or self.wake_standby:
                 self.live_on = False
-                self.runtime.vad.reset()
+                self._reset_voice_input()
                 await self.emit("live.state", on=False)
             await self.set_label("Paused")
         else:
