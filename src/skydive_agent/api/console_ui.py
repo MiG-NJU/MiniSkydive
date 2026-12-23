@@ -9,11 +9,11 @@ Connects directly to `/v1/session` WebSocket:
 from __future__ import annotations
 
 CONSOLE_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MiniSkydive · Phone & Desktop Live Console</title>
+<title>MiniSkydive · Phone &amp; Desktop Live Console</title>
 <style>
   :root {
     --bg: #0b0f19;
@@ -95,29 +95,29 @@ CONSOLE_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <span>🪂 MiniSkydive Console</span>
-    <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText">CONNECTING</span></span>
+    <span data-i18n="brand">🪂 MiniSkydive Console</span>
+    <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText" data-i18n="connecting">CONNECTING</span></span>
   </div>
   <div class="controls">
-    <label style="font-size:12px;color:var(--muted)">Target:</label>
+    <label style="font-size:12px;color:var(--muted)" data-i18n="target">Target:</label>
     <select id="targetSelect">
-      <option value="auto">Auto (Host Desktop)</option>
-      <option value="android">📱 Android Phone (ADB)</option>
-      <option value="windows">🪟 Windows Desktop</option>
-      <option value="macos">🍎 macOS Desktop</option>
+      <option value="auto" data-i18n="targetAuto">Auto (Host Desktop)</option>
+      <option value="android" data-i18n="targetAndroid">📱 Android Phone (ADB)</option>
+      <option value="windows" data-i18n="targetWindows">🪟 Windows Desktop</option>
+      <option value="macos" data-i18n="targetMacos">🍎 macOS Desktop</option>
     </select>
-    <select id="serialSelect" title="ADB Device Serial">
-      <option value="">Auto ADB Device</option>
+    <select id="serialSelect" title="ADB Device Serial" data-i18n-title="serialTitle">
+      <option value="" data-i18n="autoAdb">Auto ADB Device</option>
     </select>
-    <button id="refreshDevBtn" title="Refresh ADB devices">↻</button>
-    <button id="micBtn">🎙 Start Voice</button>
-    <button id="stopBtn" class="danger" style="display:none">■ Stop (Esc)</button>
+    <button id="refreshDevBtn" title="Refresh ADB devices" data-i18n-title="refreshDevices">↻</button>
+    <button id="micBtn" data-i18n="startVoice">🎙 Start Voice</button>
+    <button id="stopBtn" class="danger" style="display:none" data-i18n="stopEsc">■ Stop (Esc)</button>
   </div>
 </header>
 <main>
   <div class="stage">
     <div class="screen-wrap" id="screenWrap">
-      <img id="screenImg" alt="Device Live Screen" src="/v1/device/screenshot.jpg" />
+      <img id="screenImg" alt="Device Live Screen" data-i18n-alt="screenAlt" src="/v1/device/screenshot.jpg" />
       <svg id="inkSvg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
       <div id="captionBox"></div>
     </div>
@@ -125,12 +125,83 @@ CONSOLE_HTML = r"""<!DOCTYPE html>
   <aside class="sidebar">
     <div class="log" id="logBox"></div>
     <footer>
-      <input id="promptInput" placeholder="Speak or type command (Esc to interrupt)..." autocomplete="off" />
-      <button id="sendBtn" class="primary">Send</button>
+      <input id="promptInput" placeholder="Speak or type command (Esc to interrupt)..." data-i18n-placeholder="promptPlaceholder" autocomplete="off" />
+      <button id="sendBtn" class="primary" data-i18n="send">Send</button>
     </footer>
   </aside>
 </main>
 <script>
+const I18N = {
+  en: {
+    title: "MiniSkydive · Phone & Desktop Live Console",
+    brand: "🪂 MiniSkydive Console",
+    connecting: "CONNECTING",
+    target: "Target:",
+    targetAuto: "Auto (Host Desktop)",
+    targetAndroid: "📱 Android Phone (ADB)",
+    targetWindows: "🪟 Windows Desktop",
+    targetMacos: "🍎 macOS Desktop",
+    serialTitle: "ADB Device Serial",
+    autoAdb: "Auto ADB Device",
+    refreshDevices: "Refresh ADB devices",
+    startVoice: "🎙 Start Voice",
+    listeningMute: "🎙 Listening (Click to Mute)",
+    stopEsc: "■ Stop (Esc)",
+    screenAlt: "Device Live Screen",
+    promptPlaceholder: "Speak or type command (Esc to interrupt)...",
+    send: "Send",
+    micDenied: "Mic permission denied: ",
+  },
+  zh: {
+    title: "MiniSkydive · 手机与桌面实时控制台",
+    brand: "🪂 MiniSkydive 控制台",
+    connecting: "连接中",
+    target: "控制目标：",
+    targetAuto: "自动（本机桌面）",
+    targetAndroid: "📱 Android 手机（ADB）",
+    targetWindows: "🪟 Windows 桌面",
+    targetMacos: "🍎 macOS 桌面",
+    serialTitle: "ADB 设备序列号",
+    autoAdb: "自动选择 ADB 设备",
+    refreshDevices: "刷新 ADB 设备",
+    startVoice: "🎙 开始语音",
+    listeningMute: "🎙 正在聆听（点击静音）",
+    stopEsc: "■ 停止（Esc）",
+    screenAlt: "设备实时画面",
+    promptPlaceholder: "说话或输入指令（按 Esc 中断）…",
+    send: "发送",
+    micDenied: "麦克风权限被拒绝：",
+  },
+};
+const STATUS_ZH = {
+  connecting: "连接中", listening: "监听中", hearing: "聆听中", paused: "已暂停", idle: "空闲",
+  working: "工作中", action: "执行中", acting: "执行中", executing: "执行中", thinking: "思考中",
+  planning: "规划中", search: "搜索中", searching: "搜索中", tool: "调用工具", tools: "调用工具",
+  observing: "观察中", offline: "离线", reconnecting: "重连中", error: "出错", ready: "就绪",
+};
+const ROLE_ZH = { user: "你", say: "回复", error: "错误" };
+function detectLang() {
+  const q = new URLSearchParams(location.search).get("lang");
+  const raw = String(q || navigator.language || navigator.userLanguage || "en").toLowerCase();
+  return raw.startsWith("zh") ? "zh" : "en";
+}
+const LANG = detectLang();
+const STR = I18N[LANG] || I18N.en;
+function tr(key) { return STR[key] ?? I18N.en[key] ?? key; }
+function trStatus(lbl) {
+  const raw = String(lbl || "").trim();
+  if (LANG === "zh") return STATUS_ZH[raw.toLowerCase()] || raw;
+  return raw.toUpperCase();
+}
+function applyStaticI18n() {
+  document.documentElement.lang = LANG === "zh" ? "zh-CN" : "en";
+  document.title = tr("title");
+  for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = tr(el.dataset.i18n);
+  for (const el of document.querySelectorAll("[data-i18n-title]")) el.title = tr(el.dataset.i18nTitle);
+  for (const el of document.querySelectorAll("[data-i18n-placeholder]")) el.placeholder = tr(el.dataset.i18nPlaceholder);
+  for (const el of document.querySelectorAll("[data-i18n-alt]")) el.alt = tr(el.dataset.i18nAlt);
+}
+applyStaticI18n();
 const PALETTE = {
   coral:"#FF685C", amber:"#FFB547", gold:"#F5C451", sky:"#38BDF8", cyan:"#22D3EE",
   mint:"#34D399", emerald:"#10B981", green:"#22C55E", rose:"#F472B6", pink:"#EC4899",
@@ -160,7 +231,8 @@ function addLog(role, text) {
   const d = document.createElement("div");
   d.className = "msg " + role;
   const t = new Date().toLocaleTimeString();
-  d.innerHTML = `<div class="meta">${t} · ${role.toUpperCase()}</div><div></div>`;
+  const roleLabel = LANG === "zh" ? (ROLE_ZH[role] || role) : role.toUpperCase();
+  d.innerHTML = `<div class="meta">${t} · ${roleLabel}</div><div></div>`;
   d.lastChild.textContent = text;
   logBox.appendChild(d);
   logBox.scrollTop = logBox.scrollHeight;
@@ -172,7 +244,8 @@ async function loadDeviceInfo() {
     const d = await r.json();
     targetSelect.value = d.configured_target || "auto";
     const curSerial = d.adb_serial || "";
-    serialSelect.innerHTML = '<option value="">Auto ADB Device</option>';
+    serialSelect.innerHTML = '<option value=""></option>';
+    serialSelect.firstChild.textContent = tr("autoAdb");
     for (const dev of (d.adb_devices || [])) {
       const opt = document.createElement("option");
       opt.value = dev.serial;
@@ -279,7 +352,7 @@ function connectWS() {
     const t = msg.type, d = msg.data || {};
     if (t === "computer.label.updated") {
       const lbl = d.detail || d.label || "Listening";
-      statusText.textContent = lbl.toUpperCase();
+      statusText.textContent = trStatus(lbl);
       const working = ["working", "action", "thinking"].includes(lbl.toLowerCase());
       statusDot.className = "dot" + (working ? " working" : (lbl.toLowerCase() === "paused" ? " paused" : ""));
       stopBtn.style.display = working ? "" : "none";
@@ -300,7 +373,7 @@ function connectWS() {
     }
   };
   ws.onclose = () => {
-    statusText.textContent = "RECONNECTING";
+    statusText.textContent = trStatus("Reconnecting");
     setTimeout(connectWS, 1200);
   };
 }
@@ -331,7 +404,7 @@ async function toggleMic() {
   if (micActive) {
     micActive = false;
     micBtn.className = "";
-    micBtn.textContent = "🎙 Start Voice";
+    micBtn.textContent = tr("startVoice");
     if (micStream) micStream.getTracks().forEach(t => t.stop());
     if (audioCtx) audioCtx.close();
     audioCtx = null; micStream = null;
@@ -363,10 +436,10 @@ async function toggleMic() {
     proc.connect(audioCtx.destination);
     micActive = true;
     micBtn.className = "mic-on";
-    micBtn.textContent = "🎙 Listening (Click to Mute)";
+    micBtn.textContent = tr("listeningMute");
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "live.start", data: {} }));
   } catch (err) {
-    addLog("error", "Mic permission denied: " + err.message);
+    addLog("error", tr("micDenied") + err.message);
   }
 }
 micBtn.addEventListener("click", toggleMic);
