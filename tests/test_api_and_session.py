@@ -1359,6 +1359,13 @@ def test_local_api_blocks_cross_origin_host_and_websocket(tmp_path):
         r_host = client.get("/v1/config", headers={"Host": "evil.example"})
         assert r_host.status_code == 403 and r_host.json()["error"] == "host_not_allowed"
 
+        # Same-origin additionally requires matching scheme + host:port authority
+        from skydive_agent.api import server as server_mod
+
+        assert server_mod._origin_allowed("http://192.168.1.5:8790", "192.168.1.5:8790", "http")
+        assert not server_mod._origin_allowed("http://192.168.1.5:9999", "192.168.1.5:8790", "http")
+        assert not server_mod._origin_allowed("https://192.168.1.5:8790", "192.168.1.5:8790", "http")
+
         # WebSocket handshake with a cross-origin Origin is refused before accept
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect("/v1/stream", headers={"Origin": "https://evil.example"}):

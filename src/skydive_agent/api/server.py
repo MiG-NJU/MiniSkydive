@@ -190,20 +190,42 @@ def _host_header_allowed(host_header: str, bound_host: str = "") -> bool:
     return hostname == _host_without_port(bound)
 
 
-def _origin_allowed(origin: str, host_header: str) -> bool:
-    """Only loopback, same-origin, or non-browser (no Origin header) requests are accepted."""
+def _normalize_authority(raw: str) -> str:
+    """Normalize `host[:port]` for origin comparisons (strip default 80/443, keep IPv6 brackets)."""
+    authority = (raw or "").strip().lower()
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end >= 0:
+            rest = authority[end + 1 :]
+            if rest in (":80", ":443"):
+                return authority[: end + 1]
+        return authority
+    if ":" in authority:
+        host, _, port = authority.rpartition(":")
+        if port in ("80", "443"):
+            return host
+    return authority
+
+
+def _origin_allowed(origin: str, host_header: str, request_scheme: str = "") -> bool:
+    """Only loopback, same-origin (scheme+authority), or non-browser (no Origin header) requests are accepted."""
     value = (origin or "").strip().lower()
     if not value:
         return True  # Native clients (Tk / Swift / curl) do not send Origin.
     if value == "null":
         return False
-    match = re.match(r"^https?://([^/]+)$", value)
+    match = re.match(r"^(https?)://([^/]+)$", value)
     if not match:
         return False
-    origin_host = _host_without_port(match.group(1))
+    origin_host = _host_without_port(match.group(2))
     if origin_host in _LOOPBACK_HOSTNAMES:
         return True
-    return origin_host == _host_without_port(host_header)
+    scheme = (request_scheme or "").strip().lower()
+    if scheme:
+        expected = {"ws": "http", "wss": "https"}.get(scheme, scheme)
+        if match.group(1) != expected:
+            return False
+    return _normalize_authority(match.group(2)) == _normalize_authority(host_header)
 
 
 class _LocalRequestGuardMiddleware:
@@ -221,7 +243,7 @@ class _LocalRequestGuardMiddleware:
             blocked: str | None = None
             if host_header and not _host_header_allowed(host_header, self.bound_host):
                 blocked = "host_not_allowed"
-            elif origin and not _origin_allowed(origin, host_header):
+            elif origin and not _origin_allowed(origin, host_header, str(scope.get("scheme") or "")):
                 blocked = "cross_origin_blocked"
             if blocked:
                 if scope["type"] == "websocket":
