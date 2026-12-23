@@ -183,7 +183,7 @@ class UnifiedDualModeLLM:
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
-        if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
+        if d in ("openai", "gemini", "openai_realtime", "gemini_live", "moss_live", "moss-live", "moss"):
             return False
         if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
             return False

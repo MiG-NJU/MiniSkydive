@@ -1,4 +1,4 @@
-"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API & Google Gemini Live API.
+"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API, Google Gemini Live & MOSS-Live 1.1.
 
 Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VLM engine
 (zero modification to `runtime.py`, `memory.py`, or `reflector.py`):
@@ -6,6 +6,9 @@ Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VL
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
   - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
     `clientContent` multi-step GUI continuation, `contextWindowCompression` + `sessionResumption` for 7x24 uptime)
+  - `moss_live`: MOSS-Live 1.1 `/v1/realtime` WebSocket (`attach_session` -> `session_attached` -> `mic_state`,
+    raw 16kHz PCM16 uplink binary frames, `input/output.transcript.done`, `response.audio.context` + 48kHz
+    PCM16 downlink binary frames acked with `playback.*` receipts)
   - Normalizes model coordinates on a `0..1000` grid (`X` horizontal, `Y` vertical) so server-side image
     resizing inside cloud Realtime APIs never causes pixel drift, then maps directly to the session's
     configured `coord_space` and dispatches line-by-line through `_SkydiveWireExecutor`!
@@ -28,7 +31,7 @@ from ..types import ActionCommand, ActionResult, ScreenFrame
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
-    """Return `'openai_realtime'`, `'gemini_live'`, or `None` (standard HTTP VLM mode)."""
+    """Return `'openai_realtime'`, `'gemini_live'`, `'moss_live'`, or `None` (standard HTTP VLM mode)."""
     dialect = (cfg.dialect or "").strip().lower()
     model = (cfg.model or "").strip().lower()
     url = (cfg.base_url or "").strip().lower()
@@ -37,7 +40,11 @@ def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
         return "gemini_live"
     if dialect in ("openai_realtime", "openai-realtime", "realtime"):
         return "openai_realtime"
+    if dialect in ("moss_live", "moss-live", "moss"):
+        return "moss_live"
 
+    if "mosi.cn" in url or model.startswith("moss") or "moss-live" in model or "moss_live" in model:
+        return "moss_live"
     if "bidigeneratecontent" in url or ("gemini" in model and ("-live" in model or "_live" in model or model.endswith("live"))):
         return "gemini_live"
     if (url.startswith(("ws://", "wss://")) and "/realtime" in url) or ("realtime" in model and "gemini" not in model):
@@ -91,12 +98,54 @@ _STALE_DEFAULT_URLS = {
 
 
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
-    """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
+    """Construct `(ws_url, headers)` for OpenAI Realtime, Google Gemini Live or MOSS-Live 1.1."""
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
-        model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-4o-realtime-preview"
+        if provider == "moss_live":
+            model = "moss-live-1.1"
+        else:
+            model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-4o-realtime-preview"
+    elif provider == "moss_live" and model in ("gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"):
+        model = "moss-live-1.1"
     token = sanitize_api_token(cfg.api_key())
+
+    if provider == "moss_live":
+        # MOSS-Live (`/v1/realtime?model=moss-live-1.1`); API key goes in Authorization only (no OpenAI-Beta).
+        low_url = raw_url.lower()
+        stale_or_other = (
+            low_url in _STALE_DEFAULT_URLS
+            or "api.openai.com" in low_url
+            or "generativelanguage.googleapis.com" in low_url
+        )
+        if stale_or_other or not raw_url:
+            ws_url = "wss://api.mosi.cn/v1/realtime"
+        elif raw_url.startswith(("ws://", "wss://")):
+            ws_url = raw_url
+            if not urlparse(ws_url).path or urlparse(ws_url).path == "/":
+                ws_url = ws_url.rstrip("/") + "/v1/realtime"
+        elif raw_url.startswith(("http://", "https://")):
+            scheme_ws = "ws://" if raw_url.startswith("http://") else "wss://"
+            parsed = urlparse(raw_url)
+            path = parsed.path.rstrip("/")
+            if path.endswith("/realtime"):
+                ws_url = scheme_ws + raw_url.split("://", 1)[1]
+            elif path.endswith("/v1"):
+                ws_url = scheme_ws + raw_url.split("://", 1)[1] + "/realtime"
+            else:
+                ws_url = scheme_ws + raw_url.split("://", 1)[1] + ("/realtime" if path else "/v1/realtime")
+        else:
+            ws_url = "wss://api.mosi.cn/v1/realtime"
+
+        parsed = urlparse(ws_url)
+        q = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if model and "model" not in q:
+            q["model"] = model
+        final_url = urlunparse(parsed._replace(query=urlencode(q)))
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return final_url, headers
 
     if provider == "gemini_live":
         if raw_url.startswith(("ws://", "wss://")) and "/v1/realtime" not in raw_url.lower():
@@ -282,6 +331,12 @@ class RealtimeSessionBridge:
         self._turn_t0: float = 0.0
         self.last_ttft_ms: float | None = None
 
+        # MOSS-Live 1.1 session/audio state
+        self._moss_session_id: str | None = None
+        self._moss_audio_ctx: dict[str, str] | None = None
+        self._moss_run: dict[str, str] | None = None
+        self._moss_turn_open: bool = False
+
     def active_provider(self) -> str | None:
         return resolve_realtime_provider(self._get_cfg())
 
@@ -359,12 +414,24 @@ class RealtimeSessionBridge:
             except Exception:
                 return False
 
+    async def _ws_send_bytes(self, data: bytes) -> bool:
+        ws = self._ws
+        if ws is None or not data:
+            return False
+        async with self._send_lock:
+            try:
+                await ws.send_bytes(data)
+                return True
+            except Exception:
+                return False
+
     def _reset_turn_state(self, *, reset_steps: bool = False) -> None:
         self._line_buf = ""
         self._turn_acted_gui = False
         self._turn_saw_terminal = False
         self._turn_any_cmd = False
         self._turn_cancelled = False
+        self._moss_turn_open = False
         self._turn_t0 = time.perf_counter()
         self.last_ttft_ms = None
         if reset_steps:
@@ -381,6 +448,11 @@ class RealtimeSessionBridge:
         if self.provider == "openai_realtime" and self._ws is not None:
             await self._ws_send({"type": "response.cancel"})
             await self._ws_send({"type": "input_audio_buffer.clear"})
+        if self.provider == "moss_live":
+            # MOSS-Live barge-in is handled server-side (response.interrupted / response.audio.stop);
+            # only clear local playback context here.
+            self._moss_audio_ctx = None
+            self._moss_run = None
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
             await self._close_task("cancelled", reason)
@@ -404,6 +476,13 @@ class RealtimeSessionBridge:
         elif self.provider == "openai_realtime":
             b64 = base64.b64encode(pcm24k).decode("ascii")
             await self._ws_send({"type": "input_audio_buffer.append", "audio": b64})
+        elif self.provider == "moss_live":
+            # Raw 16 kHz mono PCM S16LE binary frames, no header (MOSS-Live `standard` profile).
+            if not self._ready.is_set():
+                return
+            pcm16k = self._pcm24_to_16k(pcm24k)
+            if pcm16k:
+                await self._ws_send_bytes(pcm16k)
 
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         self._frame_dirty_for_openai = True
@@ -496,6 +575,11 @@ class RealtimeSessionBridge:
                 }
             )
             await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+            return True
+
+        if self.provider == "moss_live":
+            self._moss_turn_open = True
+            await self._moss_send_user_text(f"User request: {goal}\nEmit executable action line(s) now.")
             return True
 
         # Gemini Live `clientContent`
@@ -621,6 +705,9 @@ class RealtimeSessionBridge:
                         }
                     }
                 )
+            elif self.provider == "moss_live":
+                self._moss_turn_open = True
+                await self._moss_send_user_text(cont_prompt, instructions=cont_prompt)
             return
 
         if self._active_turn_opened_task:
@@ -667,6 +754,9 @@ class RealtimeSessionBridge:
                         )
                         self._ready.set()
                         await self._consume_openai_realtime(ws)
+                    elif provider == "moss_live":
+                        await self._ws_send({"action": "attach_session", "session_id": None})
+                        await self._consume_moss_live(ws)
                     else:
                         raw_model = sanitize_ascii_field(cfg.model) or "gemini-2.0-flash-live-001"
                         model_path = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
@@ -699,6 +789,176 @@ class RealtimeSessionBridge:
                 await asyncio.sleep(1.5)
             finally:
                 self._ws = None
+
+    async def _moss_send_user_text(self, text: str, *, instructions: str | None = None) -> None:
+        """Add a text message to the MOSS-Live conversation and trigger one reply."""
+        body = (text or "").strip()
+        if not body:
+            return
+        await self._ws_send(
+            {
+                "action": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": body[:8000]},
+            }
+        )
+        instr = (
+            instructions
+            or (
+                "Respond to the latest user message. If desktop control is needed, emit executable action lines "
+                '(one command per line, e.g. click X Y left, say "...", done "...").'
+            )
+        ).strip()[:4000]
+        await self._ws_send(
+            {
+                "action": "response.create",
+                "response": {"instructions": instr, "interrupt": True},
+            }
+        )
+
+    async def _consume_moss_live(self, ws: Any) -> None:
+        """Consume MOSS-Live 1.1 events: JSON `{action, data}` mixed with raw 48 kHz PCM16 binary frames."""
+        async for raw in ws:
+            if isinstance(raw, (bytes, bytearray)):
+                pcm = bytes(raw)
+                if not pcm:
+                    continue
+                ctx = self._moss_audio_ctx or self._moss_run or {}
+                self._moss_audio_ctx = None
+                run_id = str(ctx.get("run_id") or "")
+                turn_id = str(ctx.get("turn_id") or "")
+                chunk_id = str(ctx.get("chunk_id") or "")
+                await self._emit(
+                    "live.audio",
+                    pcm16_base64=base64.b64encode(pcm).decode("ascii"),
+                    sample_rate=48000,
+                    format="pcm_s16le",
+                    channels=1,
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    chunk_id=chunk_id,
+                )
+                # No local playback queue in this bridge: ack each chunk as soon as it is forwarded.
+                if run_id and turn_id and chunk_id:
+                    await self._ws_send(
+                        {
+                            "action": "playback.chunk.completed",
+                            "run_id": run_id,
+                            "turn_id": turn_id,
+                            "chunk_id": chunk_id,
+                        }
+                    )
+                continue
+
+            if not isinstance(raw, str):
+                continue
+            try:
+                msg = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(msg, dict):
+                continue
+            action = str(msg.get("action") or "")
+            data = msg.get("data")
+            if not isinstance(data, dict):
+                data = {}
+
+            if action == "session_attached":
+                self._moss_session_id = str(data.get("session_id") or "")
+                self._ready.set()
+                await self._ws_send({"action": "mic_state", "enabled": True})
+            elif action == "input.speech.started":
+                await self.cancel_current(reason="barge_in")
+                self._reset_turn_state(reset_steps=True)
+                await self._emit("live.activity", who="user", active=True)
+                await self._set_label("Listening", None)
+            elif action == "input.speech.stopped":
+                await self._emit("live.activity", who="user", active=False)
+                self._turn_t0 = time.perf_counter()
+            elif action == "input.transcript.updated":
+                tr = str(data.get("text") or "").strip()
+                if tr:
+                    await self._emit("live.transcript", role="user", text=tr, final=False)
+            elif action == "input.transcript.done":
+                tr = str(data.get("text") or "").strip()
+                if tr:
+                    await self._emit("live.transcript", role="user", text=tr, final=True)
+                    if not self._active_turn_opened_task:
+                        self._active_turn_opened_task = True
+                        await self._open_task(tr)
+                if self._turn_t0 <= 0:
+                    self._turn_t0 = time.perf_counter()
+                self._moss_turn_open = True
+            elif action == "input.completed":
+                if (
+                    str(data.get("outcome") or "") == "no_response"
+                    and self._active_turn_opened_task
+                    and not self._turn_cancelled
+                ):
+                    self._moss_turn_open = False
+                    self._active_turn_opened_task = False
+                    await self._close_task("no_response", "no_response")
+                    await self._set_label("Listening", None)
+            elif action == "response.created":
+                self._moss_turn_open = True
+                run_id = str(data.get("run_id") or "")
+                turn_id = str(data.get("turn_id") or "")
+                if run_id or turn_id:
+                    self._moss_run = {"run_id": run_id, "turn_id": turn_id}
+                if self._turn_t0 <= 0:
+                    self._turn_t0 = time.perf_counter()
+            elif action == "output.transcript.updated":
+                tr = str(data.get("text") or "").strip()
+                if tr:
+                    await self._emit("live.transcript", role="assistant", text=tr, final=False)
+            elif action == "output.transcript.done":
+                tr = str(data.get("text") or "").strip()
+                if tr:
+                    await self._emit("live.transcript", role="assistant", text=tr, final=True)
+                    self._enqueue_text_delta(tr + "\n")
+            elif action == "response.audio.started":
+                run_id = str(data.get("run_id") or "")
+                turn_id = str(data.get("turn_id") or "")
+                if run_id or turn_id:
+                    self._moss_run = {"run_id": run_id, "turn_id": turn_id}
+                if self._turn_t0 <= 0:
+                    self._turn_t0 = time.perf_counter()
+            elif action == "response.audio.context":
+                self._moss_audio_ctx = {
+                    "run_id": str(data.get("run_id") or ""),
+                    "turn_id": str(data.get("turn_id") or ""),
+                    "chunk_id": str(data.get("chunk_id") or ""),
+                }
+            elif action == "response.audio.done":
+                run_id = str(data.get("run_id") or "")
+                turn_id = str(data.get("turn_id") or "")
+                self._moss_audio_ctx = None
+                if run_id and turn_id:
+                    self._moss_run = {"run_id": run_id, "turn_id": turn_id}
+                    await self._ws_send(
+                        {"action": "playback.completed", "run_id": run_id, "turn_id": turn_id}
+                    )
+            elif action in ("response.audio.stop", "response.interrupted"):
+                self._moss_audio_ctx = None
+            elif action == "response.ended":
+                status = str(data.get("status") or "")
+                if status == "completed":
+                    if self._moss_turn_open:
+                        self._moss_turn_open = False
+                        self._enqueue_turn_complete()
+                elif status in ("failed", "aborted") and self._active_turn_opened_task and not self._turn_cancelled:
+                    self._moss_turn_open = False
+                    self._active_turn_opened_task = False
+                    await self._close_task(status, status)
+                    await self._set_label("Listening", None)
+            elif action == "session.closed":
+                self._moss_session_id = None
+                self._moss_audio_ctx = None
+            elif action == "error":
+                err_obj = data.get("error")
+                if not isinstance(err_obj, dict):
+                    err_obj = {}
+                err_msg = str(err_obj.get("message") or data.get("message") or "MOSS-Live error")
+                await self._emit("error", code="realtime", message=err_msg[:200])
 
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
