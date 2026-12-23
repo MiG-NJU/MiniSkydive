@@ -1,3 +1,5 @@
+> 本页保留上游项目的跨平台说明。使用本仓库的 Windows 版本，请查看 [Windows 首页](README.md) 或[下载最新正式版](https://github.com/luckily268/MiniSkydive/releases/latest)。
+
 <div align="center">
   <a href="https://miniskydive.github.io"><img src="assets/banner.png" width="100%" alt="MiniSkydive — 对 OpenAI Skydive 的开源探索" /></a>
   <p><strong>You Speak, I Act</strong> — 开源的 Skydive 风格桌面 Agent</p>
@@ -19,7 +21,7 @@
   </p>
 
   <p>
-    <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
+    <a href="README.en.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
   </p>
 </div>
 

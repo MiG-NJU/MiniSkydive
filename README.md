@@ -1,303 +1,105 @@
-<div align="center">
-  <a href="https://miniskydive.github.io"><img src="assets/banner.png" width="100%" alt="MiniSkydive — An Open-Source Exploration of OpenAI's Skydive" /></a>
-  <p><strong>You Speak, I Act</strong> — An open-source Skydive style desktop agent</p>
-  <p><strong>macOS · Windows · Linux · Android Phone · MCP/Skill</strong></p>
-  <p><sub>💡 <strong>Platform Note:</strong> <strong>macOS</strong> currently delivers the best &amp; complete native experience; other OS builds (<strong>Windows · Linux · Android</strong>) are preview releases for early testing.</sub></p>
-  <p>
-    <a href="https://arxiv.org/pdf/2612.35593"><img src="https://img.shields.io/badge/arXiv-2612.35593-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv Paper (2612.35593)" /></a>
-    <a href="skydive-arena"><img src="https://img.shields.io/badge/Benchmark-Skydive--Arena%20(13%20Tasks)-ea580c?style=flat-square&logo=googlechrome&logoColor=white" alt="Skydive-Arena Benchmark" /></a>
-    <br />
-    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg"><img src="https://img.shields.io/badge/macOS-.dmg-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
-    <a href="docs/windows.md"><img src="https://img.shields.io/badge/Windows-.exe-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows App (.exe)" /></a>
-    <a href="docs/linux.md"><img src="https://img.shields.io/badge/Linux-.run-f59e0b?style=flat-square&logo=linux&logoColor=white" alt="Linux App (.run)" /></a>
-    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk"><img src="https://img.shields.io/badge/Phone-Android%20(.apk)-65a30d?style=flat-square&logo=android&logoColor=white" alt="Android Phone" /></a>
-    <a href="plugin/skydive-computer-use"><img src="https://img.shields.io/badge/Skill-MCP%20%2F%20SKILL.md-7c3aed?style=flat-square" alt="MCP Plugin & Skill" /></a>
-    <br />
-    <a href="#open-api-configuration-url-model--token"><img src="https://img.shields.io/badge/API-HTTP%20VLM%20%C2%B7%20OpenAI%20Realtime%20%C2%B7%20Gemini%20Live-334155?style=flat-square" alt="HTTP VLM & Realtime API" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-475569?style=flat-square" alt="Apache-2.0 License" /></a>
-    <a href="#community"><img src="https://img.shields.io/badge/WeChat-Group-07c160?style=flat-square&logo=wechat&logoColor=white" alt="Join the MiniSkydive WeChat group" /></a>
-  </p>
+# MiniSkydive for Windows
 
-  <p>
-    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
-  </p>
-</div>
+**“你好，奶龙，打开记事本。”**
 
-<p align="center">
-  [<a href="https://miniskydive.github.io">🌐 Project Homepage</a>] &nbsp;|&nbsp; [<a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a>] &nbsp;|&nbsp; [<a href="skydive-arena">🏟️ Skydive-Arena Benchmark</a>]
-  <br />
-  [<a href="https://youtu.be/8TUHeB0NAtU">📽️ Demo Video (English)</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/d3icdHYXgNI">📽️ 演示视频（中文）</a>]
-</p>
-<p align="center">
-  
-https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
+MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
 
-</p>
+[**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
 
-<p align="center">
-  <b>🔊 Sound ON for the full experience!</b>
-</p>
+![左键点击悬浮球展开麦克风声波，再次点击声波关麦](docs/WIN-001-wave.gif)
 
-<br />
+## 第一次使用
 
-<p align="center">
-  <img src="assets/framework.svg" alt="MiniSkydive Core Capabilities" width="100%" />
-</p>
+适用于 **Windows 10 / 11 x64**。安装版运行下载的 `Setup.exe` 即可。ZIP 版请完整解压到可写目录，再双击 `MiniSkydive.exe`。两个版本都包含 SenseVoice 语音识别模型和 Silero 语音检测模型，首次启动需要联网安装 Python 和依赖。
 
-<br />
+1. **试一条文字指令。** 右键点击悬浮球，在「对话」里输入「打开计算器」，按 Enter。看到「本地执行」就说明指令已交给 Windows。这一步无需 API Key。
+2. **试一条语音指令。** 默认关麦。左键点击悬浮球，看到声波后说「你好，奶龙，打开记事本」。也可以先说「你好，奶龙」，等提示后在 **10 秒内**说一条指令。
+3. **停止或关麦。** 点击「停止」或按一次 `Esc` 可中断当前任务。左键点击声波可以关麦。双击 `Esc` 可停止任务并暂停监听。
 
-## Method
+每次唤醒只接收一条语音指令。想直接说指令，可以右键打开 **设置 → 语音与控制**，关闭唤醒词并点击「保存并应用」。唤醒词仅在「本地识别」和「视觉 HTTP」组合下生效，文字输入始终无需唤醒。
 
-<p align="center">
-  <img src="assets/method.svg" alt="MiniSkydive Method Overview" width="100%" />
-</p>
+## 可以试试这些指令
 
-- **Real-Time Streaming (Act Before You Finish)**: Listens to your voice and watches screen changes continuously — starting actions before you finish speaking, reacting automatically when the screen updates, and stopping immediately whenever you interrupt.
-- **Fast Action &amp; Deep Planning**: Fast mode executes GUI actions and voice replies immediately without thinking delay; planning mode checks whether the task actually succeeded, recalls past screens, and runs shell tools while new frames keep recording in the background.
-- **Computer Memory**: *The boundary of memory is the boundary of your computer* — breaking app silos so anything accessible on your Mac (browsers, local files, docs, chats, terminals, and IDEs) can be remembered and recalled by time range.
+下表中的每条指令都可以直接输入。使用语音时，默认在指令前加上「你好，奶龙」。
 
-<br />
+| 想做什么 | 指令示例 |
+| --- | --- |
+| 启动应用 | 打开微信、打开 VS Code、打开画图 |
+| 打开系统工具 | 打开文件资源管理器、打开任务管理器、打开系统设置 |
+| 访问网站 | 打开 GitHub、打开百度、打开 B 站 |
+| 调节音量 | 调高音量、调低音量、切换静音 |
+| 控制播放 | 上一首、下一首、切换播放暂停 |
 
-## Skydive-Arena Benchmark
+本地执行器只匹配[预设的单条指令](src/skydive_agent/actions/local_windows.py)。例如，「打开记事本」在本机执行，「打开记事本，写一份周会提纲」会交给模型处理。打开应用前需先安装对应程序，访问网站仍需网络。
 
-<p align="center">
-  <a href="skydive-arena"><img src="assets/skydive-arena-overview.png" alt="Skydive-Arena Overview" width="100%" /></a>
-</p>
+## 配置 AI 任务
 
-Existing desktop suites freeze the environment while an agent thinks, whereas streaming dialogue benchmarks exclude GUI control. To bridge this evaluation gap, we introduce [**Skydive-Arena**](skydive-arena) — a controlled real-time desktop benchmark of **13 interactive tasks** across **5 capability categories** (**A: Dynamic Vision**, **B: Audio-Visual Coordination**, **C: Real-Time Collaboration**, **D: Long-Horizon Memory**, and **E: Comprehensive Challenges**). Every task runs under a deterministic **non-blocking world clock** with pre-synthesized bilingual speech/audio streams, a black-box screen/audio + mouse/keyboard interface, manually calibrated multi-level difficulty ladders, and objective **1,000-point programmatic scoring**.
+右键点击悬浮球或声波，打开 **设置 → 模型**，选择协议，填写服务商提供的接口地址、模型名称和 API 密钥，然后点击「保存并应用」。需要读取屏幕时，请选择支持图像输入的模型。
 
-- **Play or Evaluate Locally**: All 13 interactive environments (including WebGL 2 + MuJoCo 3D physics and Univer Sheets) run **100% offline** in any desktop browser (`open skydive-arena/index.html?lang=en`), with built-in standardized agent prompts and programmatic JSON score export in [**`skydive-arena/`**](skydive-arena).
+| 思考模式 | 生成操作时 | 复核操作结果时 |
+| --- | --- | --- |
+| 自动（默认） | 关闭 | 开启 |
+| 开启 | 开启 | 开启 |
+| 关闭 | 关闭 | 关闭 |
 
-<br />
+关闭思考后仍会按原有策略复核操作结果。本地常用指令不受此设置影响。OpenAI Realtime 和 Gemini Live 使用各自的实时语音协议，不支持这个开关。
 
-## Quantitative Results
+<details>
+<summary>查看模型设置界面</summary>
 
-We evaluate **MiniSkydive** across three core capabilities required for live human–AI desktop collaboration: complex desktop task execution (**OSWorld-Verified**), real-time interactive control ([**Skydive-Arena**](skydive-arena)), and proactive streaming interaction (**OmniInteract**). To isolate system design from model capacity, MiniSkydive, Baseline CUA (turn-based multi-turn pre-action reasoning), Freefall, and Open-Skydive all share the same **DeepSeek-V4.1-Flash** backbone.
+![模型设置中的协议、思考模式、接口地址和模型名称](docs/windows-thinking-mode.png)
 
-### 1. Complex Desktop Task Execution (`OSWorld-Verified`)
+</details>
 
-*All 360 Ubuntu desktop tasks evaluated at 1920×1080 resolution within a strict 30-step budget (pure screenshot-only GUI control with lightweight DeepSeek-V4.1-Flash), reporting mean task score (Avg), strict binary success rate (SR), and average steps.*
+### 数据与费用
 
-| Method | Category | Avg (%) ↑ | SR (%) ↑ | Avg Steps ↓ |
-| :--- | :--- | :---: | :---: | :---: |
-| Baseline CUA | System-2-Based CUA | 47.2 | 46.7 | 20.6 |
-| GUI-Owl-1.5-32B | System-2-Based CUA | 39.2 | 38.6 | 28.2 |
-| OpenCUA-72B | System-2-Based CUA | 30.1 | 29.4 | **16.8** |
-| Freefall | Real-Time CUA | 19.4 | 19.2 | 26.4 |
-| Open-Skydive | Real-Time CUA | 14.4 | 14.2 | 27.3 |
-| Qwen3-Omni-30B | Full-Duplex / Omni-Modal | 5.0 | 5.0 | 28.7 |
-| MiniCPM-o 4.5 | Full-Duplex / Omni-Modal | 0.3 | 0.3 | 29.8 |
-| **MiniSkydive (Ours)** | **Training-Free Full-Duplex** | **47.5** | **47.2** | **16.8** |
+- **屏幕与操作**　正式版连接后会向本机后端发送初始屏幕画面。AI 任务可能将屏幕内容和对话上下文发送给所选服务商，并执行真实的鼠标和键盘操作。
+- **语音与费用**　默认由本机 SenseVoice 转写语音。远程语音识别、实时语音和云端模型可能产生费用。匹配本地指令时无需调用视觉模型。
+- **密钥与历史**　Windows 客户端将填写的密钥明文保存在 `%LOCALAPPDATA%\MiniSkydive\settings.json`。请勿分享此文件。面板中的「历史」显示本次打开后的最近 50 轮对话，后端另有本地会话记录。
 
-### 2. Real-Time Interactive Control ([`Skydive-Arena`](skydive-arena))
+## 更新与排查
 
-*Scores out of 1,000 per task; bold indicates best open-source performance (see [`skydive-arena/README.md`](skydive-arena/README.md) for all 13 per-task scores).*
+右键打开面板，点击 **检查更新**。发现新版后点击「前往下载」，退出旧客户端后再安装。正式版默认在启动时检查一次，开关位于 **设置 → 通用**。程序不会自动运行安装包。
 
-| Method | Avg ↑ | A: Vision | B: AV | C: Collab | D: Memory | E: Comp. |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| *Skydive (Closed-Source Proprietary)* | *814.7* | *742.0* | *787.3* | *955.0* | *991.0* | *713.2* |
-| Baseline CUA | 342.8 | 316.5 | 47.7 | 594.0 | 589.5 | 328.2 |
-| GUI-Owl-1.5-32B | 61.9 | 97.5 | 61.3 | 28.5 | 85.0 | 49.8 |
-| OpenCUA-72B | 33.2 | 65.5 | 42.3 | 34.0 | 16.0 | 18.2 |
-| Freefall | 200.4 | 202.0 | 3.3 | 538.5 | 208.5 | 174.2 |
-| Open-Skydive | 226.8 | 214.0 | 95.3 | 524.0 | 173.5 | 209.8 |
-| Qwen3-Omni-30B | 45.8 | 57.5 | 43.3 | 111.0 | 29.5 | 17.5 |
-| MiniCPM-o 4.5 | 12.3 | 19.5 | 0.0 | 35.5 | 0.0 | 12.5 |
-| **MiniSkydive (Ours)** | **453.0** | **335.5** | **158.3** | **784.5** | **740.0** | **423.5** |
+| 遇到的问题 | 可以先检查 |
+| --- | --- |
+| 说话没有响应 | 确认声波已展开，Windows 已允许访问麦克风。先试「你好，奶龙，打开计算器」。 |
+| 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
+| 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
+| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
-### 3. Proactive Streaming Interaction (`OmniInteract`)
+[v0.3.0](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.0) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.0/SHA256SUMS.txt)。
 
-*`†` denotes published reference scores from OmniInteract.*
+## 从源码开发
 
-| Method | Global ↑ | 1Q1A | Proactive | Nested | Multi-Turn | Realtime | NCCS | Latency (ms) ↓ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Baseline CUA | 0.4158 | 0.5187 | 0.3450 | 0.5191 | 0.5186 | **0.5733** | 0.0790 | 1,786 |
-| Freefall | 0.4023 | 0.5025 | 0.3238 | 0.5254 | 0.4953 | 0.5450 | 0.0802 | 977 |
-| Open-Skydive | 0.4911 | 0.6129 | 0.7894 | 0.5736 | 0.6252 | 0.5706 | 0.1107 | 1,001 |
-| Qwen3.5-Omni Flash Realtime† | 0.3230 | 0.4010 | 0.1080 | 0.3790 | – | 0.5240 | 0.0120 | – |
-| Gemini 2.5 Flash Live† | 0.3440 | 0.4280 | 0.1210 | 0.3980 | – | 0.5530 | 0.0010 | – |
-| AURA† | 0.3630 | 0.4670 | 0.5490 | 0.5960 | – | 0.3760 | 0.2700 | – |
-| Qwen3-Omni-30B | 0.3649 | 0.4845 | 0.6331 | 0.4678 | 0.4890 | 0.4397 | 0.0739 | 1,875 |
-| MiniCPM-o 4.5 | 0.3445 | 0.4209 | 0.6662 | 0.5753 | 0.3695 | 0.2700 | 0.2869 | 897 |
-| **MiniSkydive (Ours)** | **0.4940** | **0.6755** | **0.8284** | **0.8072** | **0.6307** | 0.5620 | **0.5309** | **865** |
+准备 Git 和带 Tkinter 的 Python 3.11 或更高版本。在 PowerShell 中运行以下命令。如果已用 VS Code 打开仓库，直接从第三行开始。
 
-<br />
-
-## Open API Configuration (URL, Model &amp; Token)
-
-Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API**, or **Google Gemini Live WebSocket API**, plus toggleable **Virtual AI Cursor** (`↖ AI` pointer glide indicator). Configure your **Protocol Mode**, **URL**, **Model**, and **API Token** in whichever way fits your workflow:
-
-| Method | How to Configure |
-| :--- | :--- |
-| **Desktop App UI (`macOS` / `Windows` / `Linux`)** | Click **`⚙`** on the Floating Bar (or **Settings → API &amp; Model** on macOS) → select **HTTP VLM**, **OpenAI Realtime**, or **Gemini Live**, toggle **Virtual AI Cursor**, enter **URL**, **Model**, and **API Token** → **Save &amp; Apply** (hot-switches live without restart) |
-| **Local `.env.local`** | `cp .env.example .env.local` and set `SKYDIVE_API_BASE_URL`, `SKYDIVE_MODEL`, `SKYDIVE_API_TOKEN` *(git-ignored)* |
-| **Project [`config.toml`](config.toml)** | Edit `dialect` (`deepseek` / `openai_realtime` / `gemini_live`), `base_url`, `model`, and `virtual_cursor` under `[llm]` and `[agent]` |
-| **Runtime HTTP API** | Live-switch without restarting via `GET` / `POST http://127.0.0.1:8790/v1/config` |
-
-```bash
-# Example 1: HTTP Vision LLM (/v1/chat/completions) + Virtual AI Cursor
-curl -X POST http://127.0.0.1:8790/v1/config \
-  -H "Content-Type: application/json" \
-  -d '{
-    "dialect": "deepseek",
-    "url": "https://api.example.com/v1",
-    "model": "your-vision-model",
-    "token": "sk-your-vision-llm-api-key",
-    "virtual_cursor": true,
-    "asr": { "mode": "local" }
-  }'
-
-# Example 2: Full-duplex OpenAI Realtime API (or dialect="gemini_live" for Gemini Live)
-curl -X POST http://127.0.0.1:8790/v1/config \
-  -H "Content-Type: application/json" \
-  -d '{
-    "dialect": "openai_realtime",
-    "url": "wss://api.openai.com/v1/realtime",
-    "model": "gpt-4o-realtime-preview",
-    "token": "sk-your-openai-api-key",
-    "virtual_cursor": true
-  }'
-```
-
-> **Model &amp; Protocol Support:**
-> - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
-> - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
-> - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
-
-<br />
-
-## Quick Start
-
-> **Platform Experience Note:** **macOS** currently provides the best and most complete native experience (SwiftUI + ScreenCaptureKit + Metal overlay). **Windows, Linux, and Android** versions are currently preview builds intended for hands-on trial — feedback and community contributions are welcome!
-
-<div align="center">
-<table>
-  <tr>
-    <td align="center" width="20%">
-      <img src="assets/platforms/macos.svg" width="38" height="38" alt="macOS" /><br />
-      <strong>macOS</strong><br />
-      <sub>★ Best Experience</sub><br />
-      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg">Apple Silicon (.dmg)</a> · <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-x86_64.dmg">Intel (.dmg)</a>
-    </td>
-    <td align="center" width="20%">
-      <img src="assets/platforms/windows.svg" width="38" height="38" alt="Windows" /><br />
-      <strong>Windows</strong><br />
-      <sub>Preview (For Trial)</sub><br />
-      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe">Windows 10/11 (.exe)</a> · <a href="docs/windows.md">Guide</a>
-    </td>
-    <td align="center" width="20%">
-      <img src="assets/platforms/linux.svg" width="38" height="38" alt="Linux" /><br />
-      <strong>Linux</strong><br />
-      <sub>Preview (For Trial)</sub><br />
-      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Linux-x86_64.run">Linux x86_64 (.run)</a> · <a href="docs/linux.md">Guide</a>
-    </td>
-    <td align="center" width="20%">
-      <img src="assets/platforms/android.svg" width="38" height="38" alt="Phone" /><br />
-      <strong>Phone</strong><br />
-      <sub>Preview (Android &amp; ADB)</sub><br />
-      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk">Android (.apk)</a> · <a href="docs/phone.md">Guide</a>
-    </td>
-    <td align="center" width="20%">
-      <img src="assets/platforms/plugin.svg" width="38" height="38" alt="Skill & Plugin" /><br />
-      <strong>Skill / Plugin</strong><br />
-      <sub>✓ MCP &amp; Universal Skill</sub><br />
-      <a href="plugin/skydive-computer-use">MCP Server</a> · <a href="plugin/skydive-computer-use/skills/skydive-computer-use/SKILL.md">SKILL.md</a>
-    </td>
-  </tr>
-</table>
-</div>
-
-**Option 1 · Native App Installers (macOS `.dmg`, Windows `.exe`, Linux `.run`)**
-
-- **macOS 14+ (Apple Silicon &amp; Intel)**: Download [**`MiniSkydive-macOS-arm64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg) (Apple Silicon) or [**`MiniSkydive-macOS-x86_64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-x86_64.dmg) (Intel), drag `MiniSkydive.app` into **Applications**, launch it, and configure your model in **Settings → API &amp; Model** (local `SenseVoice-Small int8` ASR runs out of the box).
-- **Windows 10/11 (x64)**: Download [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) (or portable [`.zip`](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)), double-click to install &amp; launch, then click **`⚙`** on the Floating Bar to pick **HTTP VLM / OpenAI Realtime / Gemini Live**, enter your API Key, and toggle **Virtual AI Cursor** (see [Windows Guide](docs/windows.md)).
-- **Linux (x86_64)**: Download [**`MiniSkydive-Linux-x86_64.run`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Linux-x86_64.run) (or portable [`.tar.gz`](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Linux-x86_64.tar.gz)) and run `chmod +x MiniSkydive-Linux-x86_64.run && ./MiniSkydive-Linux-x86_64.run` (see [Linux Guide](docs/linux.md)).
-
-**Option 2 · Build &amp; Run from Source**
-
-**Requirements:** macOS 14+ (Apple Silicon or Intel), Xcode Command Line Tools (`xcode-select --install`), Python 3.11+ (or `uv`), and any OpenAI-compatible **vision-capable** LLM API.
-
-```bash
-git clone https://github.com/MiG-NJU/MiniSkydive.git
+```powershell
+git clone https://github.com/luckily268/MiniSkydive.git
 cd MiniSkydive
-
-# 1. Install dependencies & build the native macOS app
-./install.sh
-
-# 2. Configure your API Base URL, Model & Token (or enter them directly in the App UI)
-cp .env.example .env.local
-
-# 3. Launch MiniSkydive
-./start_app.sh
+.\windows\install_windows.bat
+.\windows\preview.bat
 ```
 
-> On first launch, grant `MiniSkydive` **Microphone**, **Accessibility**, and **Screen Recording** permissions in *System Settings → Privacy &amp; Security*. (For ad-hoc signed `.dmg` builds, drag `MiniSkydive.app` to **Applications** first; if macOS Gatekeeper blocks first launch, click **Open Anyway** in *System Settings → Privacy &amp; Security* or run `xattr -cr /Applications/MiniSkydive.app`.)
+**离线预览** 使用模拟任务，可以调试悬浮球、声波和中文面板。它不会启动后端、采集屏幕或麦克风、访问模型或执行桌面操作。预览设置仅在当前窗口生效。
 
-<br />
+要测试真实指令，退出预览后运行以下命令。源码版首次使用本地语音时，如果没有缓存，会尝试下载 SenseVoice 模型。
 
-## Shortcuts &amp; Commands
-
-| Shortcut | Action | Command | Purpose |
-| :--- | :--- | :--- | :--- |
-| `Esc` | Clear screen ink and exit Draw mode, or stop the current task | `./start_app.sh` | Launch agent &amp; menu bar app |
-| `Esc × 2` | Pause 7×24 listening | `./start_app.sh doctor` | Check endpoints &amp; permissions |
-| `⌃Space` | Mute / unmute mic | `./start_app.sh stop` | Stop app &amp; local runtime |
-| `⌥Space` | Toggle control panel | `.venv/bin/pytest -v` | Run test suite |
-| `⌥D` | Toggle drawing on screen | `./app/scripts/bundle.sh` | Rebuild the macOS app |
-
-Click the paintbrush on the floating bar (or press `⌥D`) to draw on screen with a Metal pen or marker, change colors, clear ink, or optionally route replies to the bottom caption bar. Explicit `caption` overlays always display in the bottom bar (Liquid Glass on macOS 26, blurred backdrop on macOS 14–15), while standard voice/reply cards keep the default floating bar UX.
-
-Try “Circle this button on screen” for a temporary overlay, or “Draw a circle in Freeform” to draw inside the app. Say “clear ink” to remove the overlay.
-
-<br />
-
-## Community
-
-Scan the group QR code with WeChat to join the MiniSkydive Discussion Group (valid until December 28, 2026). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.
-
-<p>
-  <img width="70%" alt="wechat-group" src="https://github.com/user-attachments/assets/fcfc8e35-2848-4c47-9e8d-5eeb59338df2" />
-
-</p>
-
-<br />
-
-## Citation
-
-If you find **MiniSkydive** or **Skydive-Arena** helpful in your research or applications, please consider citing our [Paper (arXiv:2612.35593)](https://arxiv.org/pdf/2612.35593):
-
-```bibtex
-@article{nie2026miniskydive,
-  title   = {MiniSkydive: Exploring Open-Source Full-Duplex Agents for Real-Time Computer Use and Interaction},
-  author  = {Nie, Chang and Liu, Xiaoyu and Ji, Yuhao and Dong, Shaoqi and Du, Yuxuan and Fu, Chaoyou},
-  journal = {arXiv preprint arXiv:2612.35593},
-  year    = {2026},
-  url     = {https://arxiv.org/pdf/2612.35593}
-}
+```powershell
+.\windows\start_windows.bat
 ```
 
-## Acknowledgments
+| 开发入口 | 用途 |
+| --- | --- |
+| [windows/companion.py](windows/companion.py) | 悬浮球、对话、历史和设置面板 |
+| [windows/voice_wave.py](windows/voice_wave.py) | 声波显示与开关麦交互 |
+| [windows/launch_windows.py](windows/launch_windows.py) | 后端启动、复用与退出管理 |
+| [src/skydive_agent/api/skydive_session.py](src/skydive_agent/api/skydive_session.py) | 语音唤醒与会话调度 |
+| [src/skydive_agent/actions/local_windows.py](src/skydive_agent/actions/local_windows.py) | 本地指令及别名 |
+| [windows/package_windows.py](windows/package_windows.py) | 构建并校验 Windows 安装版和 ZIP 版 |
 
-We gratefully acknowledge **SkyDive** for its pioneering work and inspiration in macOS computer-use interaction, native overlay design, and desktop agent architecture.
+## 项目来源与许可
 
-## Contributors
+本仓库基于 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 开发，沿用上游 AI 核心引擎，重点维护 Windows 客户端。感谢原项目作者和贡献者。
 
-Thanks to everyone who has contributed to **MiniSkydive**! See [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
-
-<a href="https://github.com/MiG-NJU/MiniSkydive/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=MiG-NJU/MiniSkydive" alt="MiniSkydive Contributors" />
-</a>
-
-## Star History
-
-<a href="https://www.star-history.com/#MiG-NJU/MiniSkydive&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=MiG-NJU/MiniSkydive&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=MiG-NJU/MiniSkydive&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=MiG-NJU/MiniSkydive&type=Date" width="100%" />
- </picture>
-</a>
-
-## License
-
-This project is released under the [Apache-2.0 License](LICENSE).
+[上游中文说明](README.zh-CN.md) · [Upstream English README](README.en.md) · [Apache License 2.0](LICENSE)
