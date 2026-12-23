@@ -368,7 +368,12 @@ class HistoryStore:
         self._append_line(f"[{format_ts(ts)}] [USER:{source}] {text}")
         self._append_event("user_input", ts=ts, source=source, text=text)
 
-    def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
+    def log_actions(
+        self, step: int, raw_lines: str, results: list[ActionResult], *,
+        ttft_ms: float | None = None, first_action_ms: float | None = None,
+        elapsed_ms: float | None = None, outcome: str | None = None,
+        error_type: str | None = None, http_status: int | None = None,
+    ) -> None:
         ttft = f" ttft={ttft_ms:.1f}ms" if ttft_ms is not None else ""
         self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}]")
         for r in results:
@@ -381,6 +386,11 @@ class HistoryStore:
             "fast_action",
             step=step,
             ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
+            first_action_ms=round(first_action_ms, 1) if first_action_ms is not None else None,
+            elapsed_ms=round(elapsed_ms, 1) if elapsed_ms is not None else None,
+            outcome=outcome,
+            error_type=error_type,
+            http_status=http_status,
             raw=raw_lines.strip(),
             results=[r.to_dict() for r in results],
         )

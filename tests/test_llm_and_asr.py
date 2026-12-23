@@ -41,6 +41,103 @@ def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
     }
 
 
+@pytest.mark.parametrize(("mode", "fast", "reflect"), [
+    ("auto", False, True), ("on", True, True), ("off", False, False),
+])
+def test_thinking_setting_controls_both_stages(mode, fast, reflect):
+    cfg = LLMConfig(base_url="https://api.deepseek.com", thinking_mode=mode)
+    llm = UnifiedDualModeLLM(cfg)
+    for build, enabled in ((llm.build_fast_action_payload, fast), (llm.build_low_reflect_payload, reflect)):
+        payload = build([])
+        assert payload["thinking"]["type"] == ("enabled" if enabled else "disabled")
+        assert ("reasoning_effort" in payload) == enabled
+        assert ("temperature" in payload) != enabled
+    assert llm.build_fast_action_payload([], force_no_thinking=True)["thinking"]["type"] == "disabled"
+    cfg.base_url = "http://localhost:8000/v1"
+    assert llm.build_fast_action_payload([])["chat_template_kwargs"]["enable_thinking"] == fast
+    assert llm.build_low_reflect_payload([])["chat_template_kwargs"]["enable_thinking"] == reflect
+    cfg.dialect = "openai"
+    assert "chat_template_kwargs" not in llm.build_fast_action_payload([])
+    asyncio.run(llm.aclose())
+
+
+@pytest.mark.parametrize("suffix", ["", "/v1/"])
+def test_deepseek_cloud_fast_path_and_reflection(suffix):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.method != "POST":
+            return httpx.Response(404)
+        if json.loads(request.content)["stream"]:
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"noop"}}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    async def run():
+        cfg = LLMConfig(base_url="https://api.deepseek.com" + suffix, model="deepseek-flash")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(cfg, http_client=http)
+            assert await llm.detect_max_model_len() is None
+            assert [c async for c in llm.stream_fast_action([])] == ["noop"]
+            await llm.reflect_low_thinking([])
+            cfg.base_url = "https://api.deepseek.com.example.org/v1"
+            assert "chat_template_kwargs" in llm.build_fast_action_payload([])
+
+    asyncio.run(run())
+    assert [r.method for r in requests] == ["POST", "POST"]
+    fast, slow = [json.loads(r.content) for r in requests]
+    assert fast["thinking"] == {"type": "disabled"}
+    assert slow["thinking"] == {"type": "enabled"} and slow["reasoning_effort"] == "low"
+    assert "chat_template_kwargs" not in fast and "chat_template_kwargs" not in slow
+
+
+def test_fast_action_timing_and_failure_classification(tmp_path):
+    async def run():
+        in_flight = asyncio.Event()
+        block = False
+        response_status = 429
+
+        async def handler(request):
+            if block:
+                in_flight.set()
+                await asyncio.Event().wait()
+            return httpx.Response(response_status, text="private response body")
+
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.llm.base_url = "https://api.deepseek.com"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(cfg.llm, http_client=http)
+            rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=DryRunExecutor())
+            rt.update_frame(_jpeg(), 320, 180)
+            result = await rt.submit_text("describe the window")
+            assert result["status"] == "error"
+            assert "private response body" not in result["error"]
+            response_status = 401
+            result = await rt.submit_text("describe the window")
+            assert "401" in result["error"] and "API Key" in result["error"]
+            await rt.submit_text("清除画笔")
+            block = True
+            await rt.submit_text("describe the window again", wait=False)
+            await asyncio.wait_for(in_flight.wait(), timeout=2)
+            await rt.stop_current()
+            events = rt.history.events_path.read_text(encoding="utf-8")
+            assert "private response body" not in events
+            actions = [e for e in map(json.loads, events.splitlines()) if e["kind"] == "fast_action"]
+            error, auth_error, success, cancelled = actions
+            assert auth_error["http_status"] == 401
+            assert error["outcome"] == "error" and error["http_status"] == 429
+            assert error["first_action_ms"] is None and error["elapsed_ms"] >= 0
+            assert "interrupted by user" not in error["raw"]
+            assert success["outcome"] == "finished"
+            assert 0 <= success["first_action_ms"] <= success["elapsed_ms"]
+            assert cancelled["outcome"] == "cancelled" and cancelled["http_status"] is None
+            assert cancelled["first_action_ms"] is None
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
 def test_sse_stream_and_low_reflection_mock_transport():
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())

@@ -66,6 +66,7 @@ class LLMConfig:
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    thinking_mode: str = "auto"
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -175,6 +176,7 @@ class AgentConfig:
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
     early_action_max_per_utterance: int = 5
+    windows_local_commands: bool = True
     # Slow-model memory recall & controlled bash tool loop
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0

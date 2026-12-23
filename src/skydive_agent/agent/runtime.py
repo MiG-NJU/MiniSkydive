@@ -28,13 +28,14 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
+from ..actions.local_windows import LocalWindowsCommand, match_windows_command
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, FastActionHTTPError, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
@@ -584,6 +585,52 @@ class SkyDiveRuntime:
             self.memory.append_assistant("Understood — stopped and will not resume the cancelled task.", tag="user_cancelled_ack")
         await self._emit("task.stopped", reason=reason)
 
+    def local_command(self, text: str, source: str) -> LocalWindowsCommand | None:
+        if (
+            self.cfg.agent.windows_local_commands
+            and source in ("text", "ws_text", "voice")
+            and self._resolved_target() == "windows"
+        ):
+            return match_windows_command(text)
+        return None
+
+    async def _run_local_command(self, goal: str, source: str, cmd: LocalWindowsCommand) -> dict[str, Any]:
+        """Dispatch a single allowlisted command without capture, inference or prefill."""
+        started = time.perf_counter()
+        self._tasks_processed += 1
+        self._user_request_count += 1
+        try:
+            await self._emit("task.started", goal=goal, source=source)
+            await self._emit("action.emit", step=1, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+            dispatch_ms = (time.perf_counter() - started) * 1000
+            try:
+                result = await self.executor.execute(cmd, None)
+            except Exception as exc:
+                result = ActionResult(command=cmd, ok=False, error=type(exc).__name__)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            status = "completed" if result.ok else "error"
+            self.history.log_actions(
+                1, cmd.raw, [result], first_action_ms=dispatch_ms, elapsed_ms=elapsed_ms,
+                outcome="local_finished" if result.ok else "local_error",
+            )
+            self.memory.append_user(f"[Local Windows command] {goal}", frame=None, tag="local_request")
+            self.memory.append_assistant(cmd.raw if result.ok else "# local action failed", tag="local_result")
+            await self._emit("action.result", step=1, **result.to_dict())
+            if not result.ok:
+                await self._emit("error", stage="local", message="本地指令执行失败，请检查应用是否已安装或操作权限。")
+            await self._emit("task.completed", status=status, goal=goal, total_steps=1)
+            return {
+                "status": status, "goal": goal, "source": source, "local": True, "total_steps": 1,
+                "steps": [{"step": 1, "actions": [result.to_dict()], "fast_usage": {},
+                           "fast_ttft_ms": None, "reflection": None}],
+                "history_file": str(self.history.history_path), "last_reflection": None,
+                "context": self.memory.stats(),
+            }
+        finally:
+            self.last_action_finished_at = time.monotonic()
+            self._state = "idle"
+            self._current_goal = None
+
     async def submit_text(
         self,
         text: str,
@@ -614,7 +661,10 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+        local = self.local_command(goal, source)
+        self._active_task = asyncio.create_task(
+            self._run_local_command(goal, source, local) if local else self._run_goal(goal, source=source)
+        )
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -891,6 +941,7 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
     ) -> dict[str, Any]:
+        step_started = time.perf_counter()
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
@@ -987,6 +1038,9 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                if step > 1:
+                    step_started = time.perf_counter()
+                first_action_ms = None
 
                 # ============================================================
                 # (a) FAST NO-COT ACTION PHASE (Closed Loop):
@@ -1203,6 +1257,7 @@ class SkyDiveRuntime:
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 async def executor_worker() -> None:
+                    nonlocal first_action_ms
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1224,6 +1279,8 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        if first_action_ms is None and cmd.verb not in ("noop", "done", "escalate", "wait"):
+                            first_action_ms = (time.perf_counter() - step_started) * 1000
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1280,17 +1337,25 @@ class SkyDiveRuntime:
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
                     await worker
-                except BaseException:
+                except BaseException as exc:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
-                    # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
+                    # Preserve actions that landed, without mislabeling API failures as user stops.
+                    cancelled = isinstance(exc, asyncio.CancelledError)
+                    marker = "# interrupted by user" if cancelled else "# action stream failed"
                     executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
                     partial_reply = (
-                        "\n".join(executed_lines) + "\n# interrupted by user"
+                        "\n".join(executed_lines) + "\n" + marker
                         if executed_lines
-                        else "# interrupted by user before any action executed"
+                        else marker + " before any action executed"
                     )
-                    self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
+                    self.history.log_actions(
+                        step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms,
+                        first_action_ms=first_action_ms, elapsed_ms=(time.perf_counter() - step_started) * 1000,
+                        outcome="cancelled" if cancelled else "error",
+                        error_type=None if cancelled else type(exc).__name__,
+                        http_status=exc.status_code if isinstance(exc, FastActionHTTPError) else None,
+                    )
                     if not ephemeral_probe or executed_lines:
                         if ephemeral_probe:
                             _commit_ephemeral_user()
@@ -1305,7 +1370,11 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
-                self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
+                self.history.log_actions(
+                    step, raw_action_text, step_results, ttft_ms=ttft_ms,
+                    first_action_ms=first_action_ms, elapsed_ms=(time.perf_counter() - step_started) * 1000,
+                    outcome="finished",
+                )
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
                 # capture the updated post-action frame, and return immediately without slow reflection.

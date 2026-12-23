@@ -1068,6 +1068,17 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
         # 5. Test Settings Dialog (`⚙`) GET + Save & Apply POST round-trip against live server!
         win_client._open_settings_dialog()
+        modes = {btn.kw["value"]: btn for btn in tk_rec.radiobuttons if btn.kw["value"] in ("auto", "on", "off")}
+        assert set(modes) == {"auto", "on", "off"}
+        assert modes["on"].kw["variable"].get() == "auto"
+        realtime = tk_rec.buttons_by_text["OpenAI Realtime"]
+        realtime.kw["variable"].set("openai_realtime")
+        realtime.kw["command"]()
+        assert modes["on"].kw["state"] == "disabled"
+        realtime.kw["variable"].set("deepseek")
+        tk_rec.buttons_by_text["HTTP VLM"].kw["command"]()
+        assert modes["on"].kw["state"] == "normal"
+        modes["on"].kw["variable"].set("on")
         # Last 2 entries created in dialog are url_e, mod_e, key_e, asr_key_e => entries[1]=url, entries[2]=model
         tk_rec.entries[2].insert(0, "win11-verified-model")
         # Capture entries follow the ASR key field: entries[5]=max edge, entries[6]=JPEG quality
@@ -1075,6 +1086,18 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         tk_rec.entries[6].insert(0, "90")
         tk_rec.buttons_by_text["Save & Apply"].kw["command"]()
         assert rt.cfg.llm.model == "win11-verified-model"
+        assert rt.cfg.llm.thinking_mode == "on"
+        assert miniskydive_win._load_saved_win_settings()["thinking_mode"] == "on"
+        rt.cfg.llm.thinking_mode = "auto"
+        win_client._hydrate_saved_settings_to_backend()
+        assert rt.cfg.llm.thinking_mode == "on"
+        win_client._open_settings_dialog()
+        mode_var = next(b.kw["variable"] for b in reversed(tk_rec.radiobuttons) if b.kw["value"] == "off")
+        assert mode_var.get() == "on"
+        mode_var.set("off")
+        tk_rec.buttons_by_text["Save & Apply"].kw["command"]()
+        assert rt.cfg.llm.thinking_mode == "off"
+        assert miniskydive_win._load_saved_win_settings()["thinking_mode"] == "off"
         assert rt.cfg.agent.watch_max_edge == 1920
         assert rt.cfg.agent.jpeg_quality == 90
         assert win_client.max_edge == 1920

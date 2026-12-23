@@ -653,7 +653,10 @@ class MiniSkydiveWindowsClient:
             cfg_data = {
                 "url": saved_fallback.get("url", ""),
                 "model": saved_fallback.get("model", ""),
-                "llm": {"dialect": saved_fallback.get("dialect", "deepseek")},
+                "llm": {
+                    "dialect": saved_fallback.get("dialect", "deepseek"),
+                    "thinking_mode": saved_fallback.get("thinking_mode", "auto"),
+                },
                 "asr": {"mode": saved_fallback.get("asr_mode", "local")},
             }
             dev_data = {"configured_target": saved_fallback.get("device_target", "windows")}
@@ -665,6 +668,9 @@ class MiniSkydiveWindowsClient:
         win.attributes("-topmost", True)
         if callable(getattr(win, "resizable", None)):
             win.resizable(True, True)
+        # Reserve space for Save & Apply even on shorter, scaled displays.
+        btn_row = tk.Frame(win, bg="#111622")
+        btn_row.pack(side="bottom", fill="x", padx=sp(18), pady=sp(14))
 
         def add_field(label_txt: str, initial: str, *, secret: bool = False) -> Any:
             tk.Label(win, text=label_txt, fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
@@ -680,6 +686,28 @@ class MiniSkydiveWindowsClient:
         tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         dial_row = tk.Frame(win, bg="#111622")
         dial_row.pack(fill="x", padx=sp(18))
+        thinking_row = tk.Frame(win, bg="#111622")
+        thinking_row.pack(fill="x", padx=sp(18), pady=(sp(6), 0))
+        mode = llm_sec.get("thinking_mode")
+        thinking_var = tk.StringVar(value=mode if mode in ("on", "off") else "auto")
+        tk.Label(thinking_row, text="思考模式", bg="#111622", fg="#94A3B8",
+                 font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, sp(10)))
+        thinking_buttons = []
+        for value, label in (("auto", "自动（仅复核）"), ("on", "开启"), ("off", "关闭")):
+            button = tk.Radiobutton(
+                thinking_row, text=label, variable=thinking_var, value=value,
+                bg="#111622", fg="#F8FAFC", selectcolor="#0284C7",
+                activebackground="#1E293B", activeforeground="#F8FAFC", disabledforeground="#64748B",
+            )
+            button.pack(side="left", padx=sp(4))
+            thinking_buttons.append(button)
+
+        def refresh_thinking_controls() -> None:
+            realtime = dialect_var.get() in ("openai_realtime", "gemini_live")
+            for option in thinking_buttons:
+                option.configure(state="disabled" if realtime else "normal")
+
+        refresh_thinking_controls()
 
         _known_default_urls = {
             "",
@@ -693,6 +721,7 @@ class MiniSkydiveWindowsClient:
         mod_e: Any = None
 
         def _on_dialect_selected() -> None:
+            refresh_thinking_controls()
             if url_e is None or mod_e is None:
                 return
             sel = dialect_var.get()
@@ -767,9 +796,6 @@ class MiniSkydiveWindowsClient:
         )
         status_notice_lbl.pack(fill="x", padx=sp(18), pady=(sp(8), 0))
 
-        btn_row = tk.Frame(win, bg="#111622")
-        btn_row.pack(fill="x", padx=sp(18), pady=sp(14))
-
         def save_all() -> None:
             clean_url = _clean_ascii_field(url_e.get())
             clean_model = _clean_ascii_field(mod_e.get())
@@ -791,6 +817,7 @@ class MiniSkydiveWindowsClient:
                 return
             payload: dict[str, Any] = {
                 "dialect": dialect_var.get(),
+                "thinking_mode": thinking_var.get(),
                 "url": clean_url,
                 "model": clean_model,
                 "virtual_cursor": self.virtual_cursor_enabled,
@@ -804,6 +831,7 @@ class MiniSkydiveWindowsClient:
                 payload["capture"] = cap_payload
             persist_rec: dict[str, Any] = {
                 "dialect": dialect_var.get(),
+                "thinking_mode": thinking_var.get(),
                 "url": clean_url,
                 "model": clean_model,
                 "asr_mode": asr_mode_var.get(),
@@ -1083,6 +1111,8 @@ class MiniSkydiveWindowsClient:
         cfg_payload: dict[str, Any] = {}
         if saved.get("dialect"):
             cfg_payload["dialect"] = str(saved["dialect"])
+        if saved.get("thinking_mode") in ("auto", "on", "off"):
+            cfg_payload["thinking_mode"] = saved["thinking_mode"]
         if saved.get("url"):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):

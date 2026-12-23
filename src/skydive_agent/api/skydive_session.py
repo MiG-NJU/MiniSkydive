@@ -36,6 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
+from ..actions.local_windows import LocalWindowsCommand, defer_windows_partial
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
@@ -329,6 +330,16 @@ class _SkydiveWireExecutor:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+
+        if isinstance(cmd, LocalWindowsCommand):
+            if self._session.mode == "dry-run" or self._session.runtime.cfg.agent.dry_run:
+                return ActionResult(command=cmd, simulated=True)
+            if not self._session.drive_consent or self._session._resolved_target() != "windows":
+                return ActionResult(command=cmd, ok=False, error="windows_drive_unavailable")
+            result = await self._local_executor().execute(cmd, None)
+            if result.ok:
+                await self._session.emit("say", text=f"本地执行 · {cmd.display_name}")
+            return result
 
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
@@ -993,12 +1004,14 @@ class SkydiveAppSession:
         goal = text.strip()
         if not goal:
             return
+        local = self.runtime.local_command(goal, source)
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            self.runtime._state == "early_acting"
+            not local
+            and self.runtime._state == "early_acting"
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
         ):
@@ -1020,7 +1033,7 @@ class SkydiveAppSession:
         # Only wait for App ScreenCaptureKit frame on non-macOS or dry-run; on macOS live drive,
         # local capture_macos_screen grabs the Retina screen in ~70ms without a 1.5s stall!
         if (
-            self.latest_app_frame is None
+            not local and self.latest_app_frame is None
             and (
                 self._resolved_target() not in ("android",)
                 and sys.platform not in ("darwin", "win32")
@@ -1033,7 +1046,7 @@ class SkydiveAppSession:
                 await asyncio.wait_for(self._frame_ready.wait(), timeout=0.4)
             except TimeoutError:
                 pass
-        if self._realtime_active() and source != "voice":
+        if not local and self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return
         self._task_serial += 1
@@ -1069,6 +1082,8 @@ class SkydiveAppSession:
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
+                if cfg_a.windows_local_commands and self._resolved_target() == "windows" and defer_windows_partial(partial):
+                    return
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
                 if (
                     cfg_a.early_action_on_partial
@@ -1229,9 +1244,11 @@ class SkydiveAppSession:
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
-            self.drive_consent = True
+            self.drive_consent = d.get("drive_consent", True) is True
             req_mode = str(d.get("mode") or "drive")
             self.mode = req_mode if req_mode in self.modes else "drive"
+            if not self.drive_consent:
+                self.mode = "dry-run"
             self.runtime.cfg.agent.dry_run = self.mode == "dry-run"
             if self.mode == "dry-run":
                 self.runtime.cfg.agent.allow_slow_bash = False

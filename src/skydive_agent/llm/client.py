@@ -1,8 +1,8 @@
 """Unified OpenAI-compatible Vision LLM client supporting fast chat & low-thinking modes.
 
-Supports two execution modes against the SAME deployed model & shared KV-cache prefix:
+The default auto setting uses different thinking policies for two stages:
 1. `stream_fast_action(messages)`:
-   - Disables CoT/thinking (`enable_thinking=False`) for sub-second token streaming.
+   - Disables thinking on supported endpoints to reduce first-action latency.
    - Streams content deltas immediately so actions execute line-by-line without waiting for full generation.
 2. `reflect_low_thinking(messages)`:
    - Enables thinking at `low` effort (`enable_thinking=True`, `reasoning_effort="low"`).
@@ -17,6 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -53,6 +54,17 @@ class DualModeLLM(Protocol):
     def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult: ...
     async def aclose(self) -> None: ...
+
+
+class FastActionHTTPError(RuntimeError):
+    """Expose the status separately so diagnostics never need to log the response body."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        message = f"Fast action LLM HTTP {status_code}"
+        if status_code == 401:
+            message = "模型认证失败（HTTP 401），请在设置中检查 API 地址和 API Key，再保存并应用。"
+        super().__init__(message)
 
 
 class UnifiedDualModeLLM:
@@ -115,7 +127,13 @@ class UnifiedDualModeLLM:
         b = self.cfg.base_url.rstrip("/")
         return b[:-3] if b.endswith("/v1") else b
 
+    def _is_deepseek_api(self) -> bool:
+        # The same dialect also covers local vLLM and third-party proxies.
+        return urlsplit(self.cfg.base_url).hostname == "api.deepseek.com"
+
     async def _ensure_dedup_probe(self) -> bool:
+        if self._is_deepseek_api():
+            return False
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
@@ -189,7 +207,25 @@ class UnifiedDualModeLLM:
             return False
         return True
 
-    def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def _apply_thinking(self, payload: dict[str, Any], *, enabled: bool) -> None:
+        if self._is_deepseek_api():
+            payload["thinking"] = {"type": "enabled" if enabled else "disabled"}
+            if enabled:
+                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+                payload.pop("temperature", None)
+        elif self._supports_template_kwargs():
+            template: dict[str, Any] = {"enable_thinking": enabled}
+            if enabled:
+                template["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+            if self.cfg.dialect.lower() == "deepseek":
+                template["thinking_mode"] = "thinking" if enabled else "chat"
+            elif enabled:
+                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+            payload["chat_template_kwargs"] = template
+
+    def build_fast_action_payload(
+        self, messages: list[dict[str, Any]], *, force_no_thinking: bool = False
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -198,11 +234,7 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
-            template_kwargs: dict[str, Any] = {"enable_thinking": False}
-            if self.cfg.dialect.lower() == "deepseek":
-                template_kwargs["thinking_mode"] = "chat"
-            payload["chat_template_kwargs"] = template_kwargs
+        self._apply_thinking(payload, enabled=self.cfg.thinking_mode == "on" and not force_no_thinking)
         return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -214,22 +246,13 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        if self._supports_template_kwargs():
-            template_kwargs: dict[str, Any] = {
-                "enable_thinking": True,
-                "reasoning_effort": self.cfg.reflect_reasoning_effort,
-            }
-            if self.cfg.dialect.lower() == "deepseek":
-                template_kwargs["thinking_mode"] = "thinking"
-            else:
-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
-            payload["chat_template_kwargs"] = template_kwargs
+        self._apply_thinking(payload, enabled=self.cfg.thinking_mode != "off")
         return payload
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
-        await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
+        await self._ensure_dedup_probe()
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
@@ -252,8 +275,7 @@ class UnifiedDualModeLLM:
                         force_keys = None
                         continue
                     if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                        raise FastActionHTTPError(resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -339,7 +361,7 @@ class UnifiedDualModeLLM:
                     ),
                 }
             ]
-            rescue_payload = self.build_fast_action_payload(rescue_msgs)
+            rescue_payload = self.build_fast_action_payload(rescue_msgs, force_no_thinking=True)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
             rescue_payload["max_tokens"] = 512
@@ -383,7 +405,7 @@ class UnifiedDualModeLLM:
         fast_payload["max_tokens"] = 1
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self.cfg.dialect.lower() == "deepseek" and self.cfg.thinking_mode == "auto":
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
             slow_payload["max_tokens"] = 1
@@ -395,6 +417,10 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        # DeepSeek exposes context_window, not vLLM's max_model_len. Use the
+        # configured window without blocking the first action on an unused GET.
+        if self._is_deepseek_api():
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)

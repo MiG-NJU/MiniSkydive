@@ -27,6 +27,7 @@ from typing import Any
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .local_windows import LocalWindowsCommand
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -860,8 +861,8 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
-def _find_windows_shortcut(name: str) -> str | None:
-    """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
+def _find_windows_shortcut(name: str, *, exact: bool = False, aliases: tuple[str, ...] = ()) -> str | None:
+    """Search Windows Start Menu and Desktop shortcuts."""
     target_low = name.strip().lower()
     if not target_low:
         return None
@@ -870,6 +871,7 @@ def _find_windows_shortcut(name: str) -> str | None:
         Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
         Path(os.environ.get("USERPROFILE", "")) / "Desktop",
     ]
+    names = {target_low, *(alias.lower() for alias in aliases)}
     best_partial: str | None = None
     for root in roots:
         if not str(root) or not root.is_dir():
@@ -877,9 +879,9 @@ def _find_windows_shortcut(name: str) -> str | None:
         try:
             for lnk in root.rglob("*.lnk"):
                 stem = lnk.stem.lower()
-                if stem == target_low:
+                if stem in names:
                     return str(lnk)
-                if best_partial is None and target_low in stem:
+                if not exact and best_partial is None and target_low in stem:
                     best_partial = str(lnk)
         except OSError:
             continue
@@ -1134,7 +1136,7 @@ class WindowsExecutor:
                     self._send_inputs([self._vk_input(vk, up=True)])
             return
 
-    async def _open_app(self, raw_name: str) -> None:
+    async def _open_app(self, raw_name: str, *, local: bool = False) -> None:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
@@ -1142,11 +1144,19 @@ class WindowsExecutor:
         # Direct URI scheme (e.g. `ms-settings:`)
         if mapped.endswith(":") or "://" in mapped:
             os.startfile(mapped)  # type: ignore[attr-defined]
-            if self.app_open_wait_ms > 0:
-                await asyncio.sleep(self.app_open_wait_ms / 1000.0)
             return
 
-        target: str | None = shutil.which(mapped)
+        if local:
+            # Prefer a real executable over a .cmd shim (e.g. VS Code).
+            executable = mapped if mapped.lower().endswith(".exe") else mapped + ".exe"
+            target = shutil.which(executable)
+            if not target:
+                aliases = tuple(name for name, app in WINDOWS_APP_ALIASES.items() if app == mapped)
+                target = await asyncio.to_thread(_find_windows_shortcut, cleaned, exact=True, aliases=aliases)
+            os.startfile(target or executable)  # type: ignore[attr-defined]
+            return
+
+        target = shutil.which(mapped)
         if not target and not mapped.lower().endswith(".exe"):
             target = shutil.which(mapped + ".exe")
         if not target:
@@ -1167,8 +1177,6 @@ class WindowsExecutor:
             rc = await proc.wait()
             if rc != 0:
                 raise RuntimeError(f"Failed to open Windows application {raw_name!r}")
-        if self.app_open_wait_ms > 0:
-            await asyncio.sleep(self.app_open_wait_ms / 1000.0)
 
     async def _open_url(self, raw_url: str) -> None:
         url = raw_url.strip()
@@ -1180,8 +1188,6 @@ class WindowsExecutor:
             os.startfile(url)  # type: ignore[attr-defined]
         else:
             webbrowser.open(url)
-        if self.app_open_wait_ms > 0:
-            await asyncio.sleep(self.app_open_wait_ms / 1000.0)
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
@@ -1201,11 +1207,15 @@ class WindowsExecutor:
                 ms = max(0, min(2_000, int(cmd.args.get("ms", 200))))
                 await asyncio.sleep(ms / 1000.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            if verb == "open_app":
-                await self._open_app(str(cmd.args.get("text", "")))
-                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            if verb == "open_url":
-                await self._open_url(str(cmd.args.get("text", "")))
+            if verb in ("open_app", "open_url"):
+                local = isinstance(cmd, LocalWindowsCommand)
+                text = str(cmd.args.get("text", ""))
+                if verb == "open_app":
+                    await self._open_app(text, local=local)
+                else:
+                    await self._open_url(text)
+                if not local and self.app_open_wait_ms > 0:
+                    await asyncio.sleep(self.app_open_wait_ms / 1000.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)

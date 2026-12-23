@@ -198,6 +198,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
+                    "thinking_mode": rt.cfg.llm.thinking_mode,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
@@ -219,6 +220,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     async def update_config(req: Request) -> JSONResponse:
         body = await req.json()
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}
+        thinking_mode = llm_in.get("thinking_mode", body.get("thinking_mode", rt.cfg.llm.thinking_mode))
+        if thinking_mode not in ("auto", "on", "off"):
+            return JSONResponse({"error": "thinking_mode must be auto, on or off"}, status_code=400)
         asr_in = dict(body.get("asr")) if isinstance(body.get("asr"), dict) else {}
         # Support flat shorthand keys (`url`/`base_url`, `model`, `llm_api_key`/`token`/`api_key`, `asr_url`, `asr_model`, `asr_api_key`/`asr_token`)
         for src_k, dst_k in (
@@ -264,6 +268,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            r.cfg.llm.thinking_mode = thinking_mode
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
             if cap_in.get("max_edge") is not None:
