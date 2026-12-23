@@ -42,7 +42,7 @@ def normalize_capture_display(raw: Any) -> str:
             return "primary"
         if text == "all":
             return "all"
-        if text.isdigit():
+        if text.isdecimal():
             return str(int(text))
     raise ValueError(f"invalid capture display: {raw!r}")
 

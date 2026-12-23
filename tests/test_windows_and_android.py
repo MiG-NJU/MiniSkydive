@@ -194,7 +194,7 @@ def test_capture_display_selector_normalization_and_bounds(monkeypatch):
     assert normalize_capture_display("all") == "all"
     assert normalize_capture_display("1") == "1"
     assert normalize_capture_display(2) == "2"
-    for bad in (-1, True, "left", "primary-1", 1.5):
+    for bad in (-1, True, "left", "primary-1", 1.5, "²"):
         with pytest.raises(ValueError):
             normalize_capture_display(bad)
 
@@ -283,6 +283,114 @@ def test_windows_executor_maps_to_selected_display_and_hot_switches(monkeypatch)
     asyncio.run(_click_center())
     # Primary display at (0,0,800,600): image center maps to (400, 300) in primary pixel space
     assert _last_abs_move() == normalize_to_win32_absolute(400, 300, (-640, 0, 1440, 600))
+
+
+def test_windows_executor_non_coordinate_verbs_survive_bad_display(monkeypatch):
+    fake = _FakeWin32Env(800, 600)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    win_mod._DPI_INITIALIZED = False
+    monitors = [
+        {"left": 0, "top": 0, "width": 800, "height": 600, "is_primary": True, "device": "\\\\.\\DISPLAY1"},
+    ]
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: monitors)
+    monkeypatch.setattr(win_mod, "get_windows_virtual_bounds", lambda: (0, 0, 800, 600))
+    monkeypatch.setattr(win_mod, "check_windows_uipi_target", lambda *_a, **_kw: (True, ""))
+
+    ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel", capture_display="5")
+    typing = asyncio.run(ex.execute(parse_action_line('type "hello"'), None))
+    assert typing.ok, typing.error
+    clicking = asyncio.run(ex.execute(parse_action_line("click 100 100"), None))
+    assert not clicking.ok and "out of range" in (clicking.error or "")
+
+
+def test_windows_capture_mss_region_negative_origin_and_all(monkeypatch):
+    import types
+
+    fake = _FakeWin32Env(800, 600)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    win_mod._DPI_INITIALIZED = False
+    monitors = [
+        {"left": -1280, "top": 0, "width": 1280, "height": 720, "is_primary": False, "device": "\\\\.\\DISPLAY2"},
+        {"left": 0, "top": 0, "width": 1280, "height": 720, "is_primary": True, "device": "\\\\.\\DISPLAY1"},
+    ]
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: monitors)
+    monkeypatch.setattr(win_mod, "get_windows_virtual_bounds", lambda: (-1280, 0, 2560, 720))
+    grabbed: list[dict[str, Any]] = []
+
+    class _FakeMSS:
+        def __enter__(self) -> "_FakeMSS":
+            return self
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+        def grab(self, region: dict[str, int]) -> Any:
+            grabbed.append(dict(region))
+            width, height = int(region["width"]), int(region["height"])
+            return SimpleNamespace(size=(width, height), bgra=bytes(width * height * 4))
+
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=_FakeMSS))
+
+    secondary = capture_windows_screen(max_edge=800, display="0", seq=11)
+    assert grabbed[-1] == {"left": -1280, "top": 0, "width": 1280, "height": 720}
+    assert (secondary.width, secondary.height) == (800, 450)
+    whole = capture_windows_screen(max_edge=1280, display="all", seq=12)
+    assert grabbed[-1] == {"left": -1280, "top": 0, "width": 2560, "height": 720}
+    assert (whole.width, whole.height) == (1280, 360)
+
+
+def test_session_and_wire_executor_pass_watch_display(monkeypatch, tmp_path):
+    from skydive_agent.api import skydive_session as ss
+
+    seen: dict[str, Any] = {}
+
+    def fake_capture(**kwargs: Any) -> ScreenFrame:
+        seen.update(kwargs)
+        return ScreenFrame(jpeg_bytes=b"", width=10, height=10)
+
+    monkeypatch.setattr(ss, "capture_platform_screen", fake_capture)
+    cfg = AppConfig()
+    cfg.agent.device_target = "windows"
+    cfg.agent.watch_display = "1"
+    runtime = SimpleNamespace(cfg=cfg)
+    fake_session = SimpleNamespace(runtime=runtime, _resolved_target=lambda: "windows", base_runtime=runtime)
+    frame = ss.SkydiveAppSession._capture_local_target(fake_session, max_edge=800, jpeg_quality=70, seq=3)
+    assert frame.width == 10 and seen["display"] == "1"
+
+    cfg2 = AppConfig()
+    cfg2.agent.device_target = "windows"
+    cfg2.agent.watch_display = "0"
+    rt2 = SimpleNamespace(cfg=cfg2)
+    sess2 = SimpleNamespace(runtime=rt2, _resolved_target=lambda: "windows", base_runtime=rt2)
+    wire = ss._SkydiveWireExecutor.__new__(ss._SkydiveWireExecutor)
+    wire._session = sess2
+    wire._local_macos = None
+    wire._alt_executors = {}
+    ex = wire._local_executor()
+    assert isinstance(ex, WindowsExecutor)
+    assert callable(ex.capture_display) and ex.capture_display() == "0"
+    cfg2.agent.watch_display = "all"
+    assert ex.capture_display() == "all"
+
+
+def test_mcp_server_watch_display_env(monkeypatch):
+    seen: dict[str, Any] = {}
+
+    def fake_capture(**kwargs: Any) -> ScreenFrame:
+        seen.update(kwargs)
+        return ScreenFrame(jpeg_bytes=b"", width=10, height=10)
+
+    monkeypatch.setenv("SKYDIVE_TARGET", "windows")
+    monkeypatch.setenv("SKYDIVE_WATCH_DISPLAY", "1")
+    monkeypatch.setattr("skydive_agent.mcp_server.capture_platform_screen", fake_capture)
+    from skydive_agent.mcp_server import SkydiveMCPServer
+
+    srv = SkydiveMCPServer()
+    assert srv._capture_display == "1"
+    srv._capture(max_edge=800)
+    assert seen["display"] == "1"
 
 
 def test_platform_executor_runtime_wiring_for_capture_display(monkeypatch, tmp_path):

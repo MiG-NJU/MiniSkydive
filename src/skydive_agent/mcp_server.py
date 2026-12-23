@@ -27,6 +27,7 @@ from .actions.executor import (
     normalize_device_target,
 )
 from .actions.parser import parse_action_line
+from .config import normalize_capture_display
 from .types import ScreenFrame
 
 SERVER_NAME = "skydive-computer-use"
@@ -161,6 +162,11 @@ class SkydiveMCPServer:
         self._dry_run = dry_run or os.environ.get("SKYDIVE_MCP_DRY_RUN", "").lower() in {"1", "true", "yes"}
         self._target = normalize_device_target(os.environ.get("SKYDIVE_TARGET", "auto"))
         self._adb_serial = os.environ.get("SKYDIVE_ADB_SERIAL", "") or os.environ.get("ANDROID_SERIAL", "")
+        raw_display = os.environ.get("SKYDIVE_WATCH_DISPLAY") or "primary"
+        try:
+            self._capture_display = normalize_capture_display(raw_display)
+        except ValueError:
+            self._capture_display = "primary"
         if self._dry_run:
             self._executor = DryRunExecutor()
         elif self._target == "macos":
@@ -171,6 +177,7 @@ class SkydiveMCPServer:
                 dry_run=False,
                 coord_space="pixel",
                 adb_serial=self._adb_serial,
+                capture_display=self._capture_display,
             )
         self._latest_frame: ScreenFrame | None = None
         self._latest_target: str = self._target
@@ -191,7 +198,7 @@ class SkydiveMCPServer:
         key = (target, serial)
         ex = self._executors.get(key)
         if ex is None:
-            ex = make_platform_executor(target=target, dry_run=False, coord_space="pixel", adb_serial=serial)
+            ex = make_platform_executor(target=target, dry_run=False, coord_space="pixel", adb_serial=serial, capture_display=self._capture_display)
             self._executors[key] = ex
         return ex
 
@@ -217,6 +224,7 @@ class SkydiveMCPServer:
                 jpeg_quality=jq,
                 seq=self._seq,
                 adb_serial=eff_serial,
+                display=self._capture_display,
             )
         self._latest_frame = frame
         self._latest_target = eff_target

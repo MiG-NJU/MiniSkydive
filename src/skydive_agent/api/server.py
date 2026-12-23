@@ -17,6 +17,7 @@ import json
 import os
 import re
 import signal
+import sys
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -160,6 +161,18 @@ def _is_loopback_request(req: Request) -> bool:
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
+def _windows_display_inventory() -> list[dict[str, Any]]:
+    """Best-effort Windows monitor inventory for `/v1/config` (`capture.displays`); empty elsewhere."""
+    if sys.platform != "win32":
+        return []
+    try:
+        from ..actions.windows_executor import list_windows_monitors
+
+        return list_windows_monitors()
+    except Exception:
+        return []
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -211,6 +224,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
                     "display": str(rt.cfg.agent.watch_display),
+                    "displays": _windows_display_inventory(),
                 },
             }
         )

@@ -194,16 +194,17 @@ def test_config_capture_quality_sync_and_clamping(tmp_path):
         assert c0["capture"]["max_edge"] == cfg.agent.watch_max_edge
         assert c0["capture"]["jpeg_quality"] == cfg.agent.jpeg_quality
         assert c0["capture"]["display"] == "primary"
+        assert isinstance(c0["capture"]["displays"], list)
 
         c1 = client.post("/v1/config", json={"capture": {"max_edge": 1920, "jpeg_quality": 82, "display": "1"}}).json()
-        assert c1["capture"] == {"max_edge": 1920, "jpeg_quality": 82, "display": "1"}
+        assert (c1["capture"]["max_edge"], c1["capture"]["jpeg_quality"], c1["capture"]["display"]) == (1920, 82, "1")
         assert rt.cfg.agent.watch_max_edge == 1920
         assert rt.cfg.agent.jpeg_quality == 82
         assert rt.cfg.agent.watch_display == "1"
 
         # Out-of-bounds values must clamp safely to [640..3840] and [30..95]
         c2 = client.post("/v1/config", json={"watch_max_edge": 99999, "jpeg_quality": 10}).json()
-        assert c2["capture"] == {"max_edge": 3840, "jpeg_quality": 30, "display": "1"}
+        assert (c2["capture"]["max_edge"], c2["capture"]["jpeg_quality"], c2["capture"]["display"]) == (3840, 30, "1")
 
         # capture.display accepts "all" / ints / flat watch_display; invalid values are ignored (keep previous)
         c3 = client.post("/v1/config", json={"capture": {"display": "all"}}).json()

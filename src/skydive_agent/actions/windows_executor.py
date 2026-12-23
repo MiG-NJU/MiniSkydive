@@ -1069,10 +1069,18 @@ class WindowsExecutor:
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         vbounds = get_windows_virtual_bounds()
-        pbounds = get_windows_display_bounds(self._selected_display())
+        pbounds: tuple[int, int, int, int] | None = None
+
+        def _display_bounds() -> tuple[int, int, int, int]:
+            # Resolve lazily so keyboard / app / URL verbs still work when the selected display is missing
+            # (e.g. an out-of-range index or a monitor that was unplugged) and fail coordinate verbs clearly.
+            nonlocal pbounds
+            if pbounds is None:
+                pbounds = get_windows_display_bounds(self._selected_display())
+            return pbounds
 
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
-            return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
+            return map_windows_coords(rx, ry, frame=frame, primary_bounds=_display_bounds(), coord_space=self.coord_space)
 
         def _guard_uipi(tx: int | None = None, ty: int | None = None) -> None:
             allowed, reason = check_windows_uipi_target(tx, ty)
