@@ -340,6 +340,121 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
         pass
 
 
+class _Win32EdgeOverlay:
+    """Per-pixel alpha overlay for smooth rounded corners and outlines.
+
+    Tk's ``-transparentcolor`` window can only cut pixels out with a binary
+    colour key, so antialiased contours turn into stair steps.  Painting the
+    fractional-alpha rim on a layered Win32 window above Tk preserves the
+    original sub-pixel coverage; Tk keeps the fully opaque interior.
+    """
+
+    def __init__(self, root: Any) -> None:
+        from ctypes import wintypes as wt
+
+        self.root = root
+        self.user = u = ctypes.WinDLL("user32", use_last_error=True)
+        self.gdi = g = ctypes.WinDLL("gdi32", use_last_error=True)
+        ptr = ctypes.c_void_p
+        u.GetParent.argtypes = [wt.HWND]
+        u.GetParent.restype = wt.HWND
+        u.CreateWindowExW.argtypes = [
+            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, wt.INT, wt.INT, wt.INT, wt.INT,
+            wt.HWND, wt.HMENU, wt.HINSTANCE, ptr,
+        ]
+        u.CreateWindowExW.restype = wt.HWND
+        u.UpdateLayeredWindow.argtypes = [
+            wt.HWND, wt.HDC, ptr, ptr, wt.HDC, ptr, wt.DWORD, ptr, wt.DWORD,
+        ]
+        u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, wt.INT, wt.INT, wt.INT, wt.INT, wt.UINT]
+        u.ShowWindow.argtypes = [wt.HWND, wt.INT]
+        u.DestroyWindow.argtypes = [wt.HWND]
+        g.CreateCompatibleDC.argtypes = [wt.HDC]
+        g.CreateCompatibleDC.restype = wt.HDC
+        g.CreateDIBSection.argtypes = [wt.HDC, ptr, wt.UINT, ctypes.POINTER(ptr), wt.HANDLE, wt.DWORD]
+        g.CreateDIBSection.restype = wt.HBITMAP
+        g.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+        g.SelectObject.restype = wt.HANDLE
+        g.DeleteObject.argtypes = [wt.HANDLE]
+        g.DeleteDC.argtypes = [wt.HDC]
+
+        child = root.winfo_id()
+        self.owner = owner = u.GetParent(child) or child
+        # WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW, WS_POPUP
+        style = 0x80000 | 0x20 | 0x08000000 | 0x80
+        self.hwnd = u.CreateWindowExW(style, "STATIC", "", 0x80000000,
+                                      0, 0, 0, 0, owner, None, None, None)
+        if not self.hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._edge: Image.Image | None = None
+        root.bind("<Destroy>", self._on_destroy, add="+")
+        for event in ("<Map>", "<Unmap>", "<Configure>"):
+            root.bind(event, self._sync, add="+")
+
+    def _on_destroy(self, event: Any) -> None:
+        if event.widget is self.root:
+            self.close()
+
+    def _sync(self, event: Any = None) -> None:
+        from ctypes import wintypes as wt
+
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if not self.hwnd:
+            return
+        if not self.root.winfo_ismapped():
+            self.user.ShowWindow(self.hwnd, 0)
+            return
+        # The Tk root is topmost; keep the owned overlay above it so the
+        # antialiased rim is not hidden underneath the root window.
+        # SWP_NOSIZE | NOACTIVATE | SHOWWINDOW, insert after HWND_TOPMOST.
+        self.user.SetWindowPos(self.hwnd, wt.HWND(-1), self.root.winfo_rootx(), self.root.winfo_rooty(),
+                               0, 0, 0x01 | 0x10 | 0x40)
+        if self._edge is not None:
+            self.paint(self._edge)
+
+    def paint(self, edge: Image.Image) -> None:
+        from ctypes import byref, wintypes as wt
+
+        self._edge = edge
+        if not self.hwnd or not self.root.winfo_ismapped():
+            return
+        w, h = edge.size
+        pixels = edge.convert("RGBa").tobytes("raw", "BGRa")
+        g = self.gdi
+        # Top-down 32-bit BI_RGB DIB, with premultiplied BGRA for AC_SRC_ALPHA.
+        header = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        dc = g.CreateCompatibleDC(None)
+        if not dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        bitmap = previous = None
+        try:
+            bits = ctypes.c_void_p()
+            bitmap = g.CreateDIBSection(dc, header, 0, byref(bits), None, 0)
+            if not bitmap or not bits.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            previous = g.SelectObject(dc, bitmap)
+            if not previous:
+                raise ctypes.WinError(ctypes.get_last_error())
+            ctypes.memmove(bits, pixels, len(pixels))
+            pos = wt.POINT(self.root.winfo_rootx(), self.root.winfo_rooty())
+            blend = (ctypes.c_ubyte * 4)(0, 0, 255, 1)
+            if not self.user.UpdateLayeredWindow(self.hwnd, None, byref(pos), byref(wt.SIZE(w, h)),
+                                                 dc, byref(wt.POINT()), 0, byref(blend), 2):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            if previous:
+                g.SelectObject(dc, previous)
+            if bitmap:
+                g.DeleteObject(bitmap)
+            g.DeleteDC(dc)
+
+    def close(self) -> None:
+        if self.hwnd:
+            self.user.DestroyWindow(self.hwnd)
+            self.hwnd = None
+
+
 class MiniSkydiveWindowsClient:
     def __init__(
         self,
@@ -433,6 +548,14 @@ class MiniSkydiveWindowsClient:
             self._backdrop = None
         self._build_floating_bar()
         self._layout_floating_bar()
+        self._edge_overlay: _Win32EdgeOverlay | None = None
+        if sys.platform == "win32" and self._real_ui:
+            try:
+                self._edge_overlay = _Win32EdgeOverlay(self.root)
+            except Exception as exc:
+                print(f"[UI] Edge overlay unavailable, using colour-key fallback: {exc}", file=sys.stderr)
+            if self._edge_overlay is not None:
+                self._refresh_mac_ui(force_layout=False)
         self._build_overlay_window()
 
         self._ink_items: list[tuple[list[int], float]] = []
@@ -512,11 +635,25 @@ class MiniSkydiveWindowsClient:
             state["root_x"] = x
             state["root_y"] = y
             img, hits, layout = self._mac_renderer.render(state)
-            # Quantize alpha so Tk's Windows -transparentcolor key removes every
-            # outside pixel cleanly (soft RGBA halos otherwise turn into black boxes).
+            # Paint the fractional-alpha contour on a layered Win32 window so
+            # rounded corners stay antialiased; Tk gets only fully opaque pixels.
+            alpha = img.getchannel("A")
+            overlay_painted = False
+            if self._edge_overlay is not None:
+                try:
+                    edge = img.copy()
+                    edge.putalpha(alpha.point(lambda a: a if 0 < a < 255 else 0))
+                    self._edge_overlay.paint(edge)
+                    mask = alpha.point(lambda a: 255 if a >= 255 else 0)
+                    overlay_painted = True
+                except Exception as exc:
+                    print(f"[UI] Edge overlay paint failed: {exc}", file=sys.stderr)
+                    self._edge_overlay.close()
+                    self._edge_overlay = None
+            if not overlay_painted:
+                mask = alpha.point(lambda a: 255 if a >= 128 else 0)
             key_rgb = (1, 2, 3)
-            flat = Image.new("RGBA", img.size, (key_rgb[0], key_rgb[1], key_rgb[2], 255))
-            mask = img.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
+            flat = Image.new("RGB", img.size, key_rgb)
             flat.paste(img.convert("RGB"), (0, 0), mask)
             img = flat
             Wp, Hp = img.size
