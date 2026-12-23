@@ -1819,3 +1819,40 @@ def test_active_backend_phase_keeps_stop_visible(phase):
     client._ui_tick()
     client.stop_btn.pack_forget.assert_called_once()
     assert not client.task_active
+
+
+def test_open_app_resolves_weixin_new_and_legacy_install_paths(tmp_path, monkeypatch):
+    """Issue from WeChat group: `open_app 微信` failed on WeChat 4.x (Weixin.exe, not WeChat.exe)."""
+    assert win_mod.WINDOWS_APP_ALIASES["微信"] == "Weixin"
+    assert win_mod.WINDOWS_APP_ALIASES["wechat"] == "Weixin"
+
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    started: list[str] = []
+    monkeypatch.setattr("os.startfile", lambda p: started.append(str(p)), raising=False)
+    monkeypatch.setattr(win_mod.shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(win_mod, "_find_windows_shortcut", lambda _name: None)
+
+    weixin_dir = tmp_path / "Tencent" / "Weixin"
+    weixin_dir.mkdir(parents=True)
+    weixin = weixin_dir / "Weixin.exe"
+    weixin.write_bytes(b"MZ")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setenv("LocalAppData", str(tmp_path / "no-local"))
+
+    ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel")
+    for raw in ('open_app "微信"', 'open_app "wechat"', 'open_app "Weixin"'):
+        res = asyncio.run(ex.execute(parse_action_line(raw), None))
+        assert res.ok, f"{raw}: {res.error}"
+    assert started == [str(weixin)] * 3
+
+    # Legacy WeChat 3.x install path still resolves when Weixin 4.x is absent
+    started.clear()
+    legacy_dir = tmp_path / "Tencent" / "WeChat"
+    legacy_dir.mkdir(parents=True)
+    legacy = legacy_dir / "WeChat.exe"
+    legacy.write_bytes(b"MZ")
+    weixin.unlink()
+    res = asyncio.run(ex.execute(parse_action_line('open_app "微信"'), None))
+    assert res.ok, res.error
+    assert started == [str(legacy)]

@@ -194,8 +194,10 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "设置": "ms-settings:",
     "control panel": "control.exe",
     "控制面板": "control.exe",
-    "wechat": "WeChat",
-    "微信": "WeChat",
+    "wechat": "Weixin",
+    "weixin": "Weixin",
+    "weixin.exe": "Weixin",
+    "微信": "Weixin",
     "qq": "QQ",
     "feishu": "Feishu",
     "lark": "Feishu",
@@ -862,6 +864,45 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
+# Common install locations for apps whose launcher name does not match the display alias / is not on PATH.
+# `{EnvVar}` placeholders are expanded from the environment; missing variables simply skip that candidate.
+WINDOWS_APP_INSTALL_CANDIDATES: dict[str, tuple[str, ...]] = {
+    # WeChat 4.x ships as `Weixin.exe` under Tencent\Weixin; older WeChat 3.x used `WeChat.exe`.
+    "weixin": (
+        r"{ProgramFiles}\Tencent\Weixin\Weixin.exe",
+        r"{ProgramFiles(x86)}\Tencent\Weixin\Weixin.exe",
+        r"{LocalAppData}\Programs\Weixin\Weixin.exe",
+        r"{ProgramFiles}\Tencent\WeChat\WeChat.exe",
+        r"{ProgramFiles(x86)}\Tencent\WeChat\WeChat.exe",
+    ),
+}
+
+
+def _expand_windows_env_path(template: str) -> str:
+    expanded = template
+    for match in re.finditer(r"\{([^}]+)\}", template):
+        name = match.group(1)
+        value = os.environ.get(name)
+        if not value and name.lower() == "localappdata":
+            value = os.environ.get("LOCALAPPDATA")
+        if not value:
+            return ""
+        expanded = expanded.replace("{" + name + "}", value)
+    return expanded
+
+
+def _find_windows_install_path(name: str) -> str | None:
+    """Resolve well-known Windows apps whose executable lives in a versioned install directory."""
+    key = name.strip().lower()
+    if key.endswith(".exe"):
+        key = key[:-4]
+    for template in WINDOWS_APP_INSTALL_CANDIDATES.get(key, ()):
+        expanded = _expand_windows_env_path(template)
+        if expanded and Path(expanded).is_file():
+            return expanded
+    return None
+
+
 def _find_windows_shortcut(name: str) -> str | None:
     """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
     target_low = name.strip().lower()
@@ -1152,7 +1193,11 @@ class WindowsExecutor:
         if not target and not mapped.lower().endswith(".exe"):
             target = shutil.which(mapped + ".exe")
         if not target:
+            target = _find_windows_install_path(mapped) or _find_windows_install_path(cleaned)
+        if not target:
             target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
+        if not target and mapped.lower() in ("weixin", "wechat"):
+            target = _find_windows_shortcut("WeChat") or _find_windows_shortcut("Weixin")
 
         if target:
             os.startfile(target)  # type: ignore[attr-defined]
