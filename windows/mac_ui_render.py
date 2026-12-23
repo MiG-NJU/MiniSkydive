@@ -85,27 +85,31 @@ def _palette(theme: str) -> dict[str, Any]:
             "primary": (28, 28, 34),
             "secondary": (84, 84, 98),
             "tertiary": (118, 118, 132),
-            "tint": (248, 248, 253, 168),
-            "card_tint": (250, 250, 255, 176),
-            "border": (40, 40, 60, 48),
-            "divider": (28, 28, 40, 38),
-            "field_bg": (238, 238, 246, 235),
-            "field_border": (60, 60, 90, 60),
-            "pill_off": (28, 28, 40, 24),
-            "pill_off_border": (28, 28, 40, 70),
-            "switch_off": (28, 28, 40, 42),
-            "hover": (28, 28, 46, 22),
+            "surface": (247, 247, 252),
+            "surface_card": (255, 255, 255),
+            "tint": (248, 248, 253, 255),
+            "card_tint": (255, 255, 255, 255),
+            "border": (42, 42, 66, 62),
+            "divider": (28, 28, 40, 42),
+            "field_bg": (238, 238, 246, 255),
+            "field_border": (60, 60, 90, 62),
+            "pill_off": (28, 28, 40, 26),
+            "pill_off_border": (28, 28, 40, 76),
+            "switch_off": (28, 28, 40, 46),
+            "hover": (28, 28, 46, 24),
             "shadow": (15, 15, 30, 58),
-            "button_secondary": (28, 28, 46, 22),
-            "button_secondary_border": (28, 28, 46, 42),
+            "button_secondary": (28, 28, 46, 24),
+            "button_secondary_border": (28, 28, 46, 46),
             "thumb": (255, 255, 255),
         }
     return {
         "primary": (250, 250, 255),
         "secondary": (202, 202, 218),
         "tertiary": (156, 157, 178),
-        "tint": (20, 20, 31, 165),
-        "card_tint": (23, 23, 35, 176),
+        "surface": (27, 28, 40),
+        "surface_card": (34, 35, 49),
+        "tint": (20, 20, 31, 255),
+        "card_tint": (34, 35, 49, 255),
         "border": (255, 255, 255, 38),
         "divider": (255, 255, 255, 34),
         "field_bg": (45, 46, 61, 228),
@@ -119,6 +123,10 @@ def _palette(theme: str) -> dict[str, Any]:
         "button_secondary_border": (255, 255, 255, 48),
         "thumb": (255, 255, 255),
     }
+
+
+def _mix(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return tuple(int(round(c1[i] * (1.0 - t) + c2[i] * t)) for i in range(3))
 
 
 ACCENTS: dict[str, tuple[int, int, int]] = {
@@ -334,53 +342,24 @@ class MacRenderer:
         draw = ImageDraw.Draw(img)
         self._draw_bar_contents(img, draw, state, pal, layout, P, k, hits)
 
-        # Pillow's ImageDraw replaces RGBA pixels instead of compositing.  Any
-        # translucent control fill drawn over a card would therefore punch an
-        # alpha hole through the glass (and show the raw desktop in Tk's
-        # colour-key window).  Lay a tinted backdrop under the union of card
-        # shapes so those fills blend over glass and stay fully opaque.
+        # Pillow's ImageDraw replaces RGBA pixels instead of compositing.  Lay an
+        # opaque flat surface under the union of card shapes so translucent
+        # control fills stay inside the solid panel with no frosted backdrop.
         shape_mask = Image.new("L", (W, H), 0)
         smd = ImageDraw.Draw(shape_mask)
         for _kind, cx, cy, cw, ch in layout.cards:
             smd.rounded_rectangle(rect(cx, cy, cw, ch), max(1, int(round(UI_CARD_R * k))), fill=255)
         bx, by, bw, bh = layout.bar
         smd.rounded_rectangle(rect(bx, by, bw, bh), max(1, int(round(UI_BAR_R * k))), fill=255)
-        under = self._backdrop_for(state, 0, 0, layout.width, layout.height)
-        if under is not None:
-            under = under.resize((W, H), Image.Resampling.BILINEAR).convert("RGBA")
-            tint = pal["tint"]
-            tint_img = Image.new("RGBA", (W, H), (tint[0], tint[1], tint[2], 255))
-            under = Image.blend(under, tint_img, max(0.0, min(1.0, tint[3] / 255.0)))
-        else:
-            under = Image.new("RGBA", (W, H), (24, 25, 36, 255) if theme != "light" else (238, 238, 246, 255))
+        surf = pal["surface_card"]
+        under = Image.new("RGBA", (W, H), (surf[0], surf[1], surf[2], 255))
         under.putalpha(shape_mask)
         img = Image.alpha_composite(under, img)
 
         out = img.resize((Wp, Hp), Image.Resampling.LANCZOS)
         return out, hits, layout
 
-    # ------------------------------------------------------------------ glass
-    def _backdrop_for(self, state: dict[str, Any], x: float, y: float, w: float, h: float) -> Image.Image | None:
-        backdrop = state.get("backdrop")
-        if backdrop is None:
-            return None
-        scale = float(state.get("scale", 1.0))
-        rx = float(state.get("root_x", 0))
-        ry = float(state.get("root_y", 0))
-        x0 = int(round(rx + x * scale))
-        y0 = int(round(ry + y * scale))
-        x1 = max(x0 + 1, int(round(rx + (x + w) * scale)))
-        y1 = max(y0 + 1, int(round(ry + (y + h) * scale)))
-        try:
-            bw, bh = backdrop.size
-            crop = Image.new("RGB", (max(1, x1 - x0), max(1, y1 - y0)), (24, 25, 36))
-            sx0, sy0 = max(0, x0), max(0, y0)
-            sx1, sy1 = min(bw, x1), min(bh, y1)
-            if sx1 > sx0 and sy1 > sy0:
-                crop.paste(backdrop.crop((sx0, sy0, sx1, sy1)), (sx0 - x0, sy0 - y0))
-            return crop
-        except Exception:
-            return None
+    # ------------------------------------------------------------------ solid panel
 
     def _draw_glass_card(
         self,
@@ -405,30 +384,18 @@ class MacRenderer:
         x0, y0, x1, y1 = (int(round(x * k)), int(round(y * k)), int(round((x + w) * k)), int(round((y + h) * k)))
         cw, ch = max(1, x1 - x0), max(1, y1 - y0)
         rr = max(1, int(round(radius * k)))
-        # Tk's -transparentcolor key needs binary alpha at the window edge; the
-        # host quantizes the final frame.  Keep a soft inner sheen instead of an
-        # alpha shadow so no dark halo leaks into the transparent region.
-        card = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        bg_crop = self._backdrop_for(state, x, y, w, h)
-        if bg_crop is not None:
-            card = bg_crop.resize((cw, ch), Image.Resampling.BILINEAR).convert("RGBA")
+        theme = str(state.get("theme", "dark"))
+        base = pal["surface"] if gradient_border else pal["surface_card"]
+        if theme == "light":
+            top = base
+            bottom = _mix(base, (232, 232, 243), 0.40) if not gradient_border else _mix(base, (236, 236, 247), 0.50)
         else:
-            card = Image.new("RGBA", (cw, ch), (30, 31, 46, 255))
-        tint = tint_override or (pal["card_tint"] if not gradient_border else pal["tint"])
-        tint_img = Image.new("RGBA", (cw, ch), (tint[0], tint[1], tint[2], 255))
-        # blend backdrop with tint color by tint alpha
-        ta = max(0.0, min(1.0, tint[3] / 255.0))
-        card = Image.blend(card, tint_img, ta)
-        # subtle top sheen / bottom shade
-        sheen = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(sheen)
-        if state.get("theme", "dark") == "light":
-            sdraw.rectangle((0, 0, cw, int(ch * 0.46)), fill=(255, 255, 255, 78))
-            sdraw.rectangle((0, int(ch * 0.46), cw, ch), fill=(150, 150, 180, 16))
-        else:
-            sdraw.rectangle((0, 0, cw, int(ch * 0.48)), fill=(255, 255, 255, 24))
-            sdraw.rectangle((0, int(ch * 0.48), cw, ch), fill=(0, 0, 0, 22))
-        card = Image.alpha_composite(card, sheen)
+            top = _mix(base, (255, 255, 255), 0.055)
+            bottom = _mix(base, (0, 0, 0), 0.055)
+        strip = Image.new("RGB", (1, 2))
+        strip.putpixel((0, 0), top)
+        strip.putpixel((0, 1), bottom)
+        card = strip.resize((cw, ch), Image.Resampling.BILINEAR).convert("RGBA")
         mask = Image.new("L", (cw, ch), 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, cw - 1, ch - 1), rr, fill=255)
         card.putalpha(mask)
@@ -436,8 +403,8 @@ class MacRenderer:
         if gradient_border:
             self._gradient_outline(card, card_draw, cw, ch, rr, max(1, int(round(1.5 * k))))
         elif stroke is not None:
-            col = (stroke[0], stroke[1], stroke[2], stroke_alpha if len(stroke) == 3 else stroke[3])
-            card_draw.rounded_rectangle((0, 0, cw - 1, ch - 1), rr, outline=col, width=max(1, int(round(1.3 * k))))
+            blended = _mix((stroke[0], stroke[1], stroke[2]), base, max(0.0, min(1.0, 1.0 - stroke_alpha / 255.0)))
+            card_draw.rounded_rectangle((0, 0, cw - 1, ch - 1), rr, outline=(blended[0], blended[1], blended[2], 255), width=max(1, int(round(1.3 * k))))
         else:
             bcol = pal["border"]
             card_draw.rounded_rectangle((0, 0, cw - 1, ch - 1), rr, outline=bcol, width=max(1, int(round(1.0 * k))))

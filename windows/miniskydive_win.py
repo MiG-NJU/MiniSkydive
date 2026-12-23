@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 try:  # imported both as `windows.miniskydive_win` (tests) and as a script.
     from .mac_ui_render import ACCENTS, MacRenderer, compute_layout
@@ -349,6 +349,7 @@ class MiniSkydiveWindowsClient:
         tk_module: Any = None,
         owns_backend: bool = False,
         virtual_cursor: bool = True,
+        theme: str = "auto",
     ) -> None:
         enable_windows_dpi_awareness()
         if tk_module is None:
@@ -393,7 +394,8 @@ class MiniSkydiveWindowsClient:
         self._photo: Any = None
         self._backdrop: Image.Image | None = None
         self._mac_renderer = MacRenderer()
-        self._theme = _windows_theme()
+        t_req = str(theme or "auto").strip().lower()
+        self._theme = _windows_theme() if t_req in ("", "auto") else ("light" if t_req == "light" else "dark")
         self._drag_window_origin = (0, 0)
         self._panel_x = 0
         self._panel_bottom = 0
@@ -427,7 +429,8 @@ class MiniSkydiveWindowsClient:
                     self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
                 except Exception:
                     pass
-            self._capture_backdrop()
+            # Solid flat surfaces: no frosted-glass backdrop capture.
+            self._backdrop = None
         self._build_floating_bar()
         self._layout_floating_bar()
         self._build_overlay_window()
@@ -448,20 +451,6 @@ class MiniSkydiveWindowsClient:
     # macOS-style floating companion (real Tk only; legacy widgets are kept
     # for the headless Tk stubs used by the upstream test-suite).
     # ------------------------------------------------------------------
-    def _capture_backdrop(self) -> None:
-        """Grab a blurred desktop snapshot so cards look like real frosted material."""
-        try:
-            from PIL import ImageGrab
-
-            raw = ImageGrab.grab(bbox=(0, 0, self.screen_w, self.screen_h))
-            factor = 2 if self.screen_w >= 1100 else 1
-            small = raw.resize((max(1, raw.width // factor), max(1, raw.height // factor)), Image.Resampling.BILINEAR)
-            sigma = max(2.0, 13.0 * self.dpi_scale / factor)
-            small = small.filter(ImageFilter.GaussianBlur(sigma))
-            self._backdrop = small.resize(raw.size, Image.Resampling.BILINEAR)
-        except Exception:
-            self._backdrop = None
-
     def _mac_state(self) -> dict[str, Any]:
         label = self.status_label.upper()
         if self.task_active and label in ("", "LISTENING", "LIVE", "PAUSED", "IDLE", "CONNECTING"):
@@ -2188,6 +2177,7 @@ def main() -> None:
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true", help="Shut down launcher-spawned local backend on Quit if no other sessions are active")
+    ap.add_argument("--theme", choices=["auto", "dark", "light"], default="auto", help="Floating UI theme (default: follow Windows app theme)")
     args = ap.parse_args()
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
     tk_mod, _ = _load_tk_or_fallback(http_console)
@@ -2196,6 +2186,7 @@ def main() -> None:
         max_edge=args.max_edge,
         tk_module=tk_mod,
         owns_backend=bool(args.owns_backend),
+        theme=args.theme,
     ).run()
 
 
