@@ -1148,15 +1148,19 @@ class MiniSkydiveWindowsClient:
         elif normalized not in ("primary", "all"):
             normalized = "primary"
         try:
-            left, top, width, height = get_windows_display_bounds(normalized)
+            if normalized == "primary":
+                # Keep `get_windows_primary_bounds()` for the default selector (cheap; respects test/simulation overrides)
+                left, top, width, height = get_windows_primary_bounds()
+            else:
+                left, top, width, height = get_windows_display_bounds(normalized)
         except Exception as exc:
             if normalized != "primary":
                 print(f"[WIN-CONFIG] capture.display={normalized!r} unavailable ({exc}); using primary", flush=True)
             normalized = "primary"
             try:
-                left, top, width, height = get_windows_display_bounds("primary")
-            except Exception:
                 left, top, width, height = get_windows_primary_bounds()
+            except Exception:
+                left, top, width, height = 0, 0, 1920, 1080
         self.capture_display = normalized
         self.screen_left = int(left)
         self.screen_top = int(top)
