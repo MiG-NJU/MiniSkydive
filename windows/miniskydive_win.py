@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 try:  # imported both as `windows.miniskydive_win` (tests) and as a script.
     from .mac_ui_render import ACCENTS, MacRenderer, compute_layout
@@ -167,6 +167,9 @@ INK_PALETTE: dict[str, str] = {
 }
 
 TRANSPARENT_KEY = "#010203"
+GLASS_OPACITY = 0.86
+FROST_ALPHA = 228
+FROST_INTERVAL_S = 0.20
 
 
 class _TextStub:
@@ -340,13 +343,14 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
         pass
 
 
-class _Win32EdgeOverlay:
-    """Per-pixel alpha overlay for smooth rounded corners and outlines.
+class _Win32GlassLayer:
+    """Frosted backdrop + antialiased rim around the Tk colour-key window.
 
-    Tk's ``-transparentcolor`` window can only cut pixels out with a binary
-    colour key, so antialiased contours turn into stair steps.  Painting the
-    fractional-alpha rim on a layered Win32 window above Tk preserves the
-    original sub-pixel coverage; Tk keeps the fully opaque interior.
+    Ported from EasySkydive: a per-pixel alpha layered window sits below Tk
+    with a blurred sample of the surrounding desktop masked to the panel
+    silhouette; another layered layer above Tk carries the fractional alpha
+    edge pixels so rounded corners stay smooth.  Tk's ``-alpha`` lets the
+    frost show through the card surfaces.
     """
 
     def __init__(self, root: Any) -> None:
@@ -369,6 +373,9 @@ class _Win32EdgeOverlay:
         u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, wt.INT, wt.INT, wt.INT, wt.INT, wt.UINT]
         u.ShowWindow.argtypes = [wt.HWND, wt.INT]
         u.DestroyWindow.argtypes = [wt.HWND]
+        u.GetDC.argtypes = [wt.HWND]
+        u.GetDC.restype = wt.HDC
+        u.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
         g.CreateCompatibleDC.argtypes = [wt.HDC]
         g.CreateCompatibleDC.restype = wt.HDC
         g.CreateDIBSection.argtypes = [wt.HDC, ptr, wt.UINT, ctypes.POINTER(ptr), wt.HANDLE, wt.DWORD]
@@ -377,6 +384,11 @@ class _Win32EdgeOverlay:
         g.SelectObject.restype = wt.HANDLE
         g.DeleteObject.argtypes = [wt.HANDLE]
         g.DeleteDC.argtypes = [wt.HDC]
+        g.SetStretchBltMode.argtypes = [wt.HDC, wt.INT]
+        g.StretchBlt.argtypes = [
+            wt.HDC, wt.INT, wt.INT, wt.INT, wt.INT,
+            wt.HDC, wt.INT, wt.INT, wt.INT, wt.INT, wt.DWORD,
+        ]
 
         child = root.winfo_id()
         self.owner = owner = u.GetParent(child) or child
@@ -386,14 +398,31 @@ class _Win32EdgeOverlay:
                                       0, 0, 0, 0, owner, None, None, None)
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
+        # Frost layer is top-level and placed just below the topmost owner.
+        self.frost = u.CreateWindowExW(style | 0x08, "STATIC", "", 0x80000000,
+                                       0, 0, 0, 0, None, None, None, None)
         self._edge: Image.Image | None = None
+        self._shape: Image.Image | None = None
+        self._last_sample: Image.Image | None = None
+        self._next_sample = 0.0
+        self._opacity_set = False
         root.bind("<Destroy>", self._on_destroy, add="+")
         for event in ("<Map>", "<Unmap>", "<Configure>"):
             root.bind(event, self._sync, add="+")
 
+    @property
+    def frost_ready(self) -> bool:
+        return bool(self.frost and self._opacity_set)
+
     def _on_destroy(self, event: Any) -> None:
         if event.widget is self.root:
             self.close()
+
+    def set_shape(self, shape: Image.Image) -> None:
+        if self._shape is None or self._shape.size != shape.size or self._shape.tobytes() != shape.tobytes():
+            self._shape = shape.copy()
+            self._last_sample = None
+            self._next_sample = 0.0
 
     def _sync(self, event: Any = None) -> None:
         from ctypes import wintypes as wt
@@ -404,23 +433,41 @@ class _Win32EdgeOverlay:
             return
         if not self.root.winfo_ismapped():
             self.user.ShowWindow(self.hwnd, 0)
+            if self.frost:
+                self.user.ShowWindow(self.frost, 0)
             return
-        # The Tk root is topmost; keep the owned overlay above it so the
-        # antialiased rim is not hidden underneath the root window.
-        # SWP_NOSIZE | NOACTIVATE | SHOWWINDOW, insert after HWND_TOPMOST.
-        self.user.SetWindowPos(self.hwnd, wt.HWND(-1), self.root.winfo_rootx(), self.root.winfo_rooty(),
-                               0, 0, 0x01 | 0x10 | 0x40)
+        x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        # Edge layer stays above the topmost Tk root.
+        self.user.SetWindowPos(self.hwnd, wt.HWND(-1), x, y, 0, 0, 0x01 | 0x10 | 0x40)
+        if self.frost:
+            # Insert directly below owner in the topmost band.
+            self.user.SetWindowPos(self.frost, self.owner, x, y, 0, 0, 0x01 | 0x10 | 0x40)
+            self.user.ShowWindow(self.frost, 4)
         if self._edge is not None:
-            self.paint(self._edge)
+            self._paint_edge_now()
+        if self._shape is not None:
+            self._next_sample = 0.0
+            self.refresh_frost(time.monotonic())
 
     def paint(self, edge: Image.Image) -> None:
+        self._edge = edge.copy()
+        if self.hwnd and self.root.winfo_ismapped():
+            self._paint_edge_now()
+
+    def _paint_edge_now(self) -> None:
+        if not self.hwnd or self._edge is None or not self.root.winfo_ismapped():
+            return
+        edge = self._edge
+        if self._opacity_set:
+            edge = edge.copy()
+            edge.putalpha(edge.getchannel("A").point(lambda a: int(a * GLASS_OPACITY)))
+        self._paint_layer(edge, self.hwnd, 255)
+
+    def _paint_layer(self, image: Image.Image, hwnd: int, alpha: int) -> None:
         from ctypes import byref, wintypes as wt
 
-        self._edge = edge
-        if not self.hwnd or not self.root.winfo_ismapped():
-            return
-        w, h = edge.size
-        pixels = edge.convert("RGBa").tobytes("raw", "BGRa")
+        w, h = image.size
+        pixels = image.convert("RGBa").tobytes("raw", "BGRa")
         g = self.gdi
         # Top-down 32-bit BI_RGB DIB, with premultiplied BGRA for AC_SRC_ALPHA.
         header = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
@@ -438,8 +485,8 @@ class _Win32EdgeOverlay:
                 raise ctypes.WinError(ctypes.get_last_error())
             ctypes.memmove(bits, pixels, len(pixels))
             pos = wt.POINT(self.root.winfo_rootx(), self.root.winfo_rooty())
-            blend = (ctypes.c_ubyte * 4)(0, 0, 255, 1)
-            if not self.user.UpdateLayeredWindow(self.hwnd, None, byref(pos), byref(wt.SIZE(w, h)),
+            blend = (ctypes.c_ubyte * 4)(0, 0, alpha, 1)
+            if not self.user.UpdateLayeredWindow(hwnd, None, byref(pos), byref(wt.SIZE(w, h)),
                                                  dc, byref(wt.POINT()), 0, byref(blend), 2):
                 raise ctypes.WinError(ctypes.get_last_error())
         finally:
@@ -449,10 +496,121 @@ class _Win32EdgeOverlay:
                 g.DeleteObject(bitmap)
             g.DeleteDC(dc)
 
+    def refresh_frost(self, now: float, *, force: bool = False) -> None:
+        if not self.frost or self._shape is None or not self.root.winfo_ismapped():
+            return
+        if not force and now < self._next_sample:
+            return
+        try:
+            self._next_sample = now + FROST_INTERVAL_S
+            self.user.ShowWindow(self.frost, 4)
+            bbox = self._shape.getbbox()
+            if not bbox:
+                return
+            W, H = self._shape.size
+            sw = max(6, min(18, W // 36))
+            sh = max(6, min(18, H // 36))
+            sample = self._sample_ring(sw, sh)
+            if self._last_sample is None or sample.tobytes() != self._last_sample.tobytes():
+                self._last_sample = sample
+                frost = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                frost.paste(sample.resize((W, H), Image.Resampling.BILINEAR), (0, 0))
+                frost.putalpha(self._shape)
+                self._paint_layer(frost, self.frost, FROST_ALPHA)
+                self.user.SetWindowPos(self.frost, self.owner, self.root.winfo_rootx(),
+                                       self.root.winfo_rooty(), 0, 0, 0x01 | 0x10 | 0x40)
+                self.user.ShowWindow(self.frost, 4)
+                if not self._opacity_set:
+                    self.root.wm_attributes("-alpha", GLASS_OPACITY)
+                    self._opacity_set = True
+                    if self._edge is not None:
+                        self._paint_edge_now()
+        except OSError:
+            self._remove_frost()
+
+    def _remove_frost(self) -> None:
+        if self.frost:
+            self.user.DestroyWindow(self.frost)
+            self.frost = None
+            try:
+                self.root.wm_attributes("-alpha", 1.0)
+            except Exception:
+                pass
+            self._opacity_set = False
+
+    def _sample_ring(self, sw: int, sh: int) -> Image.Image:
+        """Blurred desktop colours sampled from thin strips just outside the panel."""
+        from ctypes import byref
+
+        g = self.gdi
+        W, H = self._shape.size if self._shape is not None else (1, 1)
+        x0, y0 = self.root.winfo_rootx(), self.root.winfo_rooty()
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        margin = 6
+        dw, dh = sw + 2, sh + 2
+        header = struct.pack("<IiiHHIIiiII", 40, dw, -dh, 1, 32, 0, 0, 0, 0, 0, 0)
+        dc = g.CreateCompatibleDC(None)
+        if not dc:
+            raise OSError("CreateCompatibleDC failed")
+        bitmap = previous = None
+        try:
+            bits = ctypes.c_void_p()
+            bitmap = g.CreateDIBSection(dc, header, 0, byref(bits), None, 0)
+            if not bitmap or not bits.value:
+                raise OSError("CreateDIBSection failed")
+            previous = g.SelectObject(dc, bitmap)
+            if not previous:
+                raise OSError("SelectObject failed")
+            screen = self.user.GetDC(None)
+            if not screen:
+                raise OSError("GetDC failed")
+            try:
+                g.SetStretchBltMode(dc, 4)  # HALFTONE
+
+                def blit(dx: int, dy: int, dw_: int, dh_: int, sx: int, sy: int, sw_: int, sh_: int) -> None:
+                    sx = max(0, min(screen_w - 1, sx))
+                    sy = max(0, min(screen_h - 1, sy))
+                    sw_ = max(1, min(screen_w - sx, sw_))
+                    sh_ = max(1, min(screen_h - sy, sh_))
+                    g.StretchBlt(dc, dx, dy, dw_, dh_, screen, sx, sy, sw_, sh_, 0x00CC0020)
+
+                top_y = max(0, y0 - margin)
+                blit(1, 0, sw, 1, x0, top_y, W, max(1, y0 - top_y))
+                bottom_y = min(screen_h - 1, y0 + H + margin - 1)
+                blit(1, dh - 1, sw, 1, x0, y0 + H, W, max(1, bottom_y - (y0 + H) + 1))
+                left_x = max(0, x0 - margin)
+                blit(0, 1, 1, sh, left_x, y0, left_x + margin - left_x if left_x < x0 else 1, H)
+                right_x = min(screen_w - 1, x0 + W + margin - 1)
+                blit(dw - 1, 1, 1, sh, x0 + W, y0, max(1, right_x - (x0 + W) + 1), H)
+                g.GdiFlush()
+                raw = np.frombuffer(ctypes.string_at(bits, dw * dh * 4), dtype=np.uint8).reshape(dh, dw, 4)
+                arr = raw[..., :3][..., ::-1].astype(np.float64)
+            finally:
+                self.user.ReleaseDC(None, screen)
+        finally:
+            if previous:
+                g.SelectObject(dc, previous)
+            if bitmap:
+                g.DeleteObject(bitmap)
+            g.DeleteDC(dc)
+        top = arr[0, 1:sw + 1]
+        bottom = arr[dh - 1, 1:sw + 1]
+        left = arr[1:sh + 1, 0]
+        right = arr[1:sh + 1, dw - 1]
+        u = np.linspace(0.0, 1.0, sw)[None, :, None]
+        v = np.linspace(0.0, 1.0, sh)[:, None, None]
+        tl, tr, bl, br = top[0], top[-1], bottom[0], bottom[-1]
+        grid = ((1 - v) * top[None, :, :] + v * bottom[None, :, :]
+                + (1 - u) * left[:, None, :] + u * right[:, None, :]
+                - ((1 - u) * (1 - v) * tl + u * (1 - v) * tr + (1 - u) * v * bl + u * v * br))
+        sample = Image.fromarray(np.clip(grid, 0, 255).astype(np.uint8))
+        return sample.filter(ImageFilter.GaussianBlur(1.2))
+
     def close(self) -> None:
         if self.hwnd:
             self.user.DestroyWindow(self.hwnd)
             self.hwnd = None
+        self._remove_frost()
 
 
 class MiniSkydiveWindowsClient:
@@ -546,16 +704,16 @@ class MiniSkydiveWindowsClient:
                     pass
             # Solid flat surfaces: no frosted-glass backdrop capture.
             self._backdrop = None
+        self._edge_overlay: _Win32GlassLayer | None = None
         self._build_floating_bar()
         self._layout_floating_bar()
-        self._edge_overlay: _Win32EdgeOverlay | None = None
         if sys.platform == "win32" and self._real_ui:
             try:
-                self._edge_overlay = _Win32EdgeOverlay(self.root)
+                self._edge_overlay = _Win32GlassLayer(self.root)
             except Exception as exc:
                 print(f"[UI] Edge overlay unavailable, using colour-key fallback: {exc}", file=sys.stderr)
             if self._edge_overlay is not None:
-                self._refresh_mac_ui(force_layout=False)
+                self._refresh_mac_ui()
         self._build_overlay_window()
 
         self._ink_items: list[tuple[list[int], float]] = []
@@ -637,17 +795,20 @@ class MiniSkydiveWindowsClient:
             img, hits, layout = self._mac_renderer.render(state)
             # Paint the fractional-alpha contour on a layered Win32 window so
             # rounded corners stay antialiased; Tk gets only fully opaque pixels.
+            # The same layered helper keeps a blurred desktop frost behind Tk.
             alpha = img.getchannel("A")
             overlay_painted = False
             if self._edge_overlay is not None:
                 try:
+                    self._edge_overlay.set_shape(alpha)
+                    self._edge_overlay.refresh_frost(time.monotonic())
                     edge = img.copy()
                     edge.putalpha(alpha.point(lambda a: a if 0 < a < 255 else 0))
                     self._edge_overlay.paint(edge)
                     mask = alpha.point(lambda a: 255 if a >= 255 else 0)
                     overlay_painted = True
                 except Exception as exc:
-                    print(f"[UI] Edge overlay paint failed: {exc}", file=sys.stderr)
+                    print(f"[UI] Glass overlay paint failed: {exc}", file=sys.stderr)
                     self._edge_overlay.close()
                     self._edge_overlay = None
             if not overlay_painted:
@@ -1835,6 +1996,12 @@ class MiniSkydiveWindowsClient:
             self._caption_ids.clear()
 
         if self._real_ui and hasattr(self, "capsule"):
+            # Refresh the blurred backdrop periodically while the panel moves/changes.
+            if self._edge_overlay is not None:
+                try:
+                    self._edge_overlay.refresh_frost(now)
+                except Exception:
+                    self._edge_overlay._remove_frost()
             # Gently animate waveform/waiting states without flooding Tk.
             active_anim = self.live_on or self.task_active
             if active_anim and (now - self._last_anim_render) >= 0.14:
