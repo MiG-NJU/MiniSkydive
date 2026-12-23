@@ -1124,6 +1124,8 @@ class SkydiveAppSession:
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
+                    elif "empty_transcript" in self.client_capabilities:
+                        await self.emit("live.transcript", role="user", text="", final=True)
                     self.runtime.set_soft_pause(False)
                     await self.set_label("Listening" if self.live_on else "Idle")
             except Exception as exc:
