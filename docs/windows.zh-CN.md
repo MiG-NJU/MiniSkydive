@@ -11,9 +11,9 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
    - 自动拉起无黑框原生 `MiniSkydive.exe` 悬浮栏。
 3. 点击底部悬浮栏右侧 **`⚙`** 设置按钮：
    - 一键选择 **`HTTP VLM`**、**`OpenAI Realtime`**（自动填充 `wss://api.openai.com/v1/realtime` 与 `gpt-4o-realtime-preview`）或 **`Gemini Live`**（自动填充 `BidiGenerateContent` 与 `gemini-2.0-flash-live-001`），填入对应 API Key；
-   - 按需开启或关闭 **`↖ Virtual AI Cursor ON / OFF`** 虚拟鼠标平滑滑行指示器；
-   - 可按需设置 **`Capture max edge`**（640–3840）与 **`Capture JPEG quality`**（30–95）调整抓帧分辨率 / JPEG 质量（同一组值保存在 `config.toml` 的 `[agent] watch_max_edge` / `jpeg_quality`，Windows 客户端每次连接 / 重连会从 `/v1/config` 同步）；
-   - 点击 **`Save & Apply`** 即可免重启实时生效。
+   - 按需开启或关闭 **`↖ 显示 AI 虚拟光标` / `隐藏 AI 虚拟光标`** 虚拟鼠标平滑滑行指示器；
+   - 可按需设置 **`截图最大边长（640-3840）`** 与 **`截图 JPEG 质量（30-95）`** 调整抓帧分辨率 / JPEG 质量（同一组值保存在 `config.toml` 的 `[agent] watch_max_edge` / `jpeg_quality`，Windows 客户端每次连接 / 重连会从 `/v1/config` 同步）；
+   - 点击 **`保存并应用`** 即可免重启实时生效。
 4. 直接开口或输入指令控制电脑；随时开口或按 **`Esc`** 打断，连按两次 **`Esc × 2`** 暂停监听。
 
 ## 方式二 · 从源码在 Windows 上运行
@@ -24,3 +24,7 @@ cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
 ```
+
+## 界面语言
+
+Windows 悬浮栏会自动跟随系统显示语言（简体中文或英文）。启动前设置 `MINISKYDIVE_LANG=zh-CN` 或 `MINISKYDIVE_LANG=en` 可手动覆盖。网页控制台（`/console`）跟随浏览器语言，也可在 URL 后追加 `?lang=zh-CN` 或 `?lang=en` 手动切换。

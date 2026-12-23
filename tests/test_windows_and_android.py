@@ -1204,6 +1204,34 @@ def test_ascii_token_position42_sanitization_and_windows_hidpi_layout(tmp_path: 
     assert dlg_w >= 880 and dlg_h >= 710, f"High-DPI settings dialog still clipped at 500x430: {geometries['dlg']}"
 
 
+def test_windows_and_console_chinese_localization(tmp_path: Any, monkeypatch: Any) -> None:
+    from skydive_agent.api.console_ui import CONSOLE_HTML
+
+    monkeypatch.setattr(miniskydive_win, "_win_settings_path", lambda: tmp_path / "settings.json")
+    monkeypatch.setenv("MINISKYDIVE_LANG", "zh-CN")
+    client = miniskydive_win.MiniSkydiveWindowsClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=miniskydive_win._HeadlessTkStub,
+        owns_backend=False,
+    )
+    assert client.ui_lang == "zh"
+    assert client.state_lbl.get() == "监听中"
+    assert client.mic_btn.get() == "🎙 麦克风 开"
+    assert client.stop_btn.get() == "■ 停止"
+    client._apply_live_state(False)
+    assert client.mic_btn.get() == "🔇 麦克风 关"
+    client._apply_status_badge("Working")
+    assert client.state_lbl.get() == "工作中"
+    client._quit_app()
+
+    monkeypatch.setenv("MINISKYDIVE_LANG", "en")
+    assert miniskydive_win._detect_ui_lang() == "en"
+    assert miniskydive_win._format_status("Working", "en") == "WORKING"
+    assert "Phone & Desktop Live Console" in CONSOLE_HTML
+    assert "手机与桌面实时控制台" in CONSOLE_HTML
+    assert "navigator.language" in CONSOLE_HTML
+
+
 def test_windows_uipi_integrity_precheck_and_admin_relaunch(monkeypatch: Any) -> None:
     """Issue #19: Medium-integrity MiniSkydive must detect High-integrity windows (e.g. QQGame.exe) BEFORE SendInput."""
     fake = _FakeWin32Env(1280, 800)

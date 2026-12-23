@@ -25,6 +25,9 @@ windows\install_windows.bat
 windows\start_windows.bat
 ```
 
+## Interface language
+
+The floating companion bar follows the Windows display language automatically (Simplified Chinese or English). Set `MINISKYDIVE_LANG=zh-CN` or `MINISKYDIVE_LANG=en` before launching to override it. The Web Console (`/console`) follows the browser language; append `?lang=zh-CN` or `?lang=en` to the URL to override it.
 
 ### Interpreting local event logs
 
