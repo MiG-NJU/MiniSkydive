@@ -8,9 +8,11 @@ import base64
 import ctypes
 import io
 import json
+import sys
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
+import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -25,8 +27,12 @@ from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.actions.windows_executor import (
     KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_VIRTUALDESK,
     WindowsExecutor,
     _INPUT,
+    get_windows_display_bounds,
+    list_windows_monitors,
     map_windows_coords,
     normalize_to_win32_absolute,
     resolve_windows_vk,
@@ -35,7 +41,7 @@ from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.api.server import create_app
 from skydive_agent.api.skydive_session import MEDIA_HEADER
 from skydive_agent.audio.asr import MockASR
-from skydive_agent.config import AppConfig, VADConfig
+from skydive_agent.config import AppConfig, VADConfig, normalize_capture_display
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ScreenFrame
@@ -179,6 +185,134 @@ def test_windows_struct_sizing_coord_mapping_and_unicode_encoding():
     assert evts[0].u.ki.wScan == ord("中") and (evts[0].u.ki.dwFlags & KEYEVENTF_UNICODE)
     assert evts[1].u.ki.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
     assert evts[6].u.ki.wVk == 0x0D and evts[7].u.ki.wVk == 0x0D
+
+
+def test_capture_display_selector_normalization_and_bounds(monkeypatch):
+    assert normalize_capture_display(None) == "primary"
+    assert normalize_capture_display("") == "primary"
+    assert normalize_capture_display(" Primary ") == "primary"
+    assert normalize_capture_display("all") == "all"
+    assert normalize_capture_display("1") == "1"
+    assert normalize_capture_display(2) == "2"
+    for bad in (-1, True, "left", "primary-1", 1.5):
+        with pytest.raises(ValueError):
+            normalize_capture_display(bad)
+
+    monitors = [
+        {"left": -1920, "top": 0, "width": 1920, "height": 1080, "is_primary": False, "device": "\\\\.\\DISPLAY2"},
+        {"left": 0, "top": 0, "width": 2560, "height": 1440, "is_primary": True, "device": "\\\\.\\DISPLAY1"},
+    ]
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: monitors)
+    monkeypatch.setattr(win_mod, "get_windows_virtual_bounds", lambda: (-1920, 0, 4480, 1440))
+    # 'primary' must match the MONITORINFOF_PRIMARY flag, not enumeration position
+    assert get_windows_display_bounds("primary") == (0, 0, 2560, 1440)
+    assert get_windows_display_bounds("0") == (-1920, 0, 1920, 1080)
+    assert get_windows_display_bounds("1") == (0, 0, 2560, 1440)
+    assert get_windows_display_bounds("all") == (-1920, 0, 4480, 1440)
+    with pytest.raises(ValueError):
+        get_windows_display_bounds("2")
+
+    # Enumeration unavailable: 'primary' falls back to the primary-display bounds; numeric fails clearly
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: [])
+    monkeypatch.setattr(win_mod, "get_windows_primary_bounds", lambda: (0, 0, 800, 600))
+    assert get_windows_display_bounds("primary") == (0, 0, 800, 600)
+    with pytest.raises(RuntimeError):
+        get_windows_display_bounds("0")
+
+
+def test_windows_capture_selects_requested_display(monkeypatch):
+    fake = _FakeWin32Env(800, 600)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    win_mod._DPI_INITIALIZED = False
+    monkeypatch.setitem(sys.modules, "mss", None)
+    monitors = [
+        {"left": -640, "top": 0, "width": 640, "height": 360, "is_primary": False, "device": "\\\\.\\DISPLAY2"},
+        {"left": 0, "top": 0, "width": 800, "height": 600, "is_primary": True, "device": "\\\\.\\DISPLAY1"},
+    ]
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: monitors)
+    blt_calls: list[tuple[Any, ...]] = []
+    fake.windll.gdi32.BitBlt = lambda *args: (blt_calls.append(args), 1)[1]  # type: ignore[method-assign]
+
+    secondary = capture_windows_screen(max_edge=1000, display="0", seq=4)
+    assert (secondary.width, secondary.height, secondary.seq) == (640, 360, 4)
+    assert blt_calls[-1][3] == 640 and blt_calls[-1][4] == 360  # cx, cy
+    assert blt_calls[-1][6] == -640 and blt_calls[-1][7] == 0  # source x1/y1 may be negative for left-mounted displays
+
+    primary = capture_windows_screen(max_edge=1000, display="primary", seq=5)
+    assert (primary.width, primary.height, primary.seq) == (800, 600, 5)
+    assert blt_calls[-1][6] == 0 and blt_calls[-1][7] == 0
+
+
+def test_windows_executor_maps_to_selected_display_and_hot_switches(monkeypatch):
+    fake = _FakeWin32Env(800, 600)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    win_mod._DPI_INITIALIZED = False
+    monitors = [
+        {"left": -640, "top": 0, "width": 640, "height": 360, "is_primary": False, "device": "\\\\.\\DISPLAY2"},
+        {"left": 0, "top": 0, "width": 800, "height": 600, "is_primary": True, "device": "\\\\.\\DISPLAY1"},
+    ]
+    monkeypatch.setattr(win_mod, "list_windows_monitors", lambda: monitors)
+    monkeypatch.setattr(win_mod, "get_windows_virtual_bounds", lambda: (-640, 0, 1440, 600))
+    monkeypatch.setattr(win_mod, "check_windows_uipi_target", lambda *_a, **_kw: (True, ""))
+
+    selected = {"v": "0"}
+    ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel", capture_display=lambda: selected["v"])
+    frame = ScreenFrame(jpeg_bytes=b"", width=640, height=360, seq=1)
+
+    def _last_abs_move() -> tuple[int, int]:
+        moves = [
+            e
+            for e in fake.sent_inputs
+            if e["type"] == "mouse"
+            and (e["flags"] & (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+        ]
+        assert moves, "expected an absolute virtual-desk mouse move"
+        return moves[-1]["dx"], moves[-1]["dy"]
+
+    async def _click_center() -> None:
+        res = await ex.execute(parse_action_line("click 320 180"), frame)
+        assert res.ok, res.error
+
+    asyncio.run(_click_center())
+    # Secondary display at (-640,0,640,360): image center maps to (-320, 180) then normalizes against the virtual desktop
+    assert _last_abs_move() == normalize_to_win32_absolute(-320, 180, (-640, 0, 1440, 600))
+
+    selected["v"] = "primary"
+    asyncio.run(_click_center())
+    # Primary display at (0,0,800,600): image center maps to (400, 300) in primary pixel space
+    assert _last_abs_move() == normalize_to_win32_absolute(400, 300, (-640, 0, 1440, 600))
+
+
+def test_platform_executor_runtime_wiring_for_capture_display(monkeypatch, tmp_path):
+    ex = make_platform_executor(target="windows", capture_display="1")
+    assert isinstance(ex, WindowsExecutor) and ex.capture_display == "1"
+
+    captured: dict[str, Any] = {}
+
+    def fake_capture(**kwargs: Any) -> ScreenFrame:
+        captured.update(kwargs)
+        return ScreenFrame(jpeg_bytes=b"", width=10, height=10)
+
+    class _LazyLLM:
+        async def aclose(self) -> None:
+            return None
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.agent.dry_run = False
+    cfg.agent.device_target = "windows"
+    cfg.agent.watch_display = "0"
+    rt = SkyDiveRuntime(cfg, llm=_LazyLLM(), asr=MockASR("hi"), history=HistoryStore(tmp_path, session_id="disp"))
+    assert isinstance(rt.executor, WindowsExecutor)
+    assert callable(rt.executor.capture_display) and rt.executor.capture_display() == "0"
+    cfg.agent.watch_display = "all"
+    assert rt.executor.capture_display() == "all"
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.capture_platform_screen", fake_capture)
+    rt._capture_native_screen(max_edge=1024, jpeg_quality=70, seq=7)
+    assert captured["display"] == "all" and captured["target"] == "windows"
 
 
 class _PhoneTapLLM:

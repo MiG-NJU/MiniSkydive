@@ -26,6 +26,27 @@ def sanitize_api_token(raw: str | None) -> str:
     return sanitize_ascii_field(raw)
 
 
+def normalize_capture_display(raw: Any) -> str:
+    """Canonicalize a Windows capture display selector: `'primary'` (default), `'all'`, or a 0-based monitor index."""
+    if raw is None:
+        return "primary"
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid capture display: {raw!r}")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(f"invalid capture display: {raw!r}")
+        return str(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("", "primary", "default"):
+            return "primary"
+        if text == "all":
+            return "all"
+        if text.isdigit():
+            return str(int(text))
+    raise ValueError(f"invalid capture display: {raw!r}")
+
+
 def _safe_cwd() -> Path | None:
     """Return `Path.cwd()` or `None` if the process working directory was deleted/unmounted."""
     try:
@@ -171,6 +192,7 @@ class AgentConfig:
     think_frame_interval_ms: int = 180
     watch_max_edge: int = 1470
     jpeg_quality: int = 65
+    watch_display: str = "primary"  # "primary" (main display) | "all" (virtual desktop) | 0-based monitor index ("0", "1", ...)
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3

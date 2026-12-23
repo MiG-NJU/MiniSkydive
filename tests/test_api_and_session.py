@@ -183,7 +183,7 @@ def test_independent_llm_and_asr_api_keys(tmp_path, monkeypatch):
 
 
 def test_config_capture_quality_sync_and_clamping(tmp_path):
-    """Issue #20 Req 1: /v1/config exposes and safely clamps watch_max_edge & jpeg_quality."""
+    """Issue #20 Req 1 + #52: /v1/config exposes and clamps watch_max_edge & jpeg_quality, plus capture.display."""
     cfg = AppConfig()
     cfg.context.runs_dir = str(tmp_path)
     rt = SkyDiveRuntime(cfg, llm=StubLLM(), asr=MockASR("hi"), history=HistoryStore(tmp_path, session_id="cap"))
@@ -193,15 +193,27 @@ def test_config_capture_quality_sync_and_clamping(tmp_path):
         c0 = client.get("/v1/config").json()
         assert c0["capture"]["max_edge"] == cfg.agent.watch_max_edge
         assert c0["capture"]["jpeg_quality"] == cfg.agent.jpeg_quality
+        assert c0["capture"]["display"] == "primary"
 
-        c1 = client.post("/v1/config", json={"capture": {"max_edge": 1920, "jpeg_quality": 82}}).json()
-        assert c1["capture"] == {"max_edge": 1920, "jpeg_quality": 82}
+        c1 = client.post("/v1/config", json={"capture": {"max_edge": 1920, "jpeg_quality": 82, "display": "1"}}).json()
+        assert c1["capture"] == {"max_edge": 1920, "jpeg_quality": 82, "display": "1"}
         assert rt.cfg.agent.watch_max_edge == 1920
         assert rt.cfg.agent.jpeg_quality == 82
+        assert rt.cfg.agent.watch_display == "1"
 
         # Out-of-bounds values must clamp safely to [640..3840] and [30..95]
         c2 = client.post("/v1/config", json={"watch_max_edge": 99999, "jpeg_quality": 10}).json()
-        assert c2["capture"] == {"max_edge": 3840, "jpeg_quality": 30}
+        assert c2["capture"] == {"max_edge": 3840, "jpeg_quality": 30, "display": "1"}
+
+        # capture.display accepts "all" / ints / flat watch_display; invalid values are ignored (keep previous)
+        c3 = client.post("/v1/config", json={"capture": {"display": "all"}}).json()
+        assert c3["capture"]["display"] == "all" and rt.cfg.agent.watch_display == "all"
+        c4 = client.post("/v1/config", json={"capture": {"display": 2}}).json()
+        assert c4["capture"]["display"] == "2" and rt.cfg.agent.watch_display == "2"
+        c5 = client.post("/v1/config", json={"watch_display": "primary"}).json()
+        assert c5["capture"]["display"] == "primary"
+        c6 = client.post("/v1/config", json={"capture": {"display": "left-of-primary"}}).json()
+        assert c6["capture"]["display"] == "primary" and rt.cfg.agent.watch_display == "primary"
 
 
 # === test_session_isolation.py ===

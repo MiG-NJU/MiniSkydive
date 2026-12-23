@@ -24,3 +24,12 @@ cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
 ```
+
+## 多显示器抓屏与点击（Windows）
+
+默认抓取并点击**主屏**。多显示器环境下可用显示选择器切换目标屏（也可通过 `POST /v1/config` 的 `{"capture": {"display": ...}}` 实时修改）：
+
+- `config.toml` → `[agent] watch_display = "primary"`（默认）/ `"all"`（整个虚拟桌面）/ `"0"`、`"1"`…（`EnumDisplayMonitors` 枚举顺序的 0-based 显示器序号，与 `mss.monitors[1:]` 同序）。
+- `/v1/config` → `capture.display` 接受同样的值（`"primary"` | `"all"` | `"0"`、`"1"`…；也接受整数）。
+
+截图为所选显示器的画面，模型坐标始终按该截图的像素空间换算，所以副屏在主屏左侧/上方（桌面坐标为负）也能点准。`"all"` 会把整个虚拟桌面拼成一张图（未对齐的显示器之间会露出黑块），仅在需要模型一次看全屏时使用。Windows 客户端界面暂未提供该开关。

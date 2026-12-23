@@ -33,3 +33,12 @@ In newly written JSONL, use **event_id** for identity, **writer_id** to group
 records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
+
+## Multi-monitor capture & clicks (Windows)
+
+By default MiniSkydive captures and clicks the **primary** display. To point it at another screen on multi-monitor setups, set the display selector (also live-editable via `POST /v1/config` with `{"capture": {"display": ...}}`):
+
+- `config.toml` → `[agent] watch_display = "primary"` (default) / `"all"` (whole virtual desktop) / `"0"`, `"1"`, … (0-based monitor index in `EnumDisplayMonitors` order — the same order as `mss.monitors[1:]`).
+- `/v1/config` → `capture.display` accepts the same values (`"primary"` | `"all"` | `"0"`, `"1"`, …; integers are accepted too).
+
+Screenshots come from the selected display and model coordinates are always interpreted in that screenshot's pixel space, so a secondary monitor left of / above the primary (negative desktop coordinates) hits the right pixels too. `"all"` stitches the whole virtual desktop (gaps between non-aligned monitors show up black) — use it only when the model should see every screen at once. There is no Windows client UI toggle for this yet.

@@ -724,6 +724,7 @@ def make_platform_executor(
     coord_space: str = "pixel",
     adb_serial: str = "",
     adb_path: str = "adb",
+    capture_display: str | Callable[[], str] = "primary",
 ) -> ActionExecutor:
     """Instantiate the appropriate `ActionExecutor` for macOS, Windows, Linux, or Android Phone."""
     if dry_run:
@@ -736,7 +737,7 @@ def make_platform_executor(
     if resolved == "windows":
         from .windows_executor import WindowsExecutor
 
-        return WindowsExecutor(coord_space=coord_space)
+        return WindowsExecutor(coord_space=coord_space, capture_display=capture_display)
     if resolved == "linux":
         from .linux_executor import LinuxExecutor
 
@@ -752,6 +753,7 @@ def capture_platform_screen(
     seq: int = 0,
     adb_serial: str = "",
     adb_path: str = "adb",
+    display: str = "primary",
 ) -> ScreenFrame:
     """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB)."""
     resolved = normalize_device_target(target)
@@ -768,7 +770,7 @@ def capture_platform_screen(
     if resolved == "windows":
         from .windows_executor import capture_windows_screen
 
-        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display=display)
     if resolved == "linux":
         from .linux_executor import capture_linux_screen
 
