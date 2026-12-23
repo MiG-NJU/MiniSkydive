@@ -334,6 +334,28 @@ class MacRenderer:
         draw = ImageDraw.Draw(img)
         self._draw_bar_contents(img, draw, state, pal, layout, P, k, hits)
 
+        # Pillow's ImageDraw replaces RGBA pixels instead of compositing.  Any
+        # translucent control fill drawn over a card would therefore punch an
+        # alpha hole through the glass (and show the raw desktop in Tk's
+        # colour-key window).  Lay a tinted backdrop under the union of card
+        # shapes so those fills blend over glass and stay fully opaque.
+        shape_mask = Image.new("L", (W, H), 0)
+        smd = ImageDraw.Draw(shape_mask)
+        for _kind, cx, cy, cw, ch in layout.cards:
+            smd.rounded_rectangle(rect(cx, cy, cw, ch), max(1, int(round(UI_CARD_R * k))), fill=255)
+        bx, by, bw, bh = layout.bar
+        smd.rounded_rectangle(rect(bx, by, bw, bh), max(1, int(round(UI_BAR_R * k))), fill=255)
+        under = self._backdrop_for(state, 0, 0, layout.width, layout.height)
+        if under is not None:
+            under = under.resize((W, H), Image.Resampling.BILINEAR).convert("RGBA")
+            tint = pal["tint"]
+            tint_img = Image.new("RGBA", (W, H), (tint[0], tint[1], tint[2], 255))
+            under = Image.blend(under, tint_img, max(0.0, min(1.0, tint[3] / 255.0)))
+        else:
+            under = Image.new("RGBA", (W, H), (24, 25, 36, 255) if theme != "light" else (238, 238, 246, 255))
+        under.putalpha(shape_mask)
+        img = Image.alpha_composite(under, img)
+
         out = img.resize((Wp, Hp), Image.Resampling.LANCZOS)
         return out, hits, layout
 
