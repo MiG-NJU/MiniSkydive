@@ -14,6 +14,7 @@ import asyncio
 import ctypes
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -27,7 +28,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
+
+try:  # imported both as `windows.miniskydive_win` (tests) and as a script.
+    from .mac_ui_render import ACCENTS, MacRenderer, compute_layout
+except ImportError:  # pragma: no cover - direct script execution
+    from mac_ui_render import ACCENTS, MacRenderer, compute_layout
 
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.actions.windows_executor import (
@@ -161,6 +167,37 @@ INK_PALETTE: dict[str, str] = {
 }
 
 TRANSPARENT_KEY = "#010203"
+
+
+class _TextStub:
+    """Compatibility shim exposing the text/state of drawn macOS-style controls."""
+
+    def __init__(self, text: str = "", *, packed: bool = False) -> None:
+        self._text = str(text)
+        self.packed = bool(packed)
+        self.kw: dict[str, Any] = {"text": self._text}
+
+    def get(self) -> str:
+        return self._text
+
+    def configure(self, **kw: Any) -> None:
+        self.kw.update(kw)
+        if "text" in kw:
+            self._text = str(kw["text"])
+
+
+def _windows_theme() -> str:
+    try:
+        import winreg
+
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        try:
+            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        finally:
+            winreg.CloseKey(key)
+        return "light" if int(val) == 1 else "dark"
+    except Exception:
+        return "dark"
 
 
 def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
@@ -338,15 +375,59 @@ class MiniSkydiveWindowsClient:
         self.status_label = "Connecting"
         self.executor = WindowsExecutor(coord_space="pixel")
 
+        self._real_ui = getattr(self.tk, "__name__", "") == "tkinter"
+        self.drawer = "none"
+        self.bubble: dict[str, Any] | None = None
+        self.connection_note: str | None = None
+        self.tasks: list[dict[str, Any]] = []
+        self.active_task_title: str | None = None
+        self.active_notes: list[str] = []
+        self._pending_task_title: str | None = None
+        self._known_task_titles: set[str] = set()
+        self._anim_t = 0.0
+        self._last_anim_render = 0.0
+        self._hover_action: str | None = None
+        self._pressed_hit: tuple[str, Any] | None = None
+        self._hit_regions: list[tuple[float, float, float, float, str, Any]] = []
+        self._layout: Any = None
+        self._photo: Any = None
+        self._backdrop: Image.Image | None = None
+        self._mac_renderer = MacRenderer()
+        self._theme = _windows_theme()
+        self._drag_window_origin = (0, 0)
+        self._panel_x = 0
+        self._panel_bottom = 0
+        self._last_geom: tuple[int, int, int, int] | None = None
+        self._api_entries: dict[str, Any] = {}
+        self._api_entry_vars: dict[str, Any] = {}
+        self._api_values: dict[str, Any] = {}
+        self._api_asr_mode = "local"
+        self._api_banner = ""
+        self._api_saving = False
+        self._ink_tool = "pen"
+        self._ink_color = "coral"
+        self._draw_mode_active = False
+        self._route_captions = True
+        self._entry_focused = False
+        self._last_draft = ""
+
         _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.configure(bg="#111622")
+        self.root.configure(bg=TRANSPARENT_KEY if self._real_ui else "#111622")
         self.dpi_scale = _detect_dpi_scale(self.root)
 
         self._drag_origin = (0, 0)
+        if self._real_ui:
+            self.root.withdraw()
+            if sys.platform == "win32":
+                try:
+                    self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
+                except Exception:
+                    pass
+            self._capture_backdrop()
         self._build_floating_bar()
         self._layout_floating_bar()
         self._build_overlay_window()
@@ -363,7 +444,212 @@ class MiniSkydiveWindowsClient:
     def _sp(self, px: int) -> int:
         return max(1, int(round(px * self.dpi_scale)))
 
+    # ------------------------------------------------------------------
+    # macOS-style floating companion (real Tk only; legacy widgets are kept
+    # for the headless Tk stubs used by the upstream test-suite).
+    # ------------------------------------------------------------------
+    def _capture_backdrop(self) -> None:
+        """Grab a blurred desktop snapshot so cards look like real frosted material."""
+        try:
+            from PIL import ImageGrab
+
+            raw = ImageGrab.grab(bbox=(0, 0, self.screen_w, self.screen_h))
+            factor = 2 if self.screen_w >= 1100 else 1
+            small = raw.resize((max(1, raw.width // factor), max(1, raw.height // factor)), Image.Resampling.BILINEAR)
+            sigma = max(2.0, 13.0 * self.dpi_scale / factor)
+            small = small.filter(ImageFilter.GaussianBlur(sigma))
+            self._backdrop = small.resize(raw.size, Image.Resampling.BILINEAR)
+        except Exception:
+            self._backdrop = None
+
+    def _mac_state(self) -> dict[str, Any]:
+        label = self.status_label.upper()
+        if self.task_active and label in ("", "LISTENING", "LIVE", "PAUSED", "IDLE", "CONNECTING"):
+            label = "ACTION"
+        if not self.live_on and not self.task_active and label not in ("OFFLINE", "RECONNECTING", "CONNECTING", "SYNC"):
+            label = "PAUSED"
+        draft = ""
+        try:
+            draft = self._input.get() if getattr(self, "_real_ui", False) else self.entry.get()
+        except Exception:
+            draft = ""
+        return {
+            "scale": self.dpi_scale,
+            "theme": self._theme,
+            "root_x": self._panel_x,
+            "root_y": self._panel_bottom - int(round((getattr(self, "_layout", None).height if getattr(self, "_layout", None) else 82.0) * self.dpi_scale)),
+            "backdrop": self._backdrop,
+            "status": {"label": label},
+            "live_on": self.live_on,
+            "draft_has_text": bool(draft.strip()),
+            "draft_text": draft,
+            "entry_focused": self._entry_focused,
+            "task_active": self.task_active,
+            "drawer": self.drawer,
+            "bubble": self.bubble,
+            "connection_note": self.connection_note,
+            "tasks": self.tasks,
+            "active_task_title": self.active_task_title,
+            "active_notes": self.active_notes,
+            "anim_t": self._anim_t,
+            "mic_level": 0.34,
+            "ink_tool": self._ink_tool,
+            "ink_color": self._ink_color,
+            "draw_mode_active": self._draw_mode_active,
+            "route_captions": self._route_captions,
+            "api_values": self._api_values,
+            "api_asr_mode": self._api_asr_mode,
+            "api_banner": self._api_banner,
+            "api_saving": self._api_saving,
+        }
+
+    def _refresh_mac_ui(self, *, force_layout: bool = True) -> None:
+        if not getattr(self, "_real_ui", False) or not hasattr(self, "capsule"):
+            return
+        try:
+            from PIL import ImageTk
+
+            state = self._mac_state()
+            layout = compute_layout(state)
+            Wp = max(1, int(round(layout.width * self.dpi_scale)))
+            Hp = max(1, int(round(layout.height * self.dpi_scale)))
+            if not self._panel_x:
+                self._panel_x = max(0, (self.screen_w - Wp) // 2)
+            if not self._panel_bottom:
+                self._panel_bottom = self.screen_h - self._sp(48)
+            x = max(-Wp + 160, min(self.screen_w - 160, self._panel_x))
+            y = self._panel_bottom - Hp
+            self._panel_x = x
+            state["root_x"] = x
+            state["root_y"] = y
+            img, hits, layout = self._mac_renderer.render(state)
+            # Quantize alpha so Tk's Windows -transparentcolor key removes every
+            # outside pixel cleanly (soft RGBA halos otherwise turn into black boxes).
+            key_rgb = (1, 2, 3)
+            flat = Image.new("RGBA", img.size, (key_rgb[0], key_rgb[1], key_rgb[2], 255))
+            mask = img.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
+            flat.paste(img.convert("RGB"), (0, 0), mask)
+            img = flat
+            Wp, Hp = img.size
+            self._hit_regions = hits
+            self._layout = layout
+            geom = (Wp, Hp, int(x), int(y))
+            if force_layout and geom != self._last_geom:
+                self.capsule.configure(width=Wp, height=Hp)
+                self.root.geometry(f"{Wp}x{Hp}+{int(x)}+{int(y)}")
+                self._last_geom = geom
+                try:
+                    if not self.root.winfo_ismapped():
+                        self.root.deiconify()
+                except Exception:
+                    pass
+            self._photo = ImageTk.PhotoImage(img, master=self.root)
+            self.capsule.itemconfigure(self._surface, image=self._photo)
+            self._place_mac_entries(layout, img)
+        except Exception as exc:
+            print(f"[WIN-UI] macOS render warning: {exc}", flush=True)
+
+    def _place_mac_entries(self, layout: Any, img: Image.Image) -> None:
+        scale = self.dpi_scale
+        dark = self._theme != "light"
+        fg = "#FAFAFF" if dark else "#1C1C22"
+        input_bg = "#252535" if dark else "#F4F3F8"
+        ex, ey, ew, eh = layout.entry
+        px, py, pw, ph = (int(round(ex * scale)), int(round(ey * scale)), max(20, int(round(ew * scale))), max(18, int(round(eh * scale))))
+        if not self._entry_focused:
+            try:
+                self.entry.place_forget()
+                self._hint.place_forget()
+            except Exception:
+                pass
+        else:
+            # Match the Tk Entry background to the frosted glass underneath.
+            try:
+                sx = max(0, min(img.width - 1, px + pw // 2))
+                sy = max(0, min(img.height - 1, py + ph // 2))
+                r, g, b = img.getpixel((sx, sy))[:3]
+                input_bg = f"#{r:02x}{g:02x}{b:02x}"
+            except Exception:
+                pass
+            self.entry.configure(
+                bg=input_bg,
+                fg=fg,
+                insertbackground=fg,
+                selectbackground="#6366F1" if dark else "#818CF8",
+                selectforeground="#FFFFFF",
+            )
+            self.entry.place(x=px, y=py, width=pw, height=ph)
+            draft = ""
+            try:
+                draft = self._input.get()
+            except Exception:
+                pass
+            if draft:
+                self._hint.place_forget()
+            else:
+                placeholder = "Ask MiniSkydive…" if self.task_active else "Ask MiniSkydive, or just speak…"
+                self._hint.configure(text=placeholder, bg=input_bg, fg=("#B9B9CD" if dark else "#777787"))
+                self._hint.place(x=px + 1, y=py, width=max(10, pw - 2), height=ph)
+                self._hint.lift()
+
+        # API drawer embedded inputs
+        wanted = layout.api_entries if self.drawer == "api" else {}
+        for key, ent in list(self._api_entries.items()):
+            if key not in wanted:
+                try:
+                    ent.place_forget()
+                except Exception:
+                    pass
+        for key, (rx, ry, rw, rh) in wanted.items():
+            ent = self._api_entries.get(key)
+            if ent is None:
+                tk = self.tk
+                var = tk.StringVar(master=self.root, value=str(self._api_values.get(key, "")))
+                ent = tk.Entry(
+                    self.capsule,
+                    textvariable=var,
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=0,
+                    font=("Microsoft YaHei UI", -max(8, int(round(11 * scale)))),
+                )
+                if key.endswith("_key"):
+                    ent.configure(show="•")
+                ent.bind("<Return>", lambda _e: self._save_api_drawer())
+                ent.bind("<FocusOut>", self._on_api_entry_blur)
+                self._api_entries[key] = ent
+                self._api_entry_vars[key] = var
+            ix, iy, iw, ih = (
+                int(round(rx * scale)) + max(2, int(round(4 * scale))),
+                int(round(ry * scale)) + 1,
+                max(20, int(round(rw * scale)) - max(4, int(round(8 * scale)))),
+                max(14, int(round(rh * scale)) - 2),
+            )
+            field_bg = "#2D2E3D" if dark else "#EEEEF6"
+            try:
+                sx = max(0, min(img.width - 1, ix + 4))
+                sy = max(0, min(img.height - 1, iy + ih // 2))
+                r, g, b = img.getpixel((sx, sy))[:3]
+                field_bg = f"#{r:02x}{g:02x}{b:02x}"
+            except Exception:
+                pass
+            ent.configure(bg=field_bg, fg=fg, insertbackground=fg, selectbackground="#6366F1", selectforeground="#FFFFFF")
+            ent.place(x=ix, y=iy, width=iw, height=ih)
+
+    def _on_api_entry_blur(self, _event: Any = None) -> None:
+        for key, ent in self._api_entries.items():
+            try:
+                self._api_values[key] = ent.get()
+            except Exception:
+                pass
+
     def _layout_floating_bar(self) -> None:
+        if self._real_ui:
+            self._refresh_mac_ui()
+            return
+        self._layout_compat_floating_bar()
+
+    def _layout_compat_floating_bar(self) -> None:
         self.root.update_idletasks()
         req_w = int(getattr(self.bar_frame, "winfo_reqwidth", lambda: 0)() or 0)
         req_h = int(getattr(self.bar_frame, "winfo_reqheight", lambda: 0)() or 0)
@@ -375,6 +661,55 @@ class MiniSkydiveWindowsClient:
         self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
 
     def _build_floating_bar(self) -> None:
+        if not self._real_ui:
+            self._build_compat_floating_bar()
+            return
+        tk = self.tk
+        self.capsule = tk.Canvas(self.root, bg=TRANSPARENT_KEY, bd=0, highlightthickness=0)
+        self.capsule.pack(fill="both", expand=True)
+        self._input = tk.StringVar(master=self.root)
+        self._input.trace_add("write", lambda *_a: self._on_entry_changed())
+        self.entry = tk.Entry(
+            self.capsule,
+            textvariable=self._input,
+            bg="#252535",
+            fg="#FAFAFF",
+            insertbackground="#FFFFFF",
+            selectbackground="#6366F1",
+            selectforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=("Microsoft YaHei UI", -max(8, int(round(14 * self.dpi_scale)))),
+        )
+        self.entry.bind("<Return>", self._on_submit_text)
+        self.entry.bind("<FocusIn>", self._on_entry_focus_in)
+        self.entry.bind("<FocusOut>", self._on_entry_focus_out)
+        self._hint = tk.Label(
+            self.capsule,
+            font=("Microsoft YaHei UI", -max(8, int(round(14 * self.dpi_scale)))),
+            bd=0,
+            padx=0,
+            pady=0,
+            anchor="w",
+            cursor="xterm",
+        )
+        self._hint.bind("<Button-1>", lambda _e: self.entry.focus_set())
+        self.capsule.bind("<ButtonPress-1>", self._on_canvas_press)
+        self.capsule.bind("<B1-Motion>", self._on_canvas_drag)
+        self.capsule.bind("<ButtonRelease-1>", self._on_canvas_release)
+        self.capsule.bind("<Motion>", self._on_canvas_hover)
+        self._surface = self.capsule.create_image(0, 0, anchor="nw")
+        self.root.bind("<Escape>", lambda _e: self._handle_action("action", None))
+        self.root.bind("<Control-comma>", lambda _e: self._open_settings_dialog())
+        self.state_lbl = _TextStub("CONNECTING")
+        self.dot_lbl = _TextStub("●")
+        self.mic_btn = _TextStub("🎙 Mic ON")
+        self.clear_btn = _TextStub("✕")
+        self.stop_btn = _TextStub("■ Stop", packed=False)
+        self.settings_btn = _TextStub("⚙")
+
+    def _build_compat_floating_bar(self) -> None:
         tk = self.tk
         sp = self._sp
         bar = tk.Frame(self.root, bg="#111622", highlightthickness=1, highlightbackground="#2A3548")
@@ -517,13 +852,32 @@ class MiniSkydiveWindowsClient:
         if not txt:
             return
         if self._post_net("json", {"type": "input.text.append", "data": {"text": txt}}):
+            self._pending_task_title = txt[:78]
             self.entry.delete(0, "end")
+            self._refresh_mac_ui()
         else:
-            self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
+            if getattr(self, "_real_ui", False):
+                self._show_bubble("Not sent: backend disconnected. Retry after reconnecting.")
+            else:
+                self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink()
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
+        if self._real_ui:
+            if self.active_task_title:
+                self._record_task(self.active_task_title, "stopped")
+            self.task_active = False
+            self.active_task_title = None
+            self.active_notes = []
+            self.stop_btn.packed = False
+            self._refresh_mac_ui()
+
+    def _record_task(self, title: str, state: str = "done") -> None:
+        title = (title or "Untitled task").strip()[:90]
+        self.tasks = [t for t in self.tasks if t.get("title") != title]
+        self.tasks.insert(0, {"title": title, "state": state, "age": "just now", "is_active": False})
+        self.tasks = self.tasks[:8]
 
     def _wake_live_event(self) -> None:
         ev = self._live_state_event
@@ -548,22 +902,53 @@ class MiniSkydiveWindowsClient:
         else:
             dot_col = "#34D399"
         self.dot_lbl.configure(fg=dot_col)
-        if is_work and not self.task_active:
-            self.task_active = True
-            self.stop_btn.pack(side="right", before=self.entry, padx=(self._sp(4), self._sp(2)), pady=self._sp(9))
-        elif not is_work and self.task_active:
-            self.task_active = False
-            self.stop_btn.pack_forget()
+        if not self._real_ui:
+            if is_work and not self.task_active:
+                self.task_active = True
+                self.stop_btn.pack(side="right", before=self.entry, padx=(self._sp(4), self._sp(2)), pady=self._sp(9))
+            elif not is_work and self.task_active:
+                self.task_active = False
+                self.stop_btn.pack_forget()
+            return
+        if low in ("offline", "reconnecting"):
+            if low == "offline":
+                self.connection_note = "MiniSkydive runtime is offline. Start it or reconnect."
+            else:
+                self.connection_note = "Reconnecting to MiniSkydive runtime…"
+        elif low in ("connected", "listening", "paused", "idle", "initializing", "starting", "live"):
+            self.connection_note = None
+        if is_work:
+            if not self.task_active:
+                self.task_active = True
+                self.active_task_title = self._pending_task_title or "Working on your request…"
+                self.active_notes = []
+                self._pending_task_title = None
+            self.stop_btn.packed = True
+            note = lbl.strip()
+            if note and (not self.active_notes or self.active_notes[-1] != note):
+                self.active_notes.append(note)
+                self.active_notes = self.active_notes[-4:]
+        else:
+            if self.task_active:
+                state = "stopped" if low in ("paused", "offline") else "done"
+                if self.active_task_title:
+                    self._record_task(self.active_task_title, state)
+                self.task_active = False
+                self.active_task_title = None
+                self.active_notes = []
+            self.stop_btn.packed = False
+        self._refresh_mac_ui()
 
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
-        self.mic_btn.configure(
-            text="🎙 Mic ON" if self.live_on else "🔇 Mic OFF",
-            bg="#1D4ED8" if self.live_on else "#334155",
-        )
+        self.mic_btn.configure(text="🎙 Mic ON" if self.live_on else "🔇 Mic OFF")
+        if not self._real_ui:
+            self.mic_btn.configure(bg="#1D4ED8" if self.live_on else "#334155")
         if status_hint and not self.task_active:
             self._apply_status_badge(status_hint)
         self._wake_live_event()
+        if self._real_ui:
+            self._refresh_mac_ui()
 
     def _toggle_mic(self) -> None:
         new_on = not self.live_on
@@ -1002,6 +1387,271 @@ class MiniSkydiveWindowsClient:
         oid = self.canvas.create_oval(px - r, py - r, px + r, py + r, outline="#22D3EE", width=2)
         self._ink_items.append(([oid], time.monotonic() + 0.45))
 
+    # ------------------------------------------------------------------
+    # macOS-style interaction handling
+    # ------------------------------------------------------------------
+    def _show_bubble(self, text: str, *, is_transcript: bool = False) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        self.bubble = {"text": text, "is_transcript": bool(is_transcript)}
+        self._refresh_mac_ui()
+
+    def _toggle_drawer(self, name: str) -> None:
+        self.drawer = "none" if self.drawer == name else name
+        if self.drawer == "api":
+            self._populate_api_values()
+            self._api_banner = ""
+        self._refresh_mac_ui()
+
+    def _populate_api_values(self) -> None:
+        saved = _load_saved_win_settings()
+        self._api_values = {
+            "llm_url": str(saved.get("url", "")),
+            "llm_model": str(saved.get("model", "")),
+            "llm_key": str(saved.get("token", "")),
+            "has_llm_key": bool(saved.get("token")),
+            "asr_url": str(saved.get("asr_url", "")),
+            "asr_model": str(saved.get("asr_model", "")),
+            "asr_key": str(saved.get("asr_api_key", "")),
+            "has_asr_key": bool(saved.get("asr_api_key")),
+        }
+        self._api_asr_mode = str(saved.get("asr_mode") or "local")
+        for key, var in self._api_entry_vars.items():
+            val = self._api_values.get(key, "")
+            if key.endswith("_key") and not val:
+                val = ""
+            try:
+                var.set(str(val))
+            except Exception:
+                pass
+
+    def _save_api_drawer(self) -> None:
+        self._on_api_entry_blur()
+        for key, var in self._api_entry_vars.items():
+            try:
+                self._api_values[key] = var.get()
+            except Exception:
+                pass
+        saved = _load_saved_win_settings()
+        dialect = str(saved.get("dialect") or "deepseek")
+        payload: dict[str, Any] = {"dialect": dialect}
+        url = _clean_ascii_field(str(self._api_values.get("llm_url", "")).strip())
+        model = _clean_ascii_field(str(self._api_values.get("llm_model", "")).strip())
+        token = _clean_ascii_field(str(self._api_values.get("llm_key", "")).strip())
+        if url:
+            payload["url"] = url
+        if model:
+            payload["model"] = model
+        if token:
+            payload["token"] = token
+        asr_key = _clean_ascii_field(str(self._api_values.get("asr_key", "")).strip())
+        asr_payload: dict[str, Any] = {"mode": self._api_asr_mode}
+        if asr_key:
+            asr_payload["api_key"] = asr_key
+        payload["asr"] = asr_payload
+        local_payload = dict(saved)
+        local_payload.update({
+            "dialect": dialect,
+            "url": url or saved.get("url", ""),
+            "model": model or saved.get("model", ""),
+            "asr_mode": self._api_asr_mode,
+        })
+        if token:
+            local_payload["token"] = token
+        if asr_key:
+            local_payload["asr_api_key"] = asr_key
+        _save_win_settings(local_payload)
+        self._api_saving = True
+        self._api_banner = ""
+        self._refresh_mac_ui()
+        ok, err = self._push_settings_to_backend(payload, "windows")
+        self._api_saving = False
+        self._api_banner = "Saved & applied" if ok else "Saved locally (runtime offline)"
+        self._refresh_mac_ui()
+
+    def _open_history_window(self) -> None:
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title("MiniSkydive History")
+        win.configure(bg="#111622" if self._theme != "light" else "#F7F7FB")
+        win.attributes("-topmost", True)
+        win.geometry(f"{self._sp(540)}x{self._sp(430)}")
+        dark = self._theme != "light"
+        fg = "#FAFAFF" if dark else "#1C1C22"
+        sub = "#9C9DB2" if dark else "#6E6E80"
+        bg = "#14141F" if dark else "#F7F7FB"
+        tk.Label(win, text="Session Runs", bg=bg, fg=fg, font=("Segoe UI", 18, "bold"), anchor="w").pack(fill="x", padx=22, pady=(20, 4))
+        tk.Label(win, text=f"{len(self.tasks)} recorded · answers & run history", bg=bg, fg=sub, font=("Segoe UI", 10), anchor="w").pack(fill="x", padx=22, pady=(0, 12))
+        body = tk.Frame(win, bg=bg)
+        body.pack(fill="both", expand=True, padx=22)
+        if not self.tasks:
+            tk.Label(body, text="No runs yet — speak or type in the floating bar to get started.", bg=bg, fg=sub, font=("Microsoft YaHei UI", 11), anchor="w", justify="left").pack(fill="x", pady=28)
+        for t in self.tasks:
+            row = tk.Frame(body, bg=bg)
+            row.pack(fill="x", pady=5)
+            state_s = str(t.get("state", "done"))
+            dot = "#34D399" if state_s == "done" else "#FB7185"
+            tk.Label(row, text="●", bg=bg, fg=dot, font=("Segoe UI", 11)).pack(side="left")
+            tk.Label(row, text=str(t.get("title", "")), bg=bg, fg=fg, font=("Microsoft YaHei UI", 11), anchor="w").pack(side="left", padx=8)
+            tk.Label(row, text=state_s.upper(), bg=bg, fg=sub, font=("Consolas", 8, "bold")).pack(side="right")
+        foot = tk.Frame(win, bg=bg)
+        foot.pack(fill="x", padx=22, pady=14)
+        tk.Button(foot, text="Clear Finished", command=self._clear_finished_history, bg="#242536" if dark else "#E7E7F2", fg=fg, relief="flat", padx=12, pady=5).pack(side="left")
+        tk.Button(foot, text="Close", command=win.destroy, bg="#6366F1", fg="#FFFFFF", relief="flat", padx=14, pady=5).pack(side="right")
+
+    def _clear_finished_history(self) -> None:
+        self.tasks = []
+        self._refresh_mac_ui()
+
+    def _handle_action(self, action: str, payload: Any) -> None:
+        if action == "live":
+            self._toggle_mic()
+        elif action == "action":
+            if self.task_active or getattr(getattr(self, "_layout", None), "action_kind", "") == "stop":
+                self._on_stop_clicked()
+            else:
+                self._on_submit_text()
+        elif action == "drawer_ink":
+            self._toggle_drawer("ink")
+        elif action == "drawer_api":
+            self._toggle_drawer("api")
+        elif action == "drawer_activity":
+            self._toggle_drawer("activity")
+        elif action == "settings" or action == "drawer_settings":
+            self._open_settings_dialog()
+        elif action == "drawer_close":
+            self.drawer = "none"
+            self._refresh_mac_ui()
+        elif action == "bubble_close":
+            self.bubble = None
+            self._refresh_mac_ui()
+        elif action == "reconnect":
+            self.connection_note = "Reconnecting to MiniSkydive runtime…"
+            self._apply_status_badge("Reconnecting")
+            self._wake_live_event()
+            self._refresh_mac_ui()
+        elif action == "toggle_draw":
+            self._draw_mode_active = not self._draw_mode_active
+            self._refresh_mac_ui()
+        elif action == "toggle_captions":
+            self._route_captions = not self._route_captions
+            self._refresh_mac_ui()
+        elif action == "clear_ink":
+            self.clear_ink()
+            self._refresh_mac_ui()
+        elif action == "ink_tool":
+            self._ink_tool = str(payload or "pen")
+            self._refresh_mac_ui()
+        elif action == "ink_color":
+            self._ink_color = str(payload or "coral")
+            self._refresh_mac_ui()
+        elif action == "api_save":
+            self._save_api_drawer()
+        elif action == "history":
+            self._open_history_window()
+        elif action == "quit":
+            self._quit_app()
+        elif action.startswith("asr_mode:"):
+            self._api_asr_mode = action.split(":", 1)[1]
+            self._api_banner = ""
+            self._refresh_mac_ui()
+
+    def _hit_at(self, lx: float, ly: float) -> tuple[str, Any] | None:
+        for x0, y0, x1, y1, action, payload in reversed(self._hit_regions):
+            if x0 <= lx <= x1 and y0 <= ly <= y1:
+                return action, payload
+        return None
+
+    def _on_entry_changed(self) -> None:
+        val = ""
+        try:
+            val = self._input.get()
+        except Exception:
+            pass
+        if val != self._last_draft:
+            self._last_draft = val
+            if getattr(self, "_real_ui", False):
+                self._refresh_mac_ui(force_layout=False)
+
+    def _on_entry_focus_in(self, _event: Any = None) -> None:
+        if not self._entry_focused:
+            self._entry_focused = True
+            if getattr(self, "_real_ui", False):
+                self._refresh_mac_ui(force_layout=False)
+
+    def _on_entry_focus_out(self, _event: Any = None) -> None:
+        if self._entry_focused:
+            self._entry_focused = False
+            if getattr(self, "_real_ui", False):
+                self._refresh_mac_ui(force_layout=False)
+
+    def _on_canvas_hover(self, event: Any) -> None:
+        lx = event.x / max(self.dpi_scale, 0.01)
+        ly = event.y / max(self.dpi_scale, 0.01)
+        hit = self._hit_at(lx, ly)
+        act = hit[0] if hit else None
+        if act != self._hover_action:
+            self._hover_action = act
+            if act == "entry":
+                self.capsule.configure(cursor="xterm")
+            elif act:
+                self.capsule.configure(cursor="hand2")
+            else:
+                self.capsule.configure(cursor="")
+
+    def _on_canvas_press(self, event: Any) -> None:
+        lx = event.x / max(self.dpi_scale, 0.01)
+        ly = event.y / max(self.dpi_scale, 0.01)
+        hit = self._hit_at(lx, ly)
+        self._pressed_hit = hit
+        if hit and hit[0] == "entry":
+            key = hit[1]
+            if isinstance(key, str) and key in self._api_entries:
+                self._api_entries[key].focus_set()
+            else:
+                self._entry_focused = True
+                self._refresh_mac_ui(force_layout=False)
+                self.root.update_idletasks()
+                self.entry.focus_set()
+            self._pressed_hit = None
+            return
+        if hit is not None:
+            return
+        # Start dragging the floating panel from empty capsule/card background.
+        self._drag_window_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+        self._pressed_hit = None
+
+    def _on_canvas_drag(self, event: Any) -> None:
+        if not hasattr(self, "_drag_window_origin"):
+            return
+        # Only drag if the press did not hit an interactive control.
+        if self._pressed_hit is not None:
+            return
+        ox, oy = self._drag_window_origin
+        nx = event.x_root - ox
+        ny = event.y_root - oy
+        self.root.geometry(f"+{int(nx)}+{int(ny)}")
+        self._panel_x = int(nx)
+        Hp = int(round((self._layout.height if self._layout else 82.0) * self.dpi_scale))
+        self._panel_bottom = int(ny) + Hp
+
+    def _on_canvas_release(self, event: Any) -> None:
+        hit = self._pressed_hit
+        self._pressed_hit = None
+        if hit is not None:
+            self._handle_action(hit[0], hit[1])
+            return
+        # Refresh geometry/backdrop after a drag.
+        if getattr(self, "_real_ui", False):
+            try:
+                self.root.update_idletasks()
+                self._panel_x = self.root.winfo_x()
+                self._panel_bottom = self.root.winfo_y() + self.root.winfo_height()
+            except Exception:
+                pass
+            self._refresh_mac_ui()
+
     def _ui_tick(self) -> None:
         now = time.monotonic()
         # Drain incoming events from network thread
@@ -1020,7 +1670,11 @@ class MiniSkydiveWindowsClient:
             elif kind == "ink":
                 self._apply_ink(payload)
             elif kind == "say":
-                self._show_caption(str(payload), 7000)
+                txt = str(payload)
+                if self._real_ui:
+                    self._show_bubble(txt, is_transcript=txt.startswith("🎙 "))
+                else:
+                    self._show_caption(txt, 7000)
             elif kind == "ripple":
                 self._show_ripple(int(payload[0]), int(payload[1]))
             elif kind == "cursor":
@@ -1053,6 +1707,14 @@ class MiniSkydiveWindowsClient:
             for cid in self._caption_ids:
                 self.canvas.delete(cid)
             self._caption_ids.clear()
+
+        if self._real_ui and hasattr(self, "capsule"):
+            # Gently animate waveform/waiting states without flooding Tk.
+            active_anim = self.live_on or self.task_active
+            if active_anim and (now - self._last_anim_render) >= 0.14:
+                self._last_anim_render = now
+                self._anim_t += 0.14
+                self._refresh_mac_ui(force_layout=False)
 
         if sys.platform != "win32":
             self._refresh_overlay_platform_mask()
