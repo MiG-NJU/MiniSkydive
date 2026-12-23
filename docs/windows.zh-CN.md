@@ -24,3 +24,12 @@ cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
 ```
+
+### 源码版启动与退出
+
+在 VS Code 的 PowerShell 终端中运行 `.\windows\start_windows.bat`。正式客户端连接后会开启监听和屏幕采集。启动器检查本机后端，最多等待 30 秒。再次启动可打开另一个悬浮窗，并复用同一端口上兼容的 Windows 后端。
+
+- **端口冲突**　默认使用 `127.0.0.1:8790`。如果其他程序占用该端口，在当前 PowerShell 中运行 `$env:PORT_BRAIN = '8791'` 再启动。关闭该终端后设置失效。
+- **退出**　点击悬浮窗的关闭按钮。自己启动的后端在无其他会话时会退出。先关闭创建后端的窗口时，其他会话会继续使用该服务。最后关闭复用窗口时服务会保留，下次启动可以复用。
+- **启动失败**　先看终端提示，再到项目的 `runs` 目录查看 `launcher.log`、`brain.log` 和 `client.log`。这三份日志记录启动决策、进程号和退出状态，不保存原始会话输出。
+- **缺少语音检测模型**　旧环境请重新运行 `.\windows\install_windows.bat`。源码版使用 Silero 包中的 ONNX 文件，安装时按项目约定跳过 PyTorch 依赖。因此 `pip check` 可能提示缺少 `torch`。可用 `.\.venv\Scripts\python.exe -c "from skydive_agent.audio.vad import make_vad; print(make_vad().backend_name)"` 验证，预期输出为 `silero`。

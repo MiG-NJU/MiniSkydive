@@ -126,7 +126,15 @@ def main(argv: list[str] | None = None) -> None:
                 cfg.vad.backend = "energy"
         app = create_app(cfg)
         print(f"[MiniSkydive] Starting HTTP/WS server on http://{cfg.server.host}:{cfg.server.port} ...", flush=True)
-        uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+        launch_id = os.environ.pop("MINISKYDIVE_LAUNCH_ID", None)
+        if launch_id:
+            # A windowless Windows process has no console to receive Ctrl+C.
+            app.state.launch_id = launch_id
+            server = uvicorn.Server(uvicorn.Config(app, host=cfg.server.host, port=cfg.server.port))
+            app.state.shutdown_hook = lambda: setattr(server, "should_exit", True)
+            server.run()
+        else:
+            uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
         return
 
     if args.cmd == "asr-serve":

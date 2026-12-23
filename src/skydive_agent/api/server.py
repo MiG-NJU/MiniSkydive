@@ -183,6 +183,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         target = sessions.get(_extract_session_id(req))
         data = target.status()
         data["active_sessions"] = sessions.active_count()
+        if launch_id := getattr(app.state, "launch_id", None):
+            data["launch_id"] = launch_id
         return JSONResponse(data)
 
     async def get_config(_req: Request) -> JSONResponse:
@@ -561,6 +563,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 body = {}
         except Exception:
             body = {}
+        if "launch_id" in body and body["launch_id"] != getattr(app.state, "launch_id", None):
+            return JSONResponse({"ok": False, "reason": "different_instance"}, status_code=409)
         exclude_sid = str(body.get("exclude_session") or "").strip()
         force = bool(body.get("force", False))
         other_app = [sid for sid in sessions._app_sessions if sid != exclude_sid]

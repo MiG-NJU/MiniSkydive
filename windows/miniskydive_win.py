@@ -311,6 +311,7 @@ class MiniSkydiveWindowsClient:
         max_edge: int = 1280,
         tk_module: Any = None,
         owns_backend: bool = False,
+        backend_id: str = "",
         virtual_cursor: bool = True,
     ) -> None:
         enable_windows_dpi_awareness()
@@ -324,6 +325,7 @@ class MiniSkydiveWindowsClient:
         self.max_edge = max_edge
         self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
+        self.backend_id = backend_id
         saved_init = _load_saved_win_settings()
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
         self.session_id: str = ""
@@ -573,6 +575,17 @@ class MiniSkydiveWindowsClient:
     def _request_owned_backend_shutdown(self) -> bool:
         if not self.owns_backend:
             return False
+        if self.backend_id:
+            if __package__:
+                from .launch_windows import shutdown_owned
+            else:
+                from launch_windows import shutdown_owned
+            from urllib.parse import urlsplit
+
+            endpoint = urlsplit(self.ws_url)
+            if endpoint.hostname != "127.0.0.1" or not endpoint.port:
+                return False
+            return shutdown_owned(endpoint.port, self.backend_id, self.session_id) == 200
         http_base = self._http_base()
         body = json.dumps({"exclude_session": self.session_id}).encode("utf-8")
         req = urllib.request.Request(
@@ -815,6 +828,8 @@ class MiniSkydiveWindowsClient:
 
         def _restart_as_admin() -> None:
             if relaunch_windows_as_admin():
+                # The elevated client inherits the ownership arguments in sys.argv.
+                self.owns_backend = False
                 win.destroy()
                 self._quit_app()
             else:
@@ -1526,6 +1541,7 @@ def main() -> None:
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true", help="Shut down launcher-spawned local backend on Quit if no other sessions are active")
+    ap.add_argument("--backend-id", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
     tk_mod, _ = _load_tk_or_fallback(http_console)
@@ -1534,6 +1550,7 @@ def main() -> None:
         max_edge=args.max_edge,
         tk_module=tk_mod,
         owns_backend=bool(args.owns_backend),
+        backend_id=args.backend_id,
     ).run()
 
 
