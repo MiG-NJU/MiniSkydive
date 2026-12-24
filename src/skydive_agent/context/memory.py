@@ -396,11 +396,38 @@ class SharedKVCacheMemory32K:
         self._needs_prefill = True
         return True
 
+    def _plan_images(self, *, extra_frames_last: int = 0) -> list[tuple["MemoryTurn", list[ScreenFrame], int]]:
+        """Choose which historical screenshots stay inline under `max_history_images`.
+
+        Returns `(turn, kept_frames, omitted_count)` in chronological order. The newest frames
+        win the budget (the ephemeral trailing user message counts first), so every request
+        still carries the freshest screenshot(s) while old screenshot bytes are dropped to
+        keep upload + prefill latency flat as the session grows.
+        """
+        cap = int(getattr(self.cfg, "max_history_images", 0) or 0)
+        remaining: int | None = None if cap <= 0 else max(0, cap - max(0, extra_frames_last))
+        rev: list[tuple[MemoryTurn, list[ScreenFrame], int]] = []
+        for turn in reversed(self._turns):
+            frames = turn.all_frames()
+            if not frames:
+                rev.append((turn, [], 0))
+                continue
+            if remaining is None:
+                kept, omitted = frames, 0
+            else:
+                k = min(len(frames), remaining)
+                kept = frames[len(frames) - k :] if k > 0 else []
+                omitted = len(frames) - k
+                remaining -= k
+            rev.append((turn, kept, omitted))
+        rev.reverse()
+        return rev
+
     def messages(self) -> list[dict[str, Any]]:
-        """Return the exact OpenAI/vLLM multimodal message list (100% prefix-cache aligned)."""
+        """Return the exact OpenAI/vLLM multimodal message list (100% prefix-cache aligned when `max_history_images=0`)."""
         out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        for turn in self._turns:
-            out.append(self._format_message(turn.role, turn.text, turn.all_frames()))
+        for turn, kept, omitted in self._plan_images():
+            out.append(self._format_message(turn.role, turn.text, kept, omitted=omitted))
         return out
 
     def messages_with_ephemeral_user(
@@ -417,27 +444,38 @@ class SharedKVCacheMemory32K:
         that `noop` polls never bloat the context window, never evict earlier instructions, and
         keep the committed KV-cache prefix 100% intact for subsequent calls.
         """
-        out = self.messages()
-        if self._turns and self._turns[-1].role == "user":
-            out.append({"role": "assistant", "content": "(interrupted before reply)"})
-        stamp = format_ts(ts)
-        stamped = text if text.startswith("[") else f"[{stamp}] {text}"
         frames: list[ScreenFrame] = []
         if frame is not None:
             frames.append(frame)
         if extra_frames:
             frames.extend(extra_frames)
+        out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        for turn, kept, omitted in self._plan_images(extra_frames_last=len(frames)):
+            out.append(self._format_message(turn.role, turn.text, kept, omitted=omitted))
+        if self._turns and self._turns[-1].role == "user":
+            out.append({"role": "assistant", "content": "(interrupted before reply)"})
+        stamp = format_ts(ts)
+        stamped = text if text.startswith("[") else f"[{stamp}] {text}"
         out.append(self._format_message("user", stamped, frames))
         return out
 
     @staticmethod
-    def _format_message(role: str, text: str, frames: list[ScreenFrame] | ScreenFrame | None) -> dict[str, Any]:
+    def _format_message(
+        role: str,
+        text: str,
+        frames: list[ScreenFrame] | ScreenFrame | None,
+        *,
+        omitted: int = 0,
+    ) -> dict[str, Any]:
         if frames is None:
             frame_list: list[ScreenFrame] = []
         elif isinstance(frames, ScreenFrame):
             frame_list = [frames]
         else:
             frame_list = list(frames)
+        if omitted > 0:
+            note = f"[{omitted} earlier screenshot(s) omitted from this request to save upload bandwidth — see history.txt / frames/]"
+            text = f"{text}\n{note}" if text else note
         if not frame_list:
             return {"role": role, "content": text}
         parts: list[dict[str, Any]] = []

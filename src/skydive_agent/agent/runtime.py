@@ -51,8 +51,11 @@ _PARALLEL_BATCH_VERBS = frozenset({
     "drag", "mouse_down", "mouse_up", "type", "press", "hotkey",
 })
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
-    'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
+    "Emit a SHORT BURST of consecutive command lines whenever the next steps are certain from the current "
+    "screenshot (e.g. click a visible cell -> type value -> press return -> click next cell ...); otherwise "
+    "emit exactly one GUI command and wait for the updated screenshot. For overlay-only replies stream the "
+    'full sequence of screen overlay lines followed by done, or reply with `say "..."` + `done` '
+    "(never output `noop` to a direct user request). No thinking or prose."
 )
 
 
@@ -1015,6 +1018,7 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                t_step_start = time.perf_counter()
 
                 # ============================================================
                 # (a) FAST NO-COT ACTION PHASE (Closed Loop):
@@ -1465,6 +1469,14 @@ class SkyDiveRuntime:
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
+                if step_results and (had_gui_action or self.cfg.agent.fast_timing_log):
+                    act_ms = sum(float(r.elapsed_ms or 0.0) for r in step_results)
+                    print(
+                        f"[SPEED] step={step} ttft={0.0 if ttft_ms is None else round(ttft_ms)}ms "
+                        f"actions={len(step_results)} act_total={round(act_ms)}ms "
+                        f"step_wall={round((time.perf_counter() - t_step_start) * 1000)}ms",
+                        flush=True,
+                    )
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
@@ -1548,6 +1560,23 @@ class SkyDiveRuntime:
                     or hit_burst_cap
                     or empty_stop
                 )
+
+                # reflect_mode="fast": skip the slow verifier ONLY when the fast model already saw the
+                # post-action screenshot and closed the task with `done` in a pure confirmation turn
+                # (no optimistic GUI action in that same turn, zero errors/loops/caps).
+                if (
+                    self.cfg.agent.reflect_mode.lower() == "fast"
+                    and fast_emitted_done
+                    and not had_gui_action
+                    and step > 1
+                    and not had_error
+                    and not fast_escalated
+                    and not repeated_same_action
+                    and not hit_burst_cap
+                    and not fast_gave_up_noop
+                    and not empty_stop
+                ):
+                    needs_reflect = False
 
                 # ScreenCaptureKit excludes our HUD, so the reflector cannot verify it visually.
                 if (

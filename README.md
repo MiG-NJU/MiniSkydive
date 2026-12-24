@@ -251,6 +251,16 @@ Try “Circle this button on screen” for a temporary overlay, or “Draw a cir
 
 <br />
 
+## Speed Optimizations
+
+Measured on the official DeepSeek API (`deepseek-flash`), fast-action first-token latency drops from **3.5–5.8 s to ~0.45–1.0 s**, and routine multi-step tasks finish in a handful of turns instead of one model round-trip per action:
+
+- **No-thinking fast lane on DeepSeek cloud**: the official API ignores `chat_template_kwargs`, so every fast action silently ran with thinking enabled. Requests to `api.deepseek.com` now send top-level `reasoning_effort: "none"` for instant actions and `reasoning_effort` (default `minimal`/`low`) for reflection. Self-hosted vLLM/SGLang endpoints keep using `chat_template_kwargs`.
+- **History screenshot window** (`[context] max_history_images = 3`): only the newest N screenshots are uploaded per request; older turns keep their text with a short `[screenshot omitted]` placeholder. Upload/prefill latency no longer grows with session length. `0` restores unlimited history for local prefix-cached servers.
+- **Multi-action bursts**: the fast prompt now asks the model to emit a whole deterministic chain in one turn (`click cell -> type value -> press return -> click next cell ...`) instead of strictly one action per step, collapsing many round-trips into a single turn. It still stops after one action whenever visual feedback is required.
+- **`reflect_mode = "fast"`**: skips the slow verifier only when the fast model already saw the fresh post-action screenshot and closed the task cleanly with `done` in a confirmation turn (no errors, loops, or escalations). `always` / `smart` remain available.
+- **Trimmed input path**: shorter settle delay, faster key/click event gaps, clipboard-paste path for CJK text, and a `[SPEED]` log line per fast turn (`ttft`, action time, wall time) for profiling.
+
 ## Multi-Cursor Collaboration
 
 macOS exposes a single system pointer, so MiniSkydive emulates **up to 8 independent virtual cursors (M1–M8)** on top of one physical pointer:

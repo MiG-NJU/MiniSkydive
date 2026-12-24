@@ -100,6 +100,10 @@ class ContextConfig:
     prefill_on_rollover: bool = True
     max_summary_chars: int = 3200
     image_token_estimate: int = 900
+    # Bandwidth/speed budget: keep only the newest N screenshots as actual image payloads
+    # in each outgoing LLM request; older turns keep their text plus a short placeholder.
+    # 0 = unlimited (send every historical screenshot, best for prefix-cached local servers).
+    max_history_images: int = 0
     runs_dir: str = "runs"
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
@@ -151,7 +155,8 @@ class ASRConfig:
 class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
-    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
+    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always" | "fast" (also skip slow verify after a clean `done` seen on a fresh post-action screenshot)
+    fast_timing_log: bool = True  # print `[SPEED] step=... ttft=...` latency breakdown per fast turn
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")
