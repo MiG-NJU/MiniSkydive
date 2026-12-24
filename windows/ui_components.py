@@ -723,7 +723,7 @@ class RichWindowsUIMixin:
                 row = self._frame(card)
                 row.pack(fill="x", pady=sp(2))
                 state = item["state"]
-                color = "sky" if state == "active" else "emerald" if state == "done" else "rose"
+                color = {"active": "sky", "done": "emerald", "paused": "amber"}.get(state, "rose")
                 self._label(row, "●", 10, color=color).pack(side="left", padx=(0, sp(8)))
                 if state == "active":
                     self._button(row, t("btn_stop"), self._on_stop_clicked, kind="danger").pack(side="right")
@@ -982,8 +982,8 @@ class RichWindowsUIMixin:
             row.pack(fill="x", pady=(sp(10), sp(7)))
             state = item["state"]
             active = state == "active"
-            color = self.p["action" if active else "emerald" if state == "done" else "rose"]
-            text = t("badge_" + state) if state in ("active", "done", "stopped") else state
+            color = self.p[{"active": "action", "done": "emerald", "paused": "amber"}.get(state, "rose")]
+            text = t("badge_" + state) if state in ("active", "done", "stopped", "paused") else state
             tag = self._label(row, text, 11, color=color, bold=True, compound="center")
             fill = theme.blend_hex(color, row["bg"], .13)
             _set_image(tag, theme.rounded(tag.winfo_reqwidth() + sp(17), sp(22), sp(11), fill, background=row["bg"]))

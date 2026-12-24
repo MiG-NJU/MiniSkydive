@@ -194,6 +194,8 @@ def test_issue15_shutdown_respects_other_sessions_and_windows_ownership(tmp_path
 # Issue #16: Live state sync, physical mic release, and muted reconnect safety
 # ---------------------------------------------------------------------------
 def test_issue16_windows_live_state_sync_mic_close_and_muted_reconnect(tmp_path, monkeypatch):
+    # Test first-run defaults, independent of a real user's saved mute state.
+    monkeypatch.setattr("windows.miniskydive_win._win_settings_path", lambda: tmp_path / "settings.json")
     win_client = MiniSkydiveWindowsClient(
         "ws://127.0.0.1:8790/v1/session",
         tk_module=_HeadlessTkStub,

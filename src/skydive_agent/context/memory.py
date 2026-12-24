@@ -84,6 +84,8 @@ class SharedKVCacheMemory32K:
         self.cfg = cfg or ContextConfig()
         self._effective_max_tokens: int = self.cfg.max_tokens
         self._turns: list[MemoryTurn] = []
+        self.desktop_mode = False
+        self._recent_tasks: list[tuple[str, str]] = []
         self._evicted_turns: int = 0
         self._eviction_events: int = 0
         self._prefix_epoch: int = 0
@@ -135,11 +137,32 @@ class SharedKVCacheMemory32K:
     def clear(self) -> None:
         self._turns.clear()
         self._archived_lines.clear()
+        self._recent_tasks.clear()
         self._evicted_turns = 0
         self._eviction_events = 0
         self._prefix_epoch += 1
         self._last_reported_prompt_tokens = None
         self._last_cached_tokens = None
+
+    def begin_desktop_task(self) -> None:
+        """Keep the local archive intact. Feed only short prior outcomes to a new GUI task."""
+        self.desktop_mode = True
+        self._turns.clear()
+        self._archived_lines.clear()
+        self._last_reported_prompt_tokens = None
+        self._last_cached_tokens = None
+        self._prefix_epoch += 1
+        self._needs_prefill = False
+        if self._recent_tasks:
+            notes = "\n".join(f"{request} → {result}" for request, result in self._recent_tasks)
+            self.append_user("[Past tasks for reference only. Never retry them.]\n" + notes, tag="desktop_history")
+            self.append_assistant("Awaiting current request.", tag="desktop_history_ack")
+
+    def remember_desktop_outcome(self, request: str, status: str, reply: str) -> None:
+        # Previous coordinates, model plans, tool output and image bytes are
+        # intentionally not promoted into the next user request.
+        summary = (status + " " + reply).strip() if status == "completed" else status
+        self._recent_tasks = [*self._recent_tasks[-1:], (request[:180], summary[:260])]
 
     def record_usage(self, usage: dict[str, Any] | None) -> None:
         if not isinstance(usage, dict):
@@ -206,6 +229,21 @@ class SharedKVCacheMemory32K:
         if self._turns and self._turns[-1].role == "user":
             # Keep strict alternation if a previous turn was interrupted before assistant replied.
             self._turns.append(MemoryTurn(role="assistant", text="(interrupted before reply)", tag="interrupted"))
+        if self.desktop_mode:
+            # The latest frame supersedes the old one, including pinned images.
+            # Keep enough recent text for retries without retaining a long UI trace.
+            if frame is not None or extra_frames:
+                for turn in self._turns:
+                    turn.frame = None
+                    turn.extra_frames.clear()
+                frame = extra_frames[-1] if extra_frames else frame
+                extra_frames = None
+                self._prefix_epoch += 1
+            pinned = False
+            if len(self._turns) > 10:
+                self._evicted_turns += len(self._turns) - 10
+                self._turns = self._turns[-10:]
+                self._prefix_epoch += 1
         stamp = format_ts(ts)
         stamped = text if text.startswith("[") else f"[{stamp}] {text}"
         self._turns.append(
@@ -417,7 +455,13 @@ class SharedKVCacheMemory32K:
         that `noop` polls never bloat the context window, never evict earlier instructions, and
         keep the committed KV-cache prefix 100% intact for subsequent calls.
         """
-        out = self.messages()
+        if self.desktop_mode and (frame is not None or extra_frames):
+            out = [{"role": "system", "content": self.system_prompt}]
+            out.extend(self._format_message(t.role, t.text, None) for t in self._turns[-10:])
+            frame = extra_frames[-1] if extra_frames else frame
+            extra_frames = None
+        else:
+            out = self.messages()
         if self._turns and self._turns[-1].role == "user":
             out.append({"role": "assistant", "content": "(interrupted before reply)"})
         stamp = format_ts(ts)

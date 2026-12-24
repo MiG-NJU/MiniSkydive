@@ -26,6 +26,16 @@ class ScreenFrame:
     ts: float = field(default_factory=time.time)
     mime_type: str = "image/jpeg"
     saved_path: str | None = None
+    # App sequence survives resizing and the archive's independent numbering.
+    source_seq: int | None = None
+    # Physical virtual-desktop rectangle and target HWND stay on the capturing
+    # Windows host. A JPEG's width and height alone cannot identify its display.
+    capture_bounds: tuple[int, int, int, int] | None = None
+    capture_hwnd: int | None = None
+    # A unique local OCR match is relative to this frame, including after
+    # resizing. Neither the recognized page text nor a second image is sent.
+    label_checked: bool = False
+    label_center: tuple[float, float] | None = None
 
     @property
     def ts_str(self) -> str:
@@ -57,6 +67,11 @@ class ActionResult:
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
+    pointer_verified: bool = False
+    needs_user_confirmation: bool = False
+    app_stage: str = ""
+    # Local clarification only. Never copy the app inventory into result history.
+    app_choices: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +83,9 @@ class ActionResult:
             "elapsed_ms": round(self.elapsed_ms, 2),
             "simulated": self.simulated,
             "ts": format_ts(self.finished_at),
+            **({"pointer_verified": True} if self.pointer_verified else {}),
+            **({"needs_user_confirmation": True} if self.needs_user_confirmation else {}),
+            **({"app_stage": self.app_stage} if self.app_stage else {}),
         }
 
 

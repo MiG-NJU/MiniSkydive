@@ -1,6 +1,7 @@
 """Post-action low-thinking JSON reflector sharing 100% of the append-only 32K KV-cache prefix."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from ..context.history_store import HistoryRecallResult
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, LLMCallResult
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
+from .windows_interaction import describe_result
 
 _JSON_OBJ = re.compile(r"\{.*\}", re.S)
 
@@ -86,6 +88,18 @@ class PostActionReflector:
         session_index: str = "",
         frame_warning: str = "",
     ) -> ReflectionReport:
+        if memory.desktop_mode:
+            outcomes = "\n".join(describe_result(r) for r in action_results[-5:])
+            prompt = (
+                f"[MODE: LOW_THINK_REFLECT]\nGoal: {goal}\nStep {step}.\n{outcomes}\n"
+                f"{frame_warning}\n{loop_note}\n"
+                "Check the current screenshot. Return JSON only. If blocked, stop and say what is missing. "
+                "Do not repeat failed actions or plan multiple steps."
+            )
+            return await self._run_reflect_turn(
+                prompt=prompt, memory=memory, frame=post_action_frame, extra_frames=None,
+                tag_prefix=f"reflect_step_{step}",
+            )
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
             for r in action_results
@@ -157,6 +171,11 @@ class PostActionReflector:
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
             "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
         )
+        if memory.desktop_mode:
+            recall_prompt = (
+                f"[MODE: LOW_THINK_REFLECT]\nGoal: {goal}\nHistorical evidence only, no live targets:\n"
+                f"{recalled.format_text(max_chars=1600)}\nGive a concise answer or one next step in JSON."
+            )
         primary = recalled.frames[0] if recalled.frames else None
         extras = recalled.frames[1:] if len(recalled.frames) > 1 else None
         return await self._run_reflect_turn(
@@ -251,7 +270,8 @@ class PostActionReflector:
         )
         messages = memory.messages()
         try:
-            res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
+            async with asyncio.timeout(15.0 if memory.desktop_mode else None):
+                res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
         except BaseException:
             # Preserve strict alternation, JSON protocol consistency, and 100% KV-cache prefix alignment on cancel
             interrupted_json = json.dumps(

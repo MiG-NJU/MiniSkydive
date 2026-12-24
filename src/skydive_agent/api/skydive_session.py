@@ -19,6 +19,7 @@ import struct
 import sys
 import time
 import uuid
+from dataclasses import replace
 from io import BytesIO
 from typing import Any
 
@@ -192,6 +193,21 @@ def translate_command_to_skydive(
             parts.append(f"ttl={args['ttl']}")
         return " ".join(parts), None
 
+    if verb in ("mouse_down", "mouse_up"):
+        px, py = _px(args["x"], args["y"])
+        return f"{verb} {px} {py}", {"x": px, "y": py, "display": display_id}
+    if verb == "stroke":
+        points = " ".join(f"{x} {y}" for x, y in (_px(*point) for point in args["points"]))
+        return f"stroke {points}", None
+    if verb in ("circle", "ellipse"):
+        x, y = _px(args["cx"], args["cy"])
+        sx, sy = (w / src_w, h / src_h) if coord_space == "pixel" else ((w - 1) / 1000, (h - 1) / 1000)
+        segments = int(args.get("segments", 36))
+        if verb == "circle":
+            radius = max(2, round(args["r"] * min(sx, sy)))
+            return f"circle {x} {y} {radius} {segments}", None
+        rx, ry = max(2, round(args["rx"] * sx)), max(2, round(args["ry"] * sy))
+        return f"ellipse {x} {y} {rx} {ry} {float(args.get('angle', 0))} {segments}", None
     if verb == "move":
         px, py = _px(args["x"], args["y"])
         return f"move {px} {py}", {"x": px, "y": py, "display": display_id}
@@ -329,6 +345,15 @@ class _SkydiveWireExecutor:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+        bound = self._session.uses_bound_frames
+        # The archive and the client have independent sequence numbers. A new
+        # watch frame can arrive between inference and input on another display.
+        if bound and verb not in {"open_app", "open_url", "say", "done", "wait", "clear", "caption", "noop", "escalate"}:
+            if frame is None or frame.source_seq is None:
+                return ActionResult(command=cmd, ok=False, error="stale_frame: missing source frame")
+        if bound and verb == "wait":
+            await asyncio.sleep(max(0, min(10_000, int(cmd.args.get("ms", 200)))) / 1000)
+            return ActionResult(command=cmd, elapsed_ms=(time.perf_counter() - t0) * 1000)
 
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
@@ -336,8 +361,10 @@ class _SkydiveWireExecutor:
         # Visual-only commands never wait for an OS command acknowledgement,
         # even in dry-run or before the first ScreenCaptureKit frame.
         if verb in _OVERLAY_VERBS:
-            use_frame = self._session.latest_app_frame or frame
-            payload = _ink_payload(cmd, use_frame, self._session.runtime.cfg.agent.coord_space, model_frame=frame)
+            use_frame = frame if bound else (self._session.latest_app_frame or frame)
+            payload = _ink_payload(cmd, use_frame, self._session.runtime.action_coord_space, model_frame=frame)
+            if bound and frame is not None:
+                payload["frame_seq"] = frame.source_seq
             await self._session.emit("ink.draw", **payload)
             if verb == "caption":
                 self._session.append_task_note(cmd.args["text"])
@@ -348,18 +375,48 @@ class _SkydiveWireExecutor:
             if text:
                 print(f"[SAY] {text}", flush=True)
                 self._session.mark_fast_said()
-                await self._session.emit("say", text=text)
+                if bound and cmd.args.get("clarification") is True:
+                    await self._session.emit("say", text=text, clarification=True)
+                else:
+                    await self._session.emit("say", text=text)
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print(f"[APP] open_app {app_name}", flush=True)
-            await self._session.emit("say", text=f"Opening {app_name}")
+            if not bound:
+                await self._session.emit("say", text=f"Opening {app_name}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
-            res = await self._local_executor().execute(cmd, frame)
-            return res
+            if bound:
+                # Windows grants foreground privileges to the process receiving
+                # user input. The backend service usually does not own them.
+                cmd_id = self._session.next_cmd_id()
+                item = {
+                    "cmd_id": cmd_id, "mode": self._session.mode,
+                    "line": "open_app " + json.dumps(app_name, ensure_ascii=False),
+                }
+                reply = await self._session.request_cmd(cmd_id, item, timeout=6.0)
+                if reply is None:
+                    return ActionResult(command=cmd, ok=False, error="app_launch_pending",
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000)
+                ok = bool(reply and reply.get("ok") is True)
+                stage = reply.get("app_stage")
+                choices = reply.get("app_choices")
+                safe_choices: tuple[str, ...] = ()
+                if not ok and isinstance(choices, list) and 1 <= len(choices) <= 3:
+                    from ..actions.windows_app_catalog import usable_label
+                    if all(isinstance(v, str) and len(v) <= 60 and usable_label(v) for v in choices):
+                        safe_choices = tuple(choices)
+                return ActionResult(
+                    command=cmd, ok=ok, elapsed_ms=(time.perf_counter() - t0) * 1000,
+                    error=None if ok else (reply or {}).get("error") or "no acknowledgement",
+                    needs_user_confirmation=bool(ok and reply and reply.get("needs_user_confirmation") is True),
+                    app_stage=stage if ok and stage in ("wegame_login", "wegame_launcher", "launcher_only") else "",
+                    app_choices=safe_choices,
+                )
+            return await self._local_executor().execute(cmd, frame)
 
         if verb == "open_url":
             url = str(cmd.args.get("text", "")).strip()
@@ -370,14 +427,14 @@ class _SkydiveWireExecutor:
             res = await self._local_executor().execute(cmd, frame)
             return res
 
-        if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
+        if not bound and verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else (self._session.latest_app_frame or frame)
             if verb in ("stroke", "circle", "ellipse") and not is_android:
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
                     use_frame,
-                    self._session.runtime.cfg.agent.coord_space,
+                    self._session.runtime.action_coord_space,
                     model_frame=frame,
                 )
                 if len(pts) >= 2:
@@ -409,7 +466,7 @@ class _SkydiveWireExecutor:
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
         # execute touch/GUI/keyboard/wait actions directly via the resolved target executor.
         target_kind = self._session._resolved_target()
-        if (target_kind == "android" or self._session.latest_app_frame is None) and (
+        if not bound and (target_kind == "android" or self._session.latest_app_frame is None) and (
             verb == "done"
             or (
                 self._session.mode != "dry-run"
@@ -434,15 +491,17 @@ class _SkydiveWireExecutor:
                     )
             return await self._local_executor().execute(cmd, frame)
 
-        use_frame = self._session.latest_app_frame or frame
+        use_frame = frame if bound else (self._session.latest_app_frame or frame)
         wire_line, target = translate_command_to_skydive(
             cmd,
             use_frame,
             display_id=self._session.display_id,
-            coord_space=self._session.runtime.cfg.agent.coord_space,
+            coord_space=self._session.runtime.action_coord_space,
             model_frame=frame,
         )
         if wire_line is None:
+            if bound:
+                return ActionResult(command=cmd, ok=False, error="unsupported command for Windows")
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
         cmd_id = self._session.next_cmd_id()
@@ -463,10 +522,13 @@ class _SkydiveWireExecutor:
             "frame_seq": self._session.latest_app_seq,
             "mode": self._session.mode,
         }
+        if bound and frame is not None:
+            item.update(seq=frame.source_seq, frame_seq=frame.source_seq, frame_width=frame.width, frame_height=frame.height)
         if target is not None:
             item["target"] = target
             if (
-                self._session.runtime.cfg.agent.virtual_cursor
+                not bound
+                and self._session.runtime.cfg.agent.virtual_cursor
                 and "virtual_cursor" in self._session.client_capabilities
                 and self._session._resolved_target() != "android"
             ):
@@ -484,11 +546,13 @@ class _SkydiveWireExecutor:
                 )
 
         t_dispatch = time.perf_counter()
-        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
+        reply = await self._session.request_cmd(cmd_id, item, timeout=6.0 if bound else 30.0)
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)
         err = None if ok else ((reply or {}).get("error") or "no acknowledgement")
+        if bound and ok and verb != "done" and (reply or {}).get("frame_seq") != item.get("frame_seq"):
+            ok, err = False, "stale_frame: acknowledgement does not match source"
         raw_exec_ms = (reply or {}).get("exec_ms")
         client_exec_ms = (
             round(float(raw_exec_ms), 1)
@@ -497,7 +561,7 @@ class _SkydiveWireExecutor:
         )
         local_fb_ms: float | None = None
 
-        if not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
+        if not bound and not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
             # App ScreenCaptureKit / Accessibility TCC not granted on ad-hoc bundle -> fall back seamlessly to local executor.
             print(f"[EXEC] App returned {err} for `{cmd.raw}`; falling back to local executor", flush=True)
             t_fb0 = time.perf_counter()
@@ -535,6 +599,7 @@ class _SkydiveWireExecutor:
             command=cmd,
             ok=ok,
             error=err,
+            pointer_verified=bool(bound and ok and (reply or {}).get("pointer_verified") is True),
             elapsed_ms=elapsed_ms,
             simulated=(self._session.mode == "dry-run"),
         )
@@ -579,6 +644,7 @@ class SkydiveAppSession:
         self._watch_paused_by_escape: bool = False
         self._cmd_serial: int = 0
         self._pending: dict[str, asyncio.Future[Any]] = {}
+        self._launch_waits: dict[str, bool] = {}
 
         self.latest_app_frame: ScreenFrame | None = None
         self.latest_app_seq: int = 0
@@ -628,6 +694,7 @@ class SkydiveAppSession:
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
+            text_frame_provider=self._capture_fresh_frame,
         )
         self.runtime.on_event(self._on_runtime_event)
 
@@ -642,6 +709,8 @@ class SkydiveAppSession:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
     async def notify_config_updated(self) -> None:
+        # Detect the new endpoint before choosing the next frame's coordinate space.
+        self.runtime._server_len_checked = False
         if self._realtime is not None:
             await self._realtime.on_config_updated()
 
@@ -695,6 +764,10 @@ class SkydiveAppSession:
             adb_path=cfg_a.adb_path,
         )
 
+    @property
+    def uses_bound_frames(self) -> bool:
+        return self._resolved_target() == "windows" and "bound_frame" in self.client_capabilities
+
     def _provide_latest_frame(self, seq: int) -> ScreenFrame:
         max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 48)
@@ -702,14 +775,7 @@ class SkydiveAppSession:
         if target != "android" and self.latest_app_frame is not None:
             f = self.latest_app_frame
             f = SkyDiveRuntime._downscale_frame(f, max_edge)
-            return ScreenFrame(
-                jpeg_bytes=f.jpeg_bytes,
-                width=f.width,
-                height=f.height,
-                seq=seq,
-                ts=f.ts,
-                mime_type=f.mime_type,
-            )
+            return replace(f, seq=seq)
         can_local = (
             (target == "android")
             or (target == "macos" and sys.platform == "darwin")
@@ -731,7 +797,9 @@ class SkydiveAppSession:
         im.save(buf, format="JPEG", quality=60)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
 
-    async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
+    async def _capture_fresh_frame(
+        self, seq: int, label: str = "", require_video: bool = False,
+    ) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
         if self.runtime.cfg.agent.dry_run:
             return None
@@ -772,8 +840,15 @@ class SkydiveAppSession:
         fut: asyncio.Future[ScreenFrame | None] = loop.create_future()
         self._fresh_frame_futures[req_id] = fut
         try:
-            await self.emit("media.frame.request", request_id=req_id)
-            fresh = await asyncio.wait_for(fut, timeout=0.9)
+            after_seq = self.latest_app_seq
+            params = {}
+            if label and self.uses_bound_frames and "local_ocr" in self.client_capabilities:
+                params = {"find_label": label, "require_video": require_video}
+            await self.emit("media.frame.request", request_id=req_id, **params)
+            timeout = 2.5 if params else (1.6 if self.uses_bound_frames else 0.9)
+            fresh = await asyncio.wait_for(fut, timeout=timeout)
+            if self.uses_bound_frames and fresh is not None and fresh.seq <= after_seq:
+                fresh = None
             await self.emit(
                 "frame.confirmed",
                 request_id=req_id,
@@ -832,13 +907,28 @@ class SkydiveAppSession:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending[cmd_id] = fut
+        launch = str(item.get("line", "")).startswith("open_app ")
+        if launch:
+            self._launch_waits[cmd_id] = False
         try:
             await self.emit("computer.commands", cmds=[item], frame_seq=item.get("frame_seq"))
-            return await asyncio.wait_for(fut, timeout=timeout)
+            if not launch:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            # The Windows client can acknowledge a slow launch before completion.
+            # Extend once, only for that request. Never retry a pending launch.
+            try:
+                return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+            except TimeoutError:
+                if self._launch_waits.get(cmd_id):
+                    return await asyncio.wait_for(fut, timeout=max(0.0, 75.0 - timeout))
+                return None
         except TimeoutError:
             return None
         finally:
+            self._launch_waits.pop(cmd_id, None)
             self._pending.pop(cmd_id, None)
+            if not fut.done():
+                fut.cancel()
 
     def _resolve(self, key: str, value: Any) -> None:
         fut = self._pending.get(key)
@@ -1188,7 +1278,10 @@ class SkydiveAppSession:
                     w, h = im.size
             except Exception:
                 return
-            frame = ScreenFrame(jpeg_bytes=payload, width=w, height=h, seq=seq)
+            frame = ScreenFrame(
+                jpeg_bytes=payload, width=w, height=h, seq=seq,
+                source_seq=seq if self.uses_bound_frames else None,
+            )
             self._app_frames_by_seq[seq] = frame
             if len(self._app_frames_by_seq) > 64:
                 for old_seq in sorted(self._app_frames_by_seq)[:-64]:
@@ -1270,6 +1363,10 @@ class SkydiveAppSession:
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.runtime.bound_frame_client = "bound_frame" in self.client_capabilities
+            if self.uses_bound_frames and not self.runtime.cfg.agent.dry_run:
+                from ..actions.windows_apps import prepare_windows_apps
+                prepare_windows_apps()
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:
@@ -1314,6 +1411,13 @@ class SkydiveAppSession:
                     frame = self._app_frames_by_seq.pop(seq_num, None)
                     if frame is None and self.latest_app_seq == seq_num:
                         frame = self.latest_app_frame
+                    if frame and self.uses_bound_frames and "label_center" in d:
+                        point = d["label_center"]
+                        center = None
+                        if (isinstance(point, list) and len(point) == 2
+                                and all(type(v) in (float, int) and 0 <= v <= 1 for v in point)):
+                            center = (float(point[0]), float(point[1]))
+                        frame = replace(frame, label_checked=True, label_center=center)
                 fut.set_result(frame)
             return
 
@@ -1368,6 +1472,12 @@ class SkydiveAppSession:
                 await self.runtime.stop_current(reason="live_stop")
             await self.emit("live.state", on=False)
             await self.set_label("Idle")
+            return
+
+        if etype == "computer.command.progress":
+            cmd_id = d.get("cmd_id")
+            if isinstance(cmd_id, str) and cmd_id in self._launch_waits:
+                self._launch_waits[cmd_id] = True
             return
 
         if etype == "computer.command.results":
@@ -1547,7 +1657,7 @@ class SkydiveAppSession:
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
         while True:
             await asyncio.sleep(0.65)
-            if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
+            if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run or self.uses_bound_frames:
                 continue
             # Do not compete with slow-thinking frame recorder; only poll when idle or waiting in fast stream
             if not self.runtime.is_idle and not getattr(self.runtime, "_waiting_for_stream", False):
@@ -1649,3 +1759,4 @@ class SkydiveAppSession:
                 if not fut.done():
                     fut.set_result(None)
             self._pending.clear()
+            self._launch_waits.clear()

@@ -473,11 +473,15 @@ _INSTANT_APP_KEYWORDS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "windows": (
         (r"(?:vs\s*code|visual\s*studio\s*code)", "Visual Studio Code"),
-        (r"(?:谷歌浏览器|浏览器|\bchrome\b)", "Google Chrome"),
+        (r"(?:(?a:\bedge\b)|微软浏览器)", "Microsoft Edge"),
+        (r"(?:火狐|(?a:\bfirefox\b))", "Firefox"),
+        (r"(?:谷歌浏览器|浏览器|(?a:\bchrome\b))", "Google Chrome"),
         (r"(?:终端|\bterminal\b)", "Terminal"),
         (r"(?:记事本|备忘录|\bnotepad\b|\bnotes\b)", "Notepad"),
         (r"(?:计算器|\bcalculator\b)", "Calculator"),
-        (r"(?:微信|\bwechat\b)", "WeChat"),
+        (r"(?:企业微信|(?a:\bwecom\b))", "WeCom"),
+        (r"(?:微信(?!开发|读书|小程序|文件传输)|(?a:\b(?:wechat|weixin)\b))", "WeChat"),
+        (r"(?<![a-z])qq(?![a-z]|音乐|邮箱|浏览器|空间|游戏)", "QQ"),
         (r"(?:飞书|\blark\b|\bfeishu\b)", "Lark"),
         (r"(?:画板|白板|画图|\bmspaint\b|\bpaint\b)", "Paint"),
         (r"(?:访达|\bfinder\b)", "Explorer"),
@@ -544,6 +548,75 @@ def match_instant_clear(text: str) -> ActionCommand | None:
     return None
 
 
+_WINDOWS_REQUEST = re.compile(
+    r"^(?:呃|嗯|那个)?[\s，,]*(?:(?:请(?:你)?|麻烦(?:你)?|帮我|帮忙|给我|替我|你)[\s，,]*){0,3}"
+    r"(?:(?:打开|启动|切换到|切到|回到|调出|开一下|进入|拉起)(?:一下)?\s*(?:(?:我的|我电脑上的|电脑上的|桌面上的|那个|这个)\s*){0,2}"
+    r"|(?:please\s+)?(?:open|launch|start|switch to)\s+(?:(?:the|my)\s+)?)"
+    r"(.+?)(?:一下|吧|好吗|[，,]?\s*谢谢|,?\s+please)?[。.!！?？\s]*$",
+    re.IGNORECASE,
+)
+_WINDOWS_OBJECT_FIRST = re.compile(
+    r"^(?:请|麻烦)?(?:帮我|给我|替我)?把\s*(?:我的|那个|这个)?\s*(.+?)\s*"
+    r"(?:打开|启动|调出来)(?:一下)?(?:吧|谢谢)?[。.!！?？\s]*$"
+)
+_WINDOWS_NEGATION = re.compile(r"不要|别|不用|无需|取消|不想|不能|不许|不打开|\b(?:don't|do not|never|cancel)\b", re.I)
+
+
+_NON_APP_OBJECT = re.compile(
+    r"(?:文件(?:夹)?|文档|图片|照片|视频|网址|网页|网站|链接|官网|页面|窗口中的|当前|标签页|下载目录|"
+    r"屏幕[中上里]|第[一二三四五六七八九十0-9]+[个条]|搜索|查找|输入|发消息|聊天记录|的设置|"
+    r"窗口|按钮|菜单|网页|视频|联系人|相册|邮件|简历|项目|文件名|选项|对话框|标题|"
+    r"并|之后|以后|后(?:再|帮|告诉|把|将|给|请|看|打开|启动|登录|进入|操作|运行|点击|切换|发送|播放|搜索|查看)|"
+    r"(?:告诉我|请问|怎么|或者|还是|[和或]|打开|启动|登录|点击|播放|切换|查看|给我|帮我|进入|发送)|"
+    r"[/\\:@?*<>|%&;]|(?<!\d)\.[a-z]{2,}\b|\b(?:file|web|website|folder|link|page|window|tab|url|"
+    r"document|photo|picture|video|search|play|login|in|then|using|with|and|or|from|to|by|after|before)\b)", re.I
+)
+
+
+def match_windows_app_request(text: str, *, include_unresolved: bool = False) -> ActionCommand | None:
+    """Match only standalone app-open intents, never a prefix of a longer task.
+
+    A caller on the asyncio loop should use to_thread: an unknown name may
+    need a one-time local Start menu / packaged-app catalogue lookup.
+    """
+    from .windows_apps import WINDOWS_APP_ALIASES, known_windows_app, matches_display_name
+
+    text = (text or "").strip()
+    if not text or len(text) > 160 or _WINDOWS_NEGATION.search(text):
+        return None
+    match = _WINDOWS_REQUEST.fullmatch(text) or _WINDOWS_OBJECT_FIRST.fullmatch(text)
+    if not match:
+        return None
+    name = match[1].strip()
+    if (name[:1], name[-1:]) in (('"', '"'), ("'", "'"), ("“", "”"), ("「", "」")):
+        name = name[1:-1].strip()
+    # On final text only, a real, whole registered product label can
+    # include a verb such as "Send". Never execute a partial or extra verb.
+    if _DESTRUCTIVE_PARTIAL_RE.search(text) and not matches_display_name(name):
+        return None
+    app = re.fullmatch(r"(.+?)\s*(?:这个|这款|那个)?(?:应用|软件|app)", name, re.I)
+    if app and app[1].casefold() in WINDOWS_APP_ALIASES:
+        name = app[1]
+    if not name or re.search(r"[，,。！；\n]|然后|接着|并且|再打开|再启动|\b(?:then|and|with)\b", name, re.I):
+        return None
+    # Preserve the full app name. A partial-speech alias such as "微信"
+    # must not convert "打开微信读书" or "打开微信给小明发消息" into a completed task.
+    if not known_windows_app(name):
+        # A localized installed name may also be followed by "这个应用".
+        # Try the exact original first so e.g. "Example App" stays intact.
+        if app and known_windows_app(app[1]):
+            name = app[1]
+        elif (not include_unresolved or len(name) > 72 or _NON_APP_OBJECT.search(name)
+              or any(pattern.search(name) for pattern, _ in _INSTANT_SITES)
+              or not re.fullmatch(r"[\w ()（）、+.#·-]+", name)):
+            return None
+        elif app:
+            name = app[1]
+    # The native launcher resolves aliases. Preserve the user's spelling for feedback.
+    encoded = json.dumps(name, ensure_ascii=False)
+    return ActionCommand(verb="open_app", args={"text": name}, raw=f"open_app {encoded}")
+
+
 def match_instant_partial_prep(partial_text: str, *, target: str | None = None) -> ActionCommand | None:
     """Zero-LLM overlay clear or speculative reversible app/site open mid-sentence."""
     text = (partial_text or "").strip()
@@ -553,10 +626,15 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         return None
     if not _OPEN_VERB_RE.search(text):
         return None
+    resolved = _resolve_instant_target(target)
+    if resolved == "windows" and _WINDOWS_NEGATION.search(text):
+        return None
     for pat, url in _INSTANT_SITES:
+        if resolved == "windows" and url == "https://www.google.com" and re.search(r"google\s+chrome", text, re.I):
+            continue
         if pat.search(text):
             return ActionCommand(verb="open_url", args={"text": url}, raw=f'open_url "{url}"')
-    for pat, app in _INSTANT_APPS_BY_TARGET[_resolve_instant_target(target)]:
+    for pat, app in _INSTANT_APPS_BY_TARGET[resolved]:
         if pat.search(text):
             return ActionCommand(verb="open_app", args={"text": app}, raw=f'open_app "{app}"')
     return None

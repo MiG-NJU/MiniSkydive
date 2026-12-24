@@ -24,6 +24,7 @@ import time
 import urllib.request
 import webbrowser
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +32,15 @@ import numpy as np
 from PIL import Image
 
 from skydive_agent.actions.parser import parse_action_line
+from skydive_agent.actions.windows_display import align_overlay, remember_foreground
+from skydive_agent.actions.windows_visible_text import locate_visible_text
 from skydive_agent.actions.windows_executor import (
     WindowsExecutor,
     capture_windows_screen,
     enable_windows_dpi_awareness,
     get_windows_primary_bounds,
     is_windows_admin_or_high_integrity,
+    map_windows_coords,
     relaunch_windows_as_admin,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
@@ -319,23 +323,128 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
 class _FramePublisher:
     """Assign frame IDs at publication, not across asynchronous capture."""
 
-    def __init__(self, ws: Any, t0: float) -> None:
+    def __init__(self, ws: Any, t0: float, *, ui_thread_id: int | None = None) -> None:
         self._ws = ws
         self._t0 = t0
+        self._ui_thread_id = ui_thread_id
         self._seq = 0
         self._lock = asyncio.Lock()
+        self._capture_lock = asyncio.Lock()
+        self._refs: dict[int, ScreenFrame] = {}
+        self.observation: tuple[int, float, np.ndarray] | None = None
         self.latest: ScreenFrame | None = None
+
+    async def capture(self, max_edge: int, jpeg_quality: int) -> ScreenFrame:
+        # Serialize the two producers. A slower background grab must never
+        # replace a newer on-demand image after a window switch.
+        async with self._capture_lock:
+            grab = partial(
+                capture_windows_screen, max_edge=max_edge, jpeg_quality=jpeg_quality,
+                seq=0, ui_thread_id=self._ui_thread_id,
+            )
+            try:
+                return await asyncio.to_thread(grab)
+            except RuntimeError as exc:
+                if not str(exc).startswith("stale_frame:"):
+                    raise
+                # Discard one unstable image during a focus or DPI transition.
+                await asyncio.sleep(0.03)
+                return await asyncio.to_thread(grab)
+
+    async def capture_requested(self, request: dict[str, Any], edge: int, quality: int) -> None:
+        metadata = {"request_id": request.get("request_id"), "ok": True}
+        label = request.get("find_label")
+        if isinstance(label, str) and 2 <= len(label) <= 96 and label.isprintable():
+            # One physical capture. Keep the fine print for local recognition;
+            # only the configured resolution goes over the websocket.
+            frame = await self.capture(max(edge, 1920) if edge > 0 else edge, max(quality, 80))
+            rect = await locate_visible_text(frame, label, require_video=request.get("require_video") is True)
+            metadata["label_center"] = None if not rect else [
+                ((rect[0] + rect[2]) // 2) / max(1, frame.width - 1),
+                ((rect[1] + rect[3]) // 2) / max(1, frame.height - 1),
+            ]
+            if (0 < edge < max(frame.width, frame.height)) or quality < 80:
+                frame = await asyncio.to_thread(self._outgoing_frame, frame, edge, quality)
+        else:
+            frame = await self.capture(edge, quality)
+        await self.publish(frame, "media.frame.result", **metadata)
+
+    @staticmethod
+    def _outgoing_frame(frame: ScreenFrame, edge: int, quality: int) -> ScreenFrame:
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as image:
+            if edge > 0:
+                image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            image.save(buf, "JPEG", quality=max(20, min(95, quality)), optimize=True)
+            return replace(frame, width=image.width, height=image.height, jpeg_bytes=buf.getvalue())
+
+    @staticmethod
+    def _thumbnail(frame: ScreenFrame) -> np.ndarray:
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as image:
+            return np.asarray(image.convert("L").resize((256, 144), Image.Resampling.BILINEAR))
+
+    async def check_scene(self, ref: ScreenFrame, args: dict[str, Any]) -> None:
+        """A tab/page can change without changing its HWND. Compare locally only."""
+        previous = self.observation
+        if previous is None:
+            return  # legacy stream-only client
+        seq, at, then = previous
+        if ref.seq != seq:
+            raise ValueError("stale_frame: a newer observation was requested")
+        if time.monotonic() - at < 0.45:
+            return
+        try:
+            now = await self.capture(512, 65)
+            if (now.capture_bounds, now.capture_hwnd) != (ref.capture_bounds, ref.capture_hwnd):
+                raise ValueError("stale_frame: foreground changed")
+            diff = np.abs(self._thumbnail(now).astype(np.int16) - then)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError("stale_frame: could not verify the current view") from exc
+        # A blinking caret, clock, spinner or a playing video elsewhere must
+        # not invalidate an unchanged target. Sample the actual click region.
+        x, y = args.get("x", args.get("x1")), args.get("y", args.get("y1"))
+        if x is not None and y is not None:
+            u = round(float(x) / max(1, ref.width - 1) * 255)
+            v = round(float(y) / max(1, ref.height - 1) * 143)
+            diff = diff[max(0, v - 6):v + 7, max(0, u - 9):u + 10]
+        if not diff.size or np.mean(diff > 28) > 0.30:
+            raise ValueError("stale_frame: page changed at the intended input")
+
+    def reference(self, item: dict[str, Any]) -> ScreenFrame | None:
+        """Resolve the exact source rectangle, even if the model saw a resize."""
+        if "frame_seq" in item or "seq" in item:
+            seq = item.get("frame_seq", item.get("seq"))
+            if type(seq) is not int or seq not in self._refs:
+                raise ValueError("stale_frame: capture reference unavailable")
+            ref = self._refs[seq]
+        else:
+            # Legacy servers may only send a normalized cursor or ink event.
+            ref = self.latest
+        if ref and ("frame_width" in item or "frame_height" in item):
+            w, h = item.get("frame_width"), item.get("frame_height")
+            if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
+                raise ValueError("stale_frame: invalid model image size")
+            ref = replace(ref, width=w, height=h)
+        return ref
 
     async def publish(self, frame: ScreenFrame, event_type: str, **data: Any) -> None:
         # Both the video loop and the on-demand response use this path.
         # Keep the JPEG and its reference paired while websocket.send yields.
         async with self._lock:
             self._seq += 1
-            frame = replace(frame, seq=self._seq)
+            frame = replace(frame, seq=self._seq, source_seq=self._seq)
+            # Retain only coordinate metadata for in-flight commands, not a
+            # recording of the desktop. The reference is scoped to this socket.
+            if event_type == "media.frame.result" and self._ui_thread_id is not None:
+                # Include time spent recognizing text in the stale-scene guard.
+                at = time.monotonic() - max(0.0, time.time() - frame.ts)
+                self.observation = (frame.seq, at, self._thumbnail(frame))
+            self._refs[frame.seq] = replace(frame, jpeg_bytes=b"")
+            self._refs.pop(frame.seq - 256, None)
             await self._ws.send(
                 MEDIA_HEADER.pack(1, time.monotonic() - self._t0, frame.seq) + frame.jpeg_bytes
             )
-            self.latest = frame
+            self.latest = self._refs[frame.seq]
             await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
 
 
@@ -357,6 +466,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         else:
             self.tk = tk_module
         self._rich_ui = is_rich_tk(self.tk)
+        self._ui_thread_id = threading.get_native_id() if self._rich_ui and sys.platform == "win32" else None
         self._save_settings_fn = _save_win_settings
         self._load_settings_fn = _load_saved_win_settings
         self._clean_ascii_fn = _clean_ascii_field
@@ -381,12 +491,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._live_state_event: asyncio.Event | None = None
         self.stop_flag = threading.Event()
 
-        self.live_on = True
+        self.live_on = saved_init.get("live_on", True) is True
         self.task_active = False
         self.status_label = "Connecting"
         self.executor = WindowsExecutor(coord_space="pixel")
 
         _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
+        self._overlay_bounds = (0, 0, self.screen_w, self.screen_h)
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
         self.root.overrideredirect(True)
@@ -399,6 +510,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self._build_rich_floating_bar()
         else:
             self._build_floating_bar()
+            if not self.live_on:
+                self._apply_live_state(False, status_hint="Paused")
             self._layout_floating_bar()
         self._build_overlay_window()
 
@@ -517,6 +630,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         if sys.platform == "win32":
             hwnd = ctypes.windll.user32.GetParent(ov.winfo_id()) or ov.winfo_id()  # type: ignore[attr-defined]
             _make_win32_click_through(hwnd)
+            align_overlay(hwnd, self._overlay_bounds)
         elif ov.winfo_id():
             find_all = getattr(self.canvas, "find_all", None)
             bboxes: list[tuple[int, int, int, int]] = []
@@ -543,6 +657,25 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._refresh_overlay_platform_mask()
         if callable(getattr(self.root, "after", None)):
             self.root.after(80, self._refresh_overlay_platform_mask)
+
+    def _set_overlay_bounds(self, bounds: tuple[int, int, int, int]) -> None:
+        """Move only the click-through canvas. The user's bar stays put."""
+        if bounds == self._overlay_bounds:
+            return
+        left, top, width, height = bounds
+        self._clear_virtual_cursor()
+        for ids, _expiry in self._ink_items:
+            for cid in ids:
+                self.canvas.delete(cid)
+        self._ink_items.clear()
+        self._cursor_pos = self._cursor_target = (width * 0.5, height * 0.5)
+        self._overlay_bounds = bounds
+        # Tk treats an initial minus as relative to the far edge. Use a plus
+        # followed by the signed coordinate for an absolute virtual origin.
+        self.canvas.configure(width=width, height=height)
+        self.overlay_win.geometry(f"{width}x{height}+{left}+{top}")
+        self.overlay_win.update_idletasks()
+        self._refresh_overlay_platform_mask()
 
     def _on_drag_start(self, event: Any) -> None:
         self._dragging = False
@@ -639,6 +772,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def _toggle_mic(self) -> None:
         new_on = not self.live_on
         self._apply_live_state(new_on, status_hint="Listening" if new_on else "Paused")
+        # Only a user toggle changes the next launch. A server-side pause or
+        # reconnect updates the current session without rewriting this choice.
+        self._save_settings_fn({"live_on": new_on})
         self._post_net("json", {"type": "live.start" if new_on else "live.stop", "data": {}})
 
     def _request_owned_backend_shutdown(self) -> bool:
@@ -936,8 +1072,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def _move_virtual_cursor(self, px: int, py: int, verb: str = "move") -> None:
         if not self.virtual_cursor_enabled:
             return
-        tx = float(max(0, min(self.screen_w - 1, int(px))))
-        ty = float(max(0, min(self.screen_h - 1, int(py))))
+        width, height = self._overlay_bounds[2:]
+        tx = float(max(0, min(width - 1, int(px))))
+        ty = float(max(0, min(height - 1, int(py))))
         self._cursor_target = (tx, ty)
         self._cursor_verb = verb
         self._cursor_expiry = time.monotonic() + 3.2
@@ -993,15 +1130,16 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._caption_ids.clear()
         if not text.strip():
             return
-        cx = self.screen_w // 2
-        cy = self.screen_h - 148
+        width, height = self._overlay_bounds[2:]
+        cx = width // 2
+        cy = height - 148
         tid = self.canvas.create_text(
             cx,
             cy,
             text=text.strip(),
             fill="#F8FAFC",
             font=("Segoe UI", 13, "bold"),
-            width=min(760, self.screen_w - 120),
+            width=min(760, width - 120),
             justify="center",
         )
         bbox = self.canvas.bbox(tid) or (cx - 160, cy - 20, cx + 160, cy + 20)
@@ -1034,8 +1172,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             return
 
         color = _resolve_hex_color(data.get("color"), "#FFB547" if shape == "marker" else "#FF685C")
-        fw = float(params.get("frame_w") or self.screen_w)
-        fh = float(params.get("frame_h") or self.screen_h)
+        sw, sh = self._overlay_bounds[2:]
+        source = ScreenFrame(
+            jpeg_bytes=b"", width=int(params.get("frame_w") or sw), height=int(params.get("frame_h") or sh),
+        )
+
+        def point(x: float, y: float, *, normalized: bool = False) -> tuple[int, int]:
+            if normalized:
+                x, y = x * (source.width - 1), y * (source.height - 1)
+            return map_windows_coords(x, y, frame=source, primary_bounds=(0, 0, sw, sh))
 
         if shape == "label":
             txt = str(params.get("text", "")).strip()
@@ -1043,11 +1188,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 return
             nx = params.get("nx")
             ny = params.get("ny")
-            if nx is not None and ny is not None:
-                lx, ly = int(float(nx) * self.screen_w), int(float(ny) * self.screen_h)
+            if "x" in params and "y" in params:
+                lx, ly = point(float(params["x"]), float(params["y"]))
             else:
-                lx = int(float(params.get("x", 0)) / max(1.0, fw) * self.screen_w)
-                ly = int(float(params.get("y", 0)) / max(1.0, fh) * self.screen_h)
+                lx, ly = point(float(nx or 0), float(ny or 0), normalized=True)
             tid = self.canvas.create_text(lx, ly, text=txt, fill="#FFFFFF", font=("Segoe UI", 12, "bold"), anchor="nw")
             bbox = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 24)
             rid = self.canvas.create_rectangle(
@@ -1057,19 +1201,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self._extend_and_record([rid, tid], expiry)
             return
 
-        npts = params.get("norm_points") or []
+        raw_points = params.get("points") or []
         pts: list[int] = []
-        if npts:
-            for pair in npts:
-                if len(pair) >= 2:
-                    pts.extend((int(float(pair[0]) * self.screen_w), int(float(pair[1]) * self.screen_h)))
-        else:
-            for pair in params.get("points") or []:
-                if len(pair) >= 2:
-                    pts.extend((
-                        int(float(pair[0]) / max(1.0, fw) * self.screen_w),
-                        int(float(pair[1]) / max(1.0, fh) * self.screen_h),
-                    ))
+        for pair in raw_points or params.get("norm_points") or []:
+            if len(pair) >= 2:
+                pts.extend(point(float(pair[0]), float(pair[1]), normalized=not raw_points))
         if len(pts) >= 4:
             width = max(2, int(round(float(params.get("width") or (22 if shape == "marker" else 5)))))
             lid = self.canvas.create_line(*pts, fill=color, width=width, capstyle="round", joinstyle="round", smooth=True)
@@ -1085,6 +1221,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._ink_items.append(([oid], time.monotonic() + 0.45))
 
     def _ui_tick(self) -> None:
+        if getattr(self, "_ui_thread_id", None) is not None:
+            remember_foreground()
         now = time.monotonic()
         # Drain incoming events from network thread
         while True:
@@ -1104,12 +1242,16 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._apply_live_state(bool(payload), status_hint="Listening" if payload else "Paused")
             elif kind == "ink":
                 self._apply_ink(payload)
-            elif kind == "say":
+            elif kind == "overlay_bounds":
+                self._set_overlay_bounds(payload)
+            elif kind in ("say", "clarification"):
                 say_txt = str(payload)
                 if getattr(self, "_rich_ui", False) and not getattr(self, "route_replies_to_captions", True):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
-                    self._show_caption(say_txt, 7000)
+                    self._show_caption(say_txt, 20000 if kind == "clarification" else 7000)
+                if kind == "clarification" and getattr(self, "_reply_win", None):
+                    self._reply_expiry = max(self._reply_expiry, time.monotonic() + 20)
             elif kind == "uipi_warn":
                 if getattr(self, "_rich_ui", False):
                     self._show_reply_card(str(payload), is_warning=True)
@@ -1119,7 +1261,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 if isinstance(payload, dict):
                     self._record_task(
                         str(payload.get("title") or payload.get("goal") or ""),
-                        state=str(payload.get("state") or "active"),
+                        state="paused" if payload.get("outcome") == "paused" else str(payload.get("state") or "active"),
                         note=str(payload.get("note") or payload.get("detail") or "") or None,
                         task_id=payload.get("task_id"), notes=payload.get("notes"),
                     )
@@ -1250,6 +1392,97 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         except (TypeError, ValueError):
             pass
 
+    def _queue_pointer(
+        self, frame: ScreenFrame, x: float, y: float, verb: str, *, confirmed: bool = False,
+    ) -> None:
+        bounds = frame.capture_bounds or (0, 0, self.screen_w, self.screen_h)
+        px, py = map_windows_coords(x, y, frame=frame, primary_bounds=bounds)
+        local = (px - bounds[0], py - bounds[1])
+        self.ui_queue.put(("overlay_bounds", bounds))
+        self.ui_queue.put(("cursor", (*local, verb)))
+        if confirmed and verb in ("click", "double_click", "right_click", "drag"):
+            self.ui_queue.put(("ripple", local))
+
+    async def _execute_with_progress(self, item: dict[str, Any], frames: _FramePublisher, ws: Any) -> dict[str, Any]:
+        if not str(item.get("line", "")).startswith("open_app "):
+            return await self._execute_wire_command(item, frames)
+        task = asyncio.create_task(self._execute_wire_command(item, frames))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=0.8)
+            if not done:
+                await ws.send(json.dumps({
+                    "type": "computer.command.progress", "data": {"cmd_id": item.get("cmd_id")},
+                }))
+                self.ui_queue.put(("say", "Windows 正在启动应用。若出现权限提示，请核对发布者后自行确认。"))
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _execute_wire_command(self, item: dict[str, Any], frames: _FramePublisher) -> dict[str, Any]:
+        """Execute against the model's source frame. Show feedback only on success."""
+        started = time.perf_counter()
+        ok, err = False, None
+        ref = None
+        verified = False
+        needs_confirmation = False
+        app_stage = ""
+        app_choices: tuple[str, ...] = ()
+        try:
+            line = str(item.get("line", "")).strip()
+            if line.startswith("double "):
+                line = "double_click " + line[7:]
+            elif line.startswith("click ") and line.endswith(" right"):
+                line = "right_click " + line[6:-6].strip()
+            if line in ("done", 'done ""'):
+                line = "noop"
+            parsed = parse_action_line(line)
+            if parsed is None:
+                raise ValueError("invalid_command: unrecognized action")
+            verb, args = parsed.verb, parsed.args
+            if verb not in ("noop", "done", "wait", "open_app", "open_url"):
+                ref = frames.reference(item)
+                if ref is None:
+                    raise ValueError("stale_frame: no screen captured")
+            if item.get("mode") == "dry-run":
+                ok = True
+            else:
+                if ref and verb not in ("mouse_up", "move"):
+                    await frames.check_scene(ref, args)
+                res = await self.executor.execute(parsed, ref)
+                ok, err = res.ok, res.error
+                verified = res.pointer_verified
+                needs_confirmation = res.needs_user_confirmation
+                app_stage = res.app_stage
+                if verb == "open_app" and not ok:
+                    app_choices = res.app_choices
+            if ok and ref:
+                if verb == "drag":
+                    self._queue_pointer(ref, args["x2"], args["y2"], verb, confirmed=verified)
+                elif "x" in args and "y" in args:
+                    self._queue_pointer(ref, args["x"], args["y"], verb, confirmed=verified)
+                elif verb == "stroke" and args["points"]:
+                    self._queue_pointer(ref, *args["points"][-1], verb)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            ok, err = False, str(exc)
+        if not ok:
+            try:
+                self.executor.release_mouse()
+            except RuntimeError as exc:
+                err = f"partial_action: mouse release failed ({exc})"
+            if err and "Windows UIPI" in err:
+                self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
+        return {
+            "cmd_id": item.get("cmd_id", ""), "ok": ok, "error": err,
+            "exec_ms": round((time.perf_counter() - started) * 1000.0, 1), "at": time.time(),
+            "frame_seq": ref.seq if ref else item.get("frame_seq"),
+            "pointer_verified": bool(ok and verified),
+            **({"needs_user_confirmation": True} if needs_confirmation else {}),
+            **({"app_stage": app_stage} if app_stage else {}),
+            **({"app_choices": list(app_choices)} if app_choices else {}),
+        }
+
     async def _network_main(self) -> None:
         import websockets
 
@@ -1274,7 +1507,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "bound_frame", "local_ocr"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1292,7 +1525,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
                     self.out_queue = out_queue
 
-                    frames = _FramePublisher(ws, t0)
+                    frames = _FramePublisher(ws, t0, ui_thread_id=getattr(self, "_ui_thread_id", None))
 
                     async def sender_loop() -> None:
                         while not self.stop_flag.is_set():
@@ -1306,10 +1539,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         prev_gray: np.ndarray | None = None
                         last_emit = 0.0
                         while not self.stop_flag.is_set():
-                            # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
-                            # so manual text tasks have an initial screen reference, then suspend passive capture
-                            # until Live is resumed (on-demand `media.frame.request` remains active!).
-                            if not self.live_on and frames.latest is not None:
+                            # Manual tasks pull a fresh frame on demand. Even the
+                            # first idle screen is unnecessary while Live is paused.
+                            if not self.live_on:
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -1320,24 +1552,24 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         pass
                                 continue
                             await asyncio.sleep(0.24)
+                            if not self.live_on:
+                                continue
                             try:
-                                frame = await asyncio.to_thread(
-                                    capture_windows_screen,
-                                    max_edge=self.max_edge,
-                                    jpeg_quality=self.jpeg_quality,
-                                    seq=0,  # Assigned by the publisher if the frame is sent.
-                                )
+                                frame = await frames.capture(self.max_edge, self.jpeg_quality)
                             except Exception:
                                 continue
                             with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
                                 gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16)
                             now = time.monotonic()
-                            if not self.live_on:
-                                ratio = 0.0
-                            else:
-                                ratio = _compute_masked_screen_diff(prev_gray, gray)
-                                if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
-                                    continue
+                            if not self.live_on:  # paused during capture
+                                continue
+                            ratio = _compute_masked_screen_diff(prev_gray, gray)
+                            last = frames.latest
+                            same_target = last and (last.capture_bounds, last.capture_hwnd) == (
+                                frame.capture_bounds, frame.capture_hwnd,
+                            )
+                            if same_target and prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
+                                continue
                             prev_gray = gray
                             last_emit = now
                             await frames.publish(
@@ -1446,6 +1678,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif etype == "computer.label.updated":
                                 label = str(d.get("label") or ("Listening" if self.live_on else "Paused"))
                                 lbl = d.get("detail") or label
+                                if label.lower() in ("idle", "listening", "paused"):
+                                    # The task may have ended between mouse_down and mouse_up.
+                                    frames.observation = None
+                                    self.executor.release_mouse()
                                 if not self.live_on and str(lbl).lower() in ("idle", "listening"):
                                     lbl = "Paused"
                                 self.ui_queue.put(("status", (label, str(lbl))))
@@ -1457,18 +1693,31 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 if t_txt:
                                     self.ui_queue.put(("say", f"🎙 {t_txt}"))
                             elif etype == "ink.draw":
+                                if d.get("shape") not in ("clear", "caption"):
+                                    try:
+                                        ref = frames.reference(d)
+                                    except ValueError:
+                                        continue
+                                    if ref and ref.capture_bounds:
+                                        self.ui_queue.put(("overlay_bounds", ref.capture_bounds))
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
-                                self.ui_queue.put(("say", d.get("text", "")))
+                                self.ui_queue.put(("clarification" if d.get("clarification") is True else "say",
+                                                   d.get("text", "")))
                             elif etype == "task.updated":
                                 self.ui_queue.put(("task", d))
                             elif etype == "cursor.move":
-                                nx_val = d.get("nx")
-                                ny_val = d.get("ny")
-                                if isinstance(nx_val, (int, float)) and isinstance(ny_val, (int, float)):
-                                    cx = int(float(nx_val) * self.screen_w)
-                                    cy = int(float(ny_val) * self.screen_h)
-                                    self.ui_queue.put(("cursor", (cx, cy, str(d.get("verb") or "move"))))
+                                try:
+                                    ref = frames.reference(d)
+                                    if ref:
+                                        if "x" in d and "y" in d:
+                                            x, y = float(d["x"]), float(d["y"])
+                                        else:
+                                            x = float(d["nx"]) * (ref.width - 1)
+                                            y = float(d["ny"]) * (ref.height - 1)
+                                        self._queue_pointer(ref, x, y, str(d.get("verb") or "move"))
+                                except (ValueError, TypeError, KeyError):
+                                    continue
                             elif etype == "error":
                                 err_msg = str(d.get("message") or "").strip()
                                 if err_msg:
@@ -1476,13 +1725,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif etype == "media.frame.request":
                                 req_id = d.get("request_id", "")
                                 try:
-                                    fresh = await asyncio.to_thread(
-                                        capture_windows_screen,
-                                        max_edge=self.max_edge,
-                                        jpeg_quality=self.jpeg_quality,
-                                        seq=0,
-                                    )
-                                    await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
+                                    await frames.capture_requested(d, self.max_edge, self.jpeg_quality)
                                 except Exception:
                                     await ws.send(json.dumps({
                                         "type": "media.frame.result",
@@ -1491,38 +1734,21 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif etype == "computer.commands":
                                 results = []
                                 for item in d.get("cmds") or []:
-                                    cid = item.get("cmd_id", "")
-                                    line = str(item.get("line", ""))
-                                    # Wire lines from SkydiveAppSession are translated into frame pixels
-                                    wire_norm = line.strip()
-                                    if wire_norm.startswith("double "):
-                                        wire_norm = "double_click " + wire_norm[7:]
-                                    elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
-                                        wire_norm = "right_click " + wire_norm[6:-6].strip()
-                                    parsed = parse_action_line(wire_norm)
-                                    ok, err = True, None
-                                    t_exec0 = time.perf_counter()
-                                    if parsed is not None:
-                                        tgt = item.get("target")
-                                        f_ref = frames.latest
-                                        if tgt and f_ref and f_ref.width > 0:
-                                            rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
-                                            ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
-                                            self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
-                                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
-                                                self.ui_queue.put(("ripple", (rx, ry)))
-                                        res = await self.executor.execute(parsed, frames.latest)
-                                        ok, err = res.ok, res.error
-                                        if not ok and err and "Windows UIPI" in str(err):
-                                            self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
-                                    exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
-                                    results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
+                                    if results and not results[-1]["ok"]:
+                                        results.append({
+                                            "cmd_id": item.get("cmd_id"), "frame_seq": item.get("frame_seq"),
+                                            "ok": False, "error": "cancelled: previous action failed",
+                                        })
+                                    else:
+                                        results.append(await self._execute_with_progress(item, frames, ws))
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
                         self.out_queue = None
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
+                        if getattr(self, "executor", None):
+                            self.executor.release_mouse()
             except Exception:
                 pass
             finally:
@@ -1532,6 +1758,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
+        from skydive_agent.actions.windows_apps import prepare_windows_apps
+        prepare_windows_apps()
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self.root.after(40, self._ui_tick)

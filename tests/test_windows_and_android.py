@@ -658,7 +658,18 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
     # 2. Test every WindowsExecutor action & balance of down/up input events
     started_files: list[str] = []
     monkeypatch.setattr("os.startfile", lambda p: started_files.append(str(p)), raising=False)
+    # Do not dispatch through ShellExecuteEx or the user's real Start menu.
+    from skydive_agent.actions import windows_apps as apps
 
+    monkeypatch.setattr(apps, "_index", lambda **_: apps.AppIndex())
+    monkeypatch.setattr(apps, "_registered_exe", lambda _: None)
+
+    def record_launch(path, *, cwd, arguments):
+        assert not arguments and not cwd
+        started_files.append(path)
+        return 0
+
+    monkeypatch.setattr(apps, "launch_executable", record_launch)
     ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel")
     ref_frame = ScreenFrame(jpeg_bytes=shot.jpeg_bytes, width=320, height=180, seq=3)
 
@@ -911,21 +922,34 @@ class _RecordingTk:
 
 
 class _WinClientScriptedLLM:
-    def __init__(self) -> None:
+    def __init__(self, screen: _FakeWin32Env) -> None:
+        self.screen = screen
+        self.observations: list[str] = []
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms = 2.0
         self.calls = 0
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.calls += 1
+        images = [
+            part["image_url"]["url"] for m in messages if isinstance(m["content"], list)
+            for part in m["content"] if part.get("type") == "image_url"
+        ]
+        assert len(images) == 1
+        self.observations.append(images[0])
+        # A new visual state must be seen after each foreground-changing input.
+        ctypes.memset(self.screen.dib_buf, 40 * self.calls, ctypes.sizeof(self.screen.dib_buf))
         if self.calls == 1:
             yield (
                 "pen 80 60 240 140 color=coral width=6 ttl=2000\n"
                 'label 250 145 "Win11 Verified" color=mint ttl=2000\n'
                 "double_click 160 90\n"
-                "right_click 100 70\n"
-                'type "double check 中文"\n'
+                'type "unverified suffix must be ignored"\n'
             )
+        elif self.calls == 2:
+            yield "right_click 100 70\n"
+        elif self.calls == 3:
+            yield 'type "double check 中文"\n'
         else:
             yield 'say "Windows 全链路验证通过"\ndone "verified"\n'
 
@@ -977,7 +1001,7 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
     cfg.agent.post_action_settle_ms = 0
     cfg.agent.watch_max_edge = 1600
     cfg.agent.jpeg_quality = 82
-    llm = _WinClientScriptedLLM()
+    llm = _WinClientScriptedLLM(fake_win)
     rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), history=HistoryStore(tmp_path, session_id="win-live"))
     app = create_app(runtime=rt)
 
@@ -1028,18 +1052,19 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client.entry.insert(0, "执行Windows全链路测试")
         win_client._on_submit_text()
 
-        # Pump UI ticks until task completes (`llm.calls >= 2` and status returns to LISTENING)
+        # Pump UI ticks until task completes (`llm.calls >= 4` and status returns to LISTENING)
         saw_working_stop_btn = False
         t_done = time.monotonic() + 6.0
         while time.monotonic() < t_done:
             win_client._ui_tick()
             if win_client.stop_btn.packed:
                 saw_working_stop_btn = True
-            if llm.calls >= 2 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
+            if llm.calls >= 4 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
                 break
             time.sleep(0.04)
 
-        assert llm.calls == 2, "Expected Step 1 actions + fresh_frame confirmation + Step 2 done"
+        assert llm.calls == 4, "Expected three individually confirmed inputs and final screen check"
+        assert len(set(llm.observations)) == 4
         assert saw_working_stop_btn or not win_client.stop_btn.packed
 
         # 3. Verify `type "double check 中文"` was NOT corrupted by `"double "` replacement!
