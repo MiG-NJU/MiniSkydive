@@ -39,6 +39,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
+from .workflow_cache import WorkflowCache, default_workflow_cache_path, is_replayable_goal
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -50,6 +51,8 @@ _PARALLEL_BATCH_VERBS = frozenset({
     "move", "click", "double_click", "right_click", "triple_click", "scroll",
     "drag", "mouse_down", "mouse_up", "type", "press", "hotkey",
 })
+# Actions that may be recorded into a replayable workflow (deterministic pointer/keyboard steps).
+_REPLAYABLE_VERBS = _PARALLEL_BATCH_VERBS | frozenset({"wait", "open_app", "open_url"})
 _FAST_OUTPUT = (
     "Emit a SHORT BURST of consecutive command lines whenever the next steps are certain from the current "
     "screenshot (e.g. click a visible cell -> type value -> press return -> click next cell ...); otherwise "
@@ -99,6 +102,23 @@ class SkyDiveRuntime:
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
+        # Local algorithmic acceleration: persistent workflow replay cache (zero-LLM repeats).
+        self._workflow_cache: WorkflowCache | None = None
+        if self.cfg.agent.workflow_cache_enabled:
+            try:
+                cache_path = (
+                    self.cfg.agent.workflow_cache_path
+                    or str(default_workflow_cache_path(self.history.runs_root))
+                )
+                self._workflow_cache = WorkflowCache(
+                    cache_path,
+                    goal_similarity=self.cfg.agent.workflow_cache_goal_similarity,
+                    start_min_similarity=self.cfg.agent.workflow_cache_start_similarity,
+                    final_min_similarity=self.cfg.agent.workflow_cache_final_similarity,
+                )
+            except Exception as exc:
+                print(f"[REPLAY] workflow cache disabled: {exc}", flush=True)
+                self._workflow_cache = None
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
@@ -911,6 +931,115 @@ class SkyDiveRuntime:
         except Exception:
             return 1.0
 
+    # ------------------------------------------------------------ local replay
+    async def _try_replay_workflow(
+        self, goal: str, start_frame: ScreenFrame, *, source: str
+    ) -> dict[str, Any] | None:
+        """Zero-LLM fast path: replay a recorded workflow when goal + screen state match.
+
+        Returns a completed result dict on success, or None to fall back to the model
+        loop (the entry is invalidated if the replayed actions fail or the final screen
+        does not match the recorded final screen).
+        """
+        cache = self._workflow_cache
+        if cache is None or start_frame is None or not is_replayable_goal(goal):
+            return None
+        try:
+            entry = cache.lookup(goal, start_frame.jpeg_bytes)
+        except Exception as exc:
+            print(f"[REPLAY] lookup failed: {exc}", flush=True)
+            return None
+        if entry is None:
+            return None
+
+        t0 = time.perf_counter()
+        actions = entry.get("actions") or []
+        results: list[ActionResult] = []
+        ok = True
+        for idx, act in enumerate(actions, start=1):
+            if self._cancel_event.is_set():
+                ok = False
+                break
+            args = dict(act.get("args") or {})
+            if not self.cursor_arbiter.enabled:
+                args.pop("cursor_id", None)
+            if str(act.get("verb", "")).lower() == "wait":
+                args["ms"] = max(50, min(int(args.get("ms", 400) or 400), 600))
+            cmd = ActionCommand(
+                verb=str(act.get("verb", "")).strip().lower(),
+                args=args,
+                raw=str(act.get("raw") or act.get("verb") or ""),
+            )
+            await self._emit("action.emit", step=idx, raw=cmd.raw, verb=cmd.verb, args=cmd.args, replay=True)
+            res = await self.executor.execute(cmd, self._latest_frame)
+            results.append(res)
+            await self._emit("action.result", step=idx, **res.to_dict(), replay=True)
+            if not res.ok or res.error:
+                ok = False
+                break
+        if not ok:
+            cache.invalidate(entry.get("id"))
+            print(f"[REPLAY] miss (action failed) goal={goal!r} -> falling back to model", flush=True)
+            return None
+
+        # Same settle + fresh-frame confirmation the fast loop uses, then fingerprint-verify.
+        settle_ms = int(self.cfg.agent.post_action_settle_ms or 0)
+        if settle_ms > 0 and not self.cfg.agent.dry_run:
+            await asyncio.sleep(settle_ms / 1000.0)
+        post_frame, _fresh = await self._capture_post_action_frame("after_replay", fresh_after=time.time())
+        final_jpeg = post_frame.jpeg_bytes if post_frame is not None else None
+        final_sim = cache.frame_similarity(entry.get("final_thumb"), final_jpeg)
+        if final_sim < cache.final_min_similarity:
+            cache.invalidate(entry.get("id"))
+            print(
+                f"[REPLAY] miss (final screen sim={final_sim:.3f} < {cache.final_min_similarity}) "
+                f"goal={goal!r} -> falling back to model",
+                flush=True,
+            )
+            return None
+
+        cache.mark_hit(entry.get("id"))
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[REPLAY] HIT goal={goal!r} actions={len(results)} "
+            f"start_sim={float(entry.get('start_similarity', 0.0)):.3f} final_sim={final_sim:.3f} "
+            f"wall={round(wall_ms)}ms llm_calls=0",
+            flush=True,
+        )
+        raw_text = "\n".join(str(a.get("raw") or a.get("verb") or "") for a in actions)
+        # Keep rolling memory consistent so subsequent model turns know this happened.
+        try:
+            self.memory.append_user(
+                f"[{format_ts(time.time())}] {goal}", frame=start_frame, tag="replay_task"
+            )
+            self.memory.append_assistant(raw_text + "\n# replayed locally", tag="replay_actions")
+        except Exception:
+            pass
+        self.history.log_actions(1, raw_text, results, ttft_ms=0.0)
+        step_doc = {
+            "step": 1,
+            "fast_ttft_ms": 0.0,
+            "fast_usage": {},
+            "actions": [r.to_dict() for r in results],
+            "reflection": None,
+            "replayed": True,
+        }
+        self._last_reflection = ReflectionDecision(
+            task_completed=True, should_continue=False, next_action_plan=""
+        )
+        await self._emit("task.completed", status="completed", goal=goal, total_steps=1, replayed=True)
+        return {
+            "status": "completed",
+            "goal": goal,
+            "total_steps": 1,
+            "history_file": str(self.history.history_path),
+            "steps": [step_doc],
+            "last_reflection": self._last_reflection.model_dump(),
+            "context": self.memory.stats(),
+            "replayed": True,
+            "replay_ms": round(wall_ms, 1),
+        }
+
     # ------------------------------------------------------------ core loop
     async def _run_goal(
         self,
@@ -986,10 +1115,28 @@ class SkyDiveRuntime:
         else:
             initial_frame = self._latest_frame
 
+        # ---- Local algorithmic acceleration: workflow replay (zero model calls) ----
+        if (
+            self._workflow_cache is not None
+            and initial_frame is not None
+            and not proactive_watch
+            and not early_partial
+            and not instant_clear
+        ):
+            replayed = await self._try_replay_workflow(goal, initial_frame, source=source)
+            if replayed is not None:
+                return replayed
+            # A failed replay may already have executed some actions; continue from the real screen.
+            if self._latest_frame is not None and (time.time() - float(self._latest_frame.ts)) < 5.0:
+                initial_frame = self._latest_frame
+
         step = 0
         burst_steps = 0
         all_steps: list[dict[str, Any]] = []
         burst_action_results: list[ActionResult] = []
+        post_frame: ScreenFrame | None = None
+        task_start_frame: ScreenFrame | None = initial_frame
+        task_gui_actions: list[dict[str, Any]] = []
         any_gui_executed_in_task = False
         any_overlay_executed_in_task = False
         active_plan = ""
@@ -1471,10 +1618,16 @@ class SkyDiveRuntime:
                         )
                 if step_results and (had_gui_action or self.cfg.agent.fast_timing_log):
                     act_ms = sum(float(r.elapsed_ms or 0.0) for r in step_results)
+                    cache_note = ""
+                    if fast_usage:
+                        hit_tok = fast_usage.get("prompt_cache_hit_tokens")
+                        prompt_tok = fast_usage.get("prompt_tokens")
+                        if hit_tok is not None and prompt_tok:
+                            cache_note = f" prompt_cache={hit_tok}/{prompt_tok}"
                     print(
                         f"[SPEED] step={step} ttft={0.0 if ttft_ms is None else round(ttft_ms)}ms "
                         f"actions={len(step_results)} act_total={round(act_ms)}ms "
-                        f"step_wall={round((time.perf_counter() - t_step_start) * 1000)}ms",
+                        f"step_wall={round((time.perf_counter() - t_step_start) * 1000)}ms{cache_note}",
                         flush=True,
                     )
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
@@ -1491,6 +1644,14 @@ class SkyDiveRuntime:
                         coord_space=self.cfg.agent.coord_space,
                     )
                 burst_action_results.extend(step_results)
+                for _res_item in step_results:
+                    _v = _res_item.command.verb.lower()
+                    if _res_item.ok and not _res_item.error and _v in _REPLAYABLE_VERBS:
+                        task_gui_actions.append({
+                            "verb": _v,
+                            "args": {k: val for k, val in _res_item.command.args.items() if k != "task_id"},
+                            "raw": _res_item.command.raw,
+                        })
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
@@ -1910,6 +2071,35 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                 self._schedule_background_prefill()
+
+            # Record the successful workflow for local zero-LLM replay on repeat requests.
+            if (
+                final_status == "completed"
+                and self._workflow_cache is not None
+                and task_gui_actions
+                and task_start_frame is not None
+                and not proactive_watch
+                and not early_partial
+                and not instant_clear
+            ):
+                final_jpeg = (
+                    post_frame.jpeg_bytes
+                    if post_frame is not None
+                    else (self._latest_frame.jpeg_bytes if self._latest_frame is not None else None)
+                )
+                if final_jpeg:
+                    try:
+                        stored = self._workflow_cache.record(
+                            goal, task_gui_actions, task_start_frame.jpeg_bytes, final_jpeg
+                        )
+                        if stored is not None:
+                            print(
+                                f"[REPLAY] recorded goal={goal!r} actions={len(stored['actions'])} "
+                                f"entries={len(self._workflow_cache.entries())}",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(f"[REPLAY] record failed: {exc}", flush=True)
 
             result = {
                 "status": final_status,

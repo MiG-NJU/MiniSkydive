@@ -157,6 +157,13 @@ class AgentConfig:
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always" | "fast" (also skip slow verify after a clean `done` seen on a fresh post-action screenshot)
     fast_timing_log: bool = True  # print `[SPEED] step=... ttft=...` latency breakdown per fast turn
+    # Local algorithmic acceleration: replay recorded workflows for repeated instructions on
+    # the same screen state (zero model round-trips). See agent/workflow_cache.py.
+    workflow_cache_enabled: bool = True
+    workflow_cache_path: str = ""  # empty -> <runs_dir>/../workflow_cache.json
+    workflow_cache_goal_similarity: float = 0.92
+    workflow_cache_start_similarity: float = 0.93
+    workflow_cache_final_similarity: float = 0.88
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")

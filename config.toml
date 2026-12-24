@@ -71,6 +71,12 @@ cursor_count = 4
 cursor_scheduler = "round_robin"  # priority | round_robin | lock
 post_action_settle_ms = 100
 fast_timing_log = true
+# Local workflow replay: repeated instructions on the same screen state replay the
+# recorded action chain locally with zero model calls (verified by screen fingerprint).
+workflow_cache_enabled = true
+workflow_cache_goal_similarity = 0.92
+workflow_cache_start_similarity = 0.93
+workflow_cache_final_similarity = 0.88
 post_action_fresh_timeout_ms = 400
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)

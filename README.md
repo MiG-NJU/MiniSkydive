@@ -261,6 +261,17 @@ Measured on the official DeepSeek API (`deepseek-flash`), fast-action first-toke
 - **`reflect_mode = "fast"`**: skips the slow verifier only when the fast model already saw the fresh post-action screenshot and closed the task cleanly with `done` in a confirmation turn (no errors, loops, or escalations). `always` / `smart` remain available.
 - **Trimmed input path**: shorter settle delay, faster key/click event gaps, clipboard-paste path for CJK text, and a `[SPEED]` log line per fast turn (`ttft`, action time, wall time) for profiling.
 
+## Local Algorithmic Speedups
+
+Model latency is fixed, so MiniSkydive also cuts *how many* model round-trips a task needs using local algorithms only:
+
+- **Workflow replay cache** (`agent/workflow_cache.py`, zero model calls): every task that completes cleanly is stored as a compact workflow — normalized goal text, tiny grayscale fingerprints (32×18, menu-bar/HUD masked) of the starting and finishing screens, and the exact ordered pointer/keyboard action chain. When the user repeats the same instruction on a visually identical screen, the chain is replayed locally in milliseconds; the final screen is then fingerprint-verified against the recorded final screen before the task is reported complete. On any mismatch the entry is invalidated on the spot and the normal model loop takes over from the real screen state. Destructive / irreversible goals (delete, pay, submit, close, …) are never cached or replayed. Cache lives in `<runs_dir>/workflow_cache.json` (LRU, up to 64 workflows) and logs `[REPLAY] HIT … llm_calls=0` / `[REPLAY] recorded …`.
+- **State-aware initial frame reuse**: when a fresh screenshot is visually unchanged (diff < 1.5%), the previous frame is reused instead of re-uploading a new JPEG — keeping prefix-cache hits high.
+- **Streaming action execution**: actions run while the model is still generating its burst (line-by-line parser → executor queue), so pointer movement overlaps generation.
+- **Speculative early action**: safe prep actions (`open_app` / `open_url` / overlay clear) can start from a partial speech transcript before the utterance finishes.
+- **Prompt-cache visibility**: `[SPEED]` lines now include `prompt_cache=<hit>/<prompt>` from the provider's usage report so cache-hit rates can be profiled.
+- **Config knobs** (`[agent]`): `workflow_cache_enabled`, `workflow_cache_goal_similarity` (0.92), `workflow_cache_start_similarity` (0.93), `workflow_cache_final_similarity` (0.88).
+
 ## Multi-Cursor Collaboration
 
 macOS exposes a single system pointer, so MiniSkydive emulates **up to 8 independent virtual cursors (M1–M8)** on top of one physical pointer:
