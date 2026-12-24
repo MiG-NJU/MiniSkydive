@@ -73,7 +73,7 @@ def _parse_wait_ms(raw: str) -> int:
     elif s.endswith("s"):
         s = s[:-1].strip()
         scale = 1000.0
-    return max(0, min(10_000, int(round(float(s) * scale))))
+    return int(round(float(s) * scale))
 
 
 def _clean_line(raw: str) -> str:
@@ -299,6 +299,9 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     if not tokens:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
+    if verb == "wait" and rest and rest[0].strip().strip("(),[]").lower().endswith(("ms", "s")):
+        # Normalize unit-suffixed durations before the existing numeric clamp line runs.
+        rest = [str(_parse_wait_ms(rest[0])), *rest[1:]]
     try:
         if verb in ("move", "click", "double_click", "right_click"):
             nums = _coord_tokens(rest)
@@ -384,7 +387,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": _parse_wait_ms(rest[0])}, raw=line)
+            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb == "noop":
             return ActionCommand(verb="noop", args={}, raw=line)
         if verb in ("escalate", "plan"):
