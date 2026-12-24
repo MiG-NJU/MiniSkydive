@@ -53,6 +53,29 @@ def _parse_xy(raw_x: str, raw_y: str) -> tuple[int, int]:
     return max(0, min(10_000, int(round(fx)))), max(0, min(10_000, int(round(fy))))
 
 
+def _coord_tokens(rest: list[str]) -> list[str]:
+    """Flatten shlex tokens into coordinate pieces, tolerating `100,200`, `(100, 200)`, `100;200`."""
+    out: list[str] = []
+    for tok in rest:
+        for piece in re.split(r"[,;]+", tok):
+            p = piece.strip().strip("()[]")
+            if p:
+                out.append(p)
+    return out
+
+
+def _parse_wait_ms(raw: str) -> int:
+    """Parse `wait` durations with optional unit suffix (`500`, `500ms`, `1s`, `1.5s`)."""
+    s = raw.strip().strip("(),[]").lower()
+    scale = 1.0
+    if s.endswith("ms"):
+        s = s[:-2].strip()
+    elif s.endswith("s"):
+        s = s[:-1].strip()
+        scale = 1000.0
+    return max(0, min(10_000, int(round(float(s) * scale))))
+
+
 def _clean_line(raw: str) -> str:
     s = raw.strip()
     if "<｜DSML｜" in s or "<|DSML|" in s:
@@ -227,9 +250,18 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     if line.startswith("{") and line.endswith("}"):
         try:
             obj = json.loads(line)
-            if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
-                verb = obj["verb"].strip().lower()
-                return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
+            verb_val = obj.get("verb") if isinstance(obj, dict) else None
+            if not isinstance(verb_val, str) and isinstance(obj, dict):
+                verb_val = obj.get("action") if isinstance(obj.get("action"), str) else None
+            if isinstance(verb_val, str):
+                verb = verb_val.strip().lower()
+                args = {k: v for k, v in obj.items() if k not in ("verb", "action")}
+                # Tolerate OpenAI-style nested payloads: {"verb": "click", "args": {"x": 1, "y": 2}}
+                for nested_key in ("args", "arguments", "parameters"):
+                    nested = args.pop(nested_key, None)
+                    if isinstance(nested, dict):
+                        args = {**nested, **args}
+                return ActionCommand(verb=verb, args=args, raw=line)
         except json.JSONDecodeError:
             pass
 
@@ -268,20 +300,30 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
-        if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            args = {"x": x, "y": y}
-            if verb == "click" and len(rest) >= 3:
-                args["button"] = rest[2].lower()
-            return ActionCommand(verb=verb, args=args, raw=line)
-        if verb == "drag" and len(rest) >= 4:
-            x1, y1 = _parse_xy(rest[0], rest[1])
-            x2, y2 = _parse_xy(rest[2], rest[3])
-            return ActionCommand(
-                verb="drag",
-                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                raw=line,
-            )
+        if verb in ("move", "click", "double_click", "right_click"):
+            nums = _coord_tokens(rest)
+            if len(nums) >= 2:
+                x, y = _parse_xy(nums[0], nums[1])
+                args = {"x": x, "y": y}
+                if verb == "click":
+                    for extra in (*rest[2:], *nums[2:]):
+                        tok = extra.strip().lower()
+                        if tok.startswith("button="):
+                            tok = tok.split("=", 1)[1].strip()
+                        if tok in ("left", "right", "middle"):
+                            args["button"] = tok
+                            break
+                return ActionCommand(verb=verb, args=args, raw=line)
+        if verb == "drag":
+            nums = _coord_tokens(rest)
+            if len(nums) >= 4:
+                x1, y1 = _parse_xy(nums[0], nums[1])
+                x2, y2 = _parse_xy(nums[2], nums[3])
+                return ActionCommand(
+                    verb="drag",
+                    args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                    raw=line,
+                )
         if verb in ("stroke", "polyline", "path", "draw_path") and len(rest) >= 2:
             # Support `stroke x1 y1 x2 y2 ...` AND `stroke (x1,y1) (x2,y2) ...`
             nums: list[str] = []
@@ -317,26 +359,32 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                     args={"cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle": angle, "segments": segs},
                     raw=line,
                 )
-        if verb in ("mouse_down", "mouse_up") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
-        if verb == "scroll" and len(rest) >= 4:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(
-                verb="scroll",
-                args={
-                    "x": x,
-                    "y": y,
-                    "dx": int(round(float(rest[2].strip("(),[]")))),
-                    "dy": int(round(float(rest[3].strip("(),[]")))),
-                },
-                raw=line,
-            )
+        if verb in ("mouse_down", "mouse_up"):
+            nums = _coord_tokens(rest)
+            if len(nums) >= 2:
+                x, y = _parse_xy(nums[0], nums[1])
+                return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
+        if verb == "scroll":
+            nums = _coord_tokens(rest)
+            if len(nums) >= 3:
+                x, y = _parse_xy(nums[0], nums[1])
+                # Accept both `scroll X Y DX DY` and the common 3-arg shorthand `scroll X Y DY`.
+                dx, dy = (nums[2], nums[3]) if len(nums) >= 4 else ("0", nums[2])
+                return ActionCommand(
+                    verb="scroll",
+                    args={
+                        "x": x,
+                        "y": y,
+                        "dx": int(round(float(dx))),
+                        "dy": int(round(float(dy))),
+                    },
+                    raw=line,
+                )
         if verb in ("press", "hotkey") and len(rest) >= 1:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
+            return ActionCommand(verb="wait", args={"ms": _parse_wait_ms(rest[0])}, raw=line)
         if verb == "noop":
             return ActionCommand(verb="noop", args={}, raw=line)
         if verb in ("escalate", "plan"):
