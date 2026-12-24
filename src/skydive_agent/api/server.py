@@ -31,7 +31,7 @@ from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
-from ..context.history_store import HistoryStore
+from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -80,7 +80,11 @@ class SessionManager:
                 llm=session_llm,
                 asr=self.base.asr,
                 executor=self.base.executor if self.base._custom_executor else None,
-                history=HistoryStore(cfg.context.runs_dir, session_id=sid),
+                history=HistoryStore(
+                    cfg.context.runs_dir,
+                    session_id=sid,
+                    frame_retention=frame_retention_from_config(cfg.context),
+                ),
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt
