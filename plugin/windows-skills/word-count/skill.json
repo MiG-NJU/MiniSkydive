@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "id": "word-count",
+  "name": "中英字数统计",
+  "prefixes": ["统计字数", "/count"],
+  "command": "server.py",
+  "tool": "count",
+  "arguments": {"text": "$input"}
+}

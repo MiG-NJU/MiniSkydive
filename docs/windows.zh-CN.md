@@ -1,8 +1,14 @@
 # MiniSkydive Windows 10/11 (x64) 使用指南
 
-## Windows v0.3.2
+## Windows v0.3.3
 
 从 [本仓库的最新正式版](https://github.com/luckily268/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
+
+### MCP 技能
+
+右键打开 **设置 → 技能**，选择可信技能并确认启用。可先试「统计字数 Hello 世界」。要翻译英文段落，请在主屏幕完整显示目标文字，启用「英文段落框选翻译」，说「框选翻译第二段」。本机 OCR 识别文字后，候选段落和请求会发送给配置的模型，可能产生费用。
+
+第三方技能以当前用户权限运行，没有沙箱隔离。点击「示例」查看[技能开发说明](../plugin/windows-skills/README.md)，新增技能后点击「刷新」。文件变更后请重新确认。
 
 ### 语音唤醒
 

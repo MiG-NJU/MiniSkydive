@@ -234,6 +234,7 @@ class Companion:
         self.checking = False
         self.update_status, self.new_version = "", None
         self.page = "模型"
+        self.skills, self.skill_errors, self.skill_page = [], [], 0
         self.tip, self.saving = "", False
         self.show_reply = False
         self.hide_timer = None
@@ -809,6 +810,9 @@ class Companion:
         self.tip = ""
         if key == "page":
             self.page = value
+            if value == "技能":
+                self.reload_skills()
+                return
         elif key == "sound":
             self.chat.sound = value == "1"
         else:
@@ -888,8 +892,93 @@ class Companion:
         return (self.vars["asr_mode"].get() == "local"
                 and self.vars["dialect"].get() not in ("openai_realtime", "gemini_live"))
 
+    def reload_skills(self):
+        from skydive_agent.windows_skills import discover
+        self.skills, self.skill_errors = discover()
+        self.skill_page = min(self.skill_page, max(0, (len(self.skills) - 1) // 3))
+        self.draw()
+
+    def open_skills(self, examples=False):
+        import os
+        from skydive_agent.windows_skills import bundled, home
+        try:
+            folder = bundled() if examples else home() / "skills"
+            if not examples:
+                folder.mkdir(exist_ok=True, parents=True)
+            os.startfile(folder)
+        except OSError:
+            self.tip = "无法打开技能目录"
+            self.draw()
+
+    def toggle_skill(self, skill):
+        from tkinter import messagebox
+        from skydive_agent.windows_skills import toggle
+        spec = skill.manifest
+        if not skill.enabled:
+            inputs = []
+            if "$input" in spec.arguments.values():
+                inputs.append("指令文本")
+            if spec.screen:
+                inputs.append("主屏幕截图")
+            notice = "、".join(inputs) or "固定参数"
+            extra = "会将候选段落和请求发送给已配置的模型，可能产生费用。\n" if spec.output == "translate" else ""
+            if not messagebox.askyesno(
+                "启用本地 MCP 技能", f"{spec.name} · {spec.tool}\n{skill.folder / spec.command}\n"
+                f"触发词：{'、'.join(spec.prefixes)}\n传入：{notice}\n{extra}\n"
+                "技能是以当前用户权限运行的本地程序，可自行读写文件和联网。请仅启用已审查且可信的代码。",
+                parent=self.root, default="no",
+            ):
+                return
+        try:
+            toggle(skill)
+            self.tip = "已停用" if skill.enabled else "已启用，可在对话中使用"
+        except OSError:
+            self.tip = "未能保存技能状态"
+        self.reload_skills()
+
+    def draw_skills(self):
+        def move(delta):
+            self.skill_page += delta
+            self.draw()
+
+        first = 3 * self.skill_page
+        self.text(19, 158, "MCP 技能", WHITE, 14, True)
+        self.button(112, 144, 64, 28, "示例", lambda: self.open_skills(True), LILAC)
+        self.button(183, 144, 102, 28, "技能目录", self.open_skills, LILAC)
+        self.button(292, 144, 58, 28, "刷新", self.reload_skills, AQUA)
+        for index, item in enumerate(self.skills[first:first + 3]):
+            y = 182 + 57 * index
+            spec = item.manifest
+            self.box(18, y, 332, 51, CARD, 10)
+            self.text(29, y + 15, spec.name, WHITE, 13, True, limit=226)
+            mode = "截图 + 模型" if spec.output == "translate" and spec.screen else (
+                "含截图" if spec.screen else "文本")
+            self.text(29, y + 35, f"{spec.prefixes[0]}  ·  {mode}", MUTED, 12, limit=223)
+            self.button(264, y + 11, 77, 29, "停用" if item.enabled else "启用",
+                        lambda s=item: self.toggle_skill(s), BG, LILAC if item.enabled else AQUA)
+        if self.skill_errors:
+            self.text(19, 367, "清单无效 · " + self.skill_errors[0], RED, 12, limit=214)
+        else:
+            self.text(19, 367, f"共 {len(self.skills)} 项 · 点启用前核对来源", MUTED, 12)
+        if first:
+            self.button(240, 353, 51, 28, "上页", lambda: move(-1))
+        if first + 3 < len(self.skills):
+            self.button(299, 353, 51, 28, "下页", lambda: move(1))
+        self.text(19, 399, self.tip or "按触发词调用，开关即时生效", MUTED, 12, limit=324)
+
     def draw_settings(self):
-        self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
+        if self.preview:
+            self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
+        else:
+            x = 18
+            for name, width in (("模型", 56), ("语音与控制", 92), ("画面", 56), ("技能", 56), ("通用", 56)):
+                active = self.page == name
+                self.button(x, 105, width, 30, name, lambda n=name: self.choose("page", n),
+                            AQUA if active else MUTED, "#203F49" if active else CARD)
+                x += width + 4
+        if self.page == "技能":
+            self.draw_skills()
+            return
 
         def field(y, label, key):
             self.text(20, y, label, MUTED, 12)

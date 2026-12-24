@@ -575,6 +575,8 @@ class SkydiveAppSession:
         self._ptt_audio = bytearray()
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
+        self._speech_cancel_gen = 0
+        self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self.wake_standby = False
         self._wake_lock = asyncio.Lock()
         self._asr_in_flight: int = 0
@@ -918,6 +920,11 @@ class SkydiveAppSession:
                     self._tasks[tid] = rec
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
+            elif ev.type == "skill.result":
+                await self.emit("say", text=ev.data["text"])
+                self.append_task_note(ev.data["text"])
+                for note in ev.data["notes"]:
+                    await self.emit("ink.draw", shape="annotation", params=note, ttl_ms=20000)
             elif ev.type == "action.emit":
                 verb = str(ev.data.get("verb") or "").lower()
                 print(f"[FAST step={ev.data.get('step')}] {ev.data.get('raw')}", flush=True)
@@ -1006,11 +1013,22 @@ class SkydiveAppSession:
         except Exception:
             pass
 
+    def _match_skill(self, text, *, partial=False):
+        if ("windows_skills_v1" not in self.client_capabilities or self.mode != "drive"
+                or not self.drive_consent or self.runtime.cfg.agent.dry_run
+                or self._resolved_target() != "windows" or self._realtime_active()
+                or getattr(self.ws.client, "host", "") not in ("127.0.0.1", "::1")
+                or self.ws.headers.get("origin")):
+            return None
+        from ..windows_skills import match
+        return match(text, partial=partial)
+
     async def _start_task(self, text: str, *, source: str) -> None:
         goal = text.strip()
         if not goal:
             return
         local = self.runtime.local_command(goal, source)
+        skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1023,7 +1041,10 @@ class SkydiveAppSession:
         ):
             try:
                 await asyncio.wait_for(asyncio.shield(self.runtime._active_task), timeout=0.6)
-            except (TimeoutError, BaseException):
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+            except Exception:
                 pass
         if source != "voice":
             self._pending_asr_elapsed_ms = None
@@ -1062,7 +1083,10 @@ class SkydiveAppSession:
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        if skill is not None:
+            await self.runtime.submit_text(goal, source=source, wait=False, skill=skill)
+        else:
+            await self.runtime.submit_text(goal, source=source, wait=False)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1075,6 +1099,8 @@ class SkydiveAppSession:
             return  # Never speculate on speech before the wake check.
         if self._partial_asr_task is not None and not self._partial_asr_task.done():
             return
+
+        cancel_gen = self._speech_cancel_gen
 
         async def _run_partial() -> None:
             try:
@@ -1090,6 +1116,8 @@ class SkydiveAppSession:
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
+                if self._match_skill(partial, partial=True) is not None:
+                    return
                 if cfg_a.windows_local_commands and self._resolved_target() == "windows" and defer_windows_partial(partial):
                     return
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
@@ -1112,6 +1140,8 @@ class SkydiveAppSession:
                     else:
                         async def _dispatch_early(p_text: str) -> None:
                             try:
+                                if cancel_gen != self._speech_cancel_gen:
+                                    return
                                 res = await self.runtime.submit_partial_speech(p_text, wait=False)
                                 if res.get("status") in ("early_acted", "early_started"):
                                     self._early_acted_count += 1
@@ -1123,7 +1153,9 @@ class SkydiveAppSession:
                                 print(f"[EARLY ACTION WARN] {exc_e}", flush=True)
 
                         # Fire asynchronously so subsequent mid-sentence partial ASR chunks are NEVER blocked by open_app/open_url!
-                        asyncio.create_task(_dispatch_early(partial))
+                        task = asyncio.create_task(_dispatch_early(partial))
+                        self._early_dispatch_tasks.add(task)
+                        task.add_done_callback(self._early_dispatch_tasks.discard)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1137,9 +1169,13 @@ class SkydiveAppSession:
 
     def _reset_voice_input(self) -> None:
         self.wake_standby = False
+        self._discard_pending_speech()
+
+    def _discard_pending_speech(self) -> None:
+        self._speech_cancel_gen += 1
         self._utterance_gen += 1
         self._cancel_partial_asr()
-        for task in list(self._asr_tasks):
+        for task in self._asr_tasks | self._early_dispatch_tasks:
             task.cancel()
         self._ptt_audio.clear()
         self.runtime.vad.reset()
@@ -1150,7 +1186,10 @@ class SkydiveAppSession:
         async with self._wake_lock:
             if not self._can_listen_for_wake():
                 return "", 0.0
+            cancel_gen = self._speech_cancel_gen
             ev = await self.runtime.asr.transcribe(pcm16k, 16000)
+            if cancel_gen != self._speech_cancel_gen:
+                return "", 0.0
             text = ev.text.strip()
             if self.live_on:
                 # A previous queued utterance already expanded the voice bar.
@@ -1168,6 +1207,7 @@ class SkydiveAppSession:
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
         standby = self.wake_standby
+        cancel_gen = self._speech_cancel_gen
 
         async def _run() -> None:
             try:
@@ -1178,11 +1218,14 @@ class SkydiveAppSession:
                 else:
                     asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                     transcript, elapsed_ms = asr_ev.text.strip(), asr_ev.elapsed_ms
+                if cancel_gen != self._speech_cancel_gen:
+                    return
                 print(f"[ASR] {elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
                     self._pending_asr_elapsed_ms = float(elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    await self._start_task(transcript, source="voice")
+                    if cancel_gen == self._speech_cancel_gen:
+                        await self._start_task(transcript, source="voice")
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
@@ -1191,6 +1234,8 @@ class SkydiveAppSession:
                     self.runtime.set_soft_pause(False)
                     await self.set_label("Listening" if self.live_on else "Idle")
             except Exception as exc:
+                if cancel_gen != self._speech_cancel_gen:
+                    return
                 self.runtime.set_soft_pause(False)
                 print(f"[ASR ERROR] {exc}", flush=True)
                 await self.emit(
@@ -1334,16 +1379,20 @@ class SkydiveAppSession:
         if etype == "media.frame.meta":
             if self._resolved_target() == "android":
                 return
+            seq = d.get("seq")
+            frame = self._app_frames_by_seq.get(seq) if type(seq) is int else self.latest_app_frame
+            if frame is None:
+                return
             if isinstance(d.get("display"), int):
                 self.display_id = d["display"]
             if self._realtime_active():
-                if self.live_on and self.latest_app_frame is not None:
+                if self.live_on:
                     await self._ensure_realtime_bridge().push_frame(
-                        self.latest_app_frame,
+                        frame,
                         float(d.get("change_ratio") or 0.0),
                     )
                 return
-            await self._maybe_trigger_screen_watch(d)
+            await self._maybe_trigger_screen_watch(d, frame_override=frame)
             return
 
         if etype == "media.frame.result":
@@ -1433,6 +1482,7 @@ class SkydiveAppSession:
             return
 
         if etype == "computer.input.nack":
+            self._discard_pending_speech()
             scope = str(d.get("scope", "user"))
             self._watch_paused_by_escape = True
             if self._realtime is not None:
@@ -1441,8 +1491,7 @@ class SkydiveAppSession:
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
             if scope == "escape":
                 if self.live_on or self.wake_standby:
-                    self.live_on = False
-                    self._reset_voice_input()
+                    self.live_on = self.wake_standby = False
                     await self.emit("live.state", on=False)
                 await self.set_label("Paused")
             else:
@@ -1642,18 +1691,14 @@ class SkydiveAppSession:
 
     async def _handle_global_esc(self, is_double: bool) -> None:
         self._watch_paused_by_escape = True
-        self._utterance_gen += 1
-        self._cancel_partial_asr()
-        for t in list(self._asr_tasks):
-            t.cancel()
+        self._discard_pending_speech()
         if self._realtime is not None:
             await self._realtime.cancel_current(reason="user_esc")
         await self.runtime.stop_current(reason="user_esc")
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
             if self.live_on or self.wake_standby:
-                self.live_on = False
-                self._reset_voice_input()
+                self.live_on = self.wake_standby = False
                 await self.emit("live.state", on=False)
             await self.set_label("Paused")
         else:
@@ -1688,10 +1733,7 @@ class SkydiveAppSession:
             if self._esc_monitor is not None:
                 self._esc_monitor.stop()
                 self._esc_monitor = None
-            self._utterance_gen += 1
-            self._cancel_partial_asr()
-            for t in list(self._asr_tasks):
-                t.cancel()
+            self._discard_pending_speech()
             if self._realtime is not None:
                 await self._realtime.aclose()
                 self._realtime = None

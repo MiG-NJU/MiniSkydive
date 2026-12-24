@@ -115,6 +115,7 @@ class SkyDiveRuntime:
         self._active_watch_items: list[str] = []
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
+        self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
@@ -561,9 +562,17 @@ class SkyDiveRuntime:
         else:
             self._resume_event.set()
 
+    def _drop_queued_partial(self) -> None:
+        """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
+        self._pending_partial_text = None
+        task = self._partial_requeue_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
     async def stop_current(self, reason: str = "user_stop") -> None:
         self._cancel_event.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
+        self._drop_queued_partial()
         task = self._active_task
         if task is not None and not task.done():
             self._state = "stopping"
@@ -631,12 +640,37 @@ class SkyDiveRuntime:
             self._state = "idle"
             self._current_goal = None
 
+    async def _run_skill(self, goal, source, skill):
+        from ..windows_skills import SkillError, run_skill
+        self._tasks_processed += 1
+        self._user_request_count += 1
+        try:
+            await self._emit("task.started", goal=goal, source=source)
+            try:
+                text, notes = await run_skill(skill, self.llm)
+                status = "completed"
+            except Exception as exc:
+                status = "error"
+                text = str(exc) if isinstance(exc, SkillError) else (
+                    "技能执行超时。" if isinstance(exc, TimeoutError) else
+                    f"技能未完成，请检查工具输出、依赖或模型配置（{type(exc).__name__}）。"
+                )
+                notes = []
+            await self._emit("skill.result", text=text, notes=notes)
+            await self._emit("task.completed", status=status, goal=goal, total_steps=1)
+            return {"status": status, "goal": goal, "source": source, "skill": True}
+        finally:
+            self.last_action_finished_at = time.monotonic()
+            self._state = "idle"
+            self._current_goal = None
+
     async def submit_text(
         self,
         text: str,
         *,
         source: str = "text",
         wait: bool = True,
+        skill=None,
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
@@ -651,7 +685,7 @@ class SkyDiveRuntime:
 
         self._cancel_event.clear()
         self._resume_event.set()
-        self._pending_partial_text = None
+        self._drop_queued_partial()
         self._early_instant_history.clear()
         self._live_stream_notes.clear()
         self._live_stream_frames.clear()
@@ -662,9 +696,13 @@ class SkyDiveRuntime:
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
         local = self.local_command(goal, source)
-        self._active_task = asyncio.create_task(
-            self._run_local_command(goal, source, local) if local else self._run_goal(goal, source=source)
-        )
+        if skill is not None:
+            worker = self._run_skill(goal, source, skill)
+        elif local:
+            worker = self._run_local_command(goal, source, local)
+        else:
+            worker = self._run_goal(goal, source=source)
+        self._active_task = asyncio.create_task(worker)
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -1910,7 +1948,7 @@ class SkyDiveRuntime:
             queued = self._pending_partial_text
             if early_partial and queued and not self._cancel_event.is_set():
                 self._pending_partial_text = None
-                asyncio.create_task(self.submit_partial_speech(queued, wait=False))
+                self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
         if self._prefill_task is not None and not self._prefill_task.done():

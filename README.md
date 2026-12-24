@@ -32,6 +32,17 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 本地执行器只匹配[预设的单条指令](src/skydive_agent/actions/local_windows.py)。例如，「打开记事本」在本机执行，「打开记事本，写一份周会提纲」会交给模型处理。打开应用前需先安装对应程序，访问网站仍需网络。
 
+## Windows MCP 技能（v0.3.3）
+
+右键打开 **设置 → 技能**，查看并启用需要的技能。技能默认关闭，启用后可在对话框或语音条中使用。点击「示例」查看内置技能，点击「技能目录」添加自己的技能。
+
+| 内置示例 | 试着说或输入 | 处理方式 |
+| --- | --- | --- |
+| 中英字数统计 | 统计字数 Hello 世界 | 本机 MCP 工具统计，不额外截图，不调用模型。 |
+| 英文段落框选翻译 | 框选翻译第二段 | 主屏幕高清截图、本地 OCR、文字边界校正，模型选择段落并翻译，译文显示在旁边。 |
+
+翻译会把候选段落文字和指令发给配置的模型，可能产生费用。请先移开遮挡目标段落的窗口。技能是有本机用户权限的程序，只启用可信来源。自定义扩展请看[开发指南与示例](plugin/windows-skills/README.md)。
+
 ## 配置 AI 任务
 
 右键点击悬浮球或声波，打开 **设置 → 模型**，选择协议，填写服务商提供的接口地址、模型名称和 API 密钥，然后点击「保存并应用」。需要读取屏幕时，请选择支持图像输入的模型。
@@ -70,7 +81,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
 | 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
-[v0.3.2](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.2) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.2/SHA256SUMS.txt)。
+[v0.3.3](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.3) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.3/SHA256SUMS.txt)。
 
 ## 从源码开发
 
@@ -98,10 +109,14 @@ cd MiniSkydive
 | [windows/launch_windows.py](windows/launch_windows.py) | 后端启动、复用与退出管理 |
 | [src/skydive_agent/api/skydive_session.py](src/skydive_agent/api/skydive_session.py) | 语音唤醒与会话调度 |
 | [src/skydive_agent/actions/local_windows.py](src/skydive_agent/actions/local_windows.py) | 本地指令及别名 |
+| [src/skydive_agent/windows_skills.py](src/skydive_agent/windows_skills.py) | 技能发现、启用确认、MCP 客户端和区域结果校验 |
+| [plugin/windows-skills](plugin/windows-skills) | 技能清单、开发示例和 Windows OCR 实现 |
 | [windows/package_windows.py](windows/package_windows.py) | 构建并校验 Windows 安装版和 ZIP 版 |
 
 ## 项目来源与许可
 
 本仓库基于 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 开发，沿用上游 AI 核心引擎，重点维护 Windows 客户端。感谢原项目作者和贡献者。
+
+v0.3.3 选取了[上游截至 5af5911 的部分变更](https://github.com/MiG-NJU/MiniSkydive/compare/1d82883...5af5911)，包括本地 API 来源检查、语音检测降级、停止时取消待处理的语音、截图序号同步和像素坐标修正。会话调度与 Windows 界面已针对本仓库的连续语音和悬浮球做了适配。
 
 [上游中文说明](README.zh-CN.md) · [Upstream English README](README.en.md) · [Apache License 2.0](LICENSE)

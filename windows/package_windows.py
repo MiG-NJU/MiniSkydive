@@ -57,8 +57,12 @@ def build(uv: Path, models: Path) -> None:
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
                      "windows/voice_wave.py", "windows/install_windows.bat"):
             copy(ROOT / name, pkg / name)
-        if not (pkg / "src/skydive_agent/windows_updates.py").exists():
-            raise RuntimeError("Stage Windows source files before building")
+        for required in ("src/skydive_agent/windows_updates.py", "src/skydive_agent/windows_skills.py",
+                         "src/skydive_agent/api/security.py", "plugin/windows-skills/reader/ocr.ps1",
+                         "plugin/windows-skills/reader/skill.json", "plugin/windows-skills/reader/server.py",
+                         "plugin/windows-skills/word-count/skill.json", "plugin/windows-skills/word-count/server.py"):
+            if not (pkg / required).is_file():
+                raise RuntimeError(f"Stage Windows source files before building: {required}")
         copy(uv, pkg / "runtime/uv.exe")
         for license_file in uv.parent.parent.rglob("uv-*.dist-info/licenses/LICENSE-*"):
             copy(license_file, pkg / "runtime" / ("uv-" + license_file.name))
