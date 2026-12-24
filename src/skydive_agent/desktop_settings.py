@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .config import LLMConfig
+from .llm.realtime_bridge import gemini_origin
 from .llm.gemini_live import DEFAULT_LIVE_MODEL, DEFAULT_LIVE_URL, resolve_model
 
 DIALECTS = {
@@ -42,11 +44,18 @@ def switching_gemini(previous: str, selected: str) -> bool:
     return (previous in gemini) != (selected in gemini)
 
 
-def needs_key_clear(previous: str, selected: str, has_key: bool, saved: dict[str, Any]) -> bool:
+def needs_key_clear(previous: str, selected: dict[str, Any], has_key: bool, saved: dict[str, Any]) -> bool:
     """A blank field retains both the runtime and on-disk keys, which can differ."""
-    return (has_key and switching_gemini(previous, selected)) or (
-        bool(saved.get("token")) and switching_gemini(saved.get("dialect", previous), selected)
-    )
+    if has_key and switching_gemini(previous, selected["dialect"]):
+        return True
+
+    def origin(fields: dict[str, Any]) -> tuple[str, str] | None:
+        return gemini_origin(LLMConfig(
+            dialect=fields.get("dialect") or previous, base_url=fields.get("url") or "",
+            model=fields.get("model") or "",
+        ))
+
+    return bool(saved.get("token")) and origin(saved) != origin(selected)
 
 
 def confirm_clear_key(parent: Any, *, chinese: bool = False) -> bool:

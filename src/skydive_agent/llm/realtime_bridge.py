@@ -91,6 +91,20 @@ _STALE_DEFAULT_URLS = {
 }
 
 
+def _gemini_url(raw_url: str) -> str:
+    if raw_url.startswith(("ws://", "wss://")) and "/v1/realtime" not in raw_url.lower():
+        return raw_url
+    return gemini_live.DEFAULT_LIVE_URL
+
+
+def gemini_origin(cfg: LLMConfig) -> tuple[str, str] | None:
+    """Identify the destination of a retained Live key, including model-based routing."""
+    if resolve_realtime_provider(cfg) != "gemini_live":
+        return None
+    url = urlparse(_gemini_url(sanitize_ascii_field(cfg.base_url).rstrip("/")))
+    return url.scheme, url.netloc
+
+
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
     """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
@@ -99,10 +113,7 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
         model = "gpt-4o-realtime-preview"
 
     if provider == "gemini_live":
-        if raw_url.startswith(("ws://", "wss://")) and "/v1/realtime" not in raw_url.lower():
-            ws_url = raw_url
-        else:
-            ws_url = gemini_live.DEFAULT_LIVE_URL
+        ws_url = _gemini_url(raw_url)
         parsed = urlparse(ws_url)
         token = sanitize_api_token(cfg.api_key(endpoint=ws_url, gemini_live=True))
         q = dict(parse_qsl(parsed.query, keep_blank_values=True))

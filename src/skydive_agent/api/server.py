@@ -19,7 +19,6 @@ import re
 import signal
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import urlparse
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -33,7 +32,7 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
-from ..llm.realtime_bridge import build_realtime_endpoint, resolve_realtime_provider
+from ..llm.realtime_bridge import build_realtime_endpoint, gemini_origin, resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -188,13 +187,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         data["active_sessions"] = sessions.active_count()
         return JSONResponse(data)
 
-    def gemini_origin(runtime: SkyDiveRuntime) -> str | None:
-        cfg = runtime.cfg.llm
-        if resolve_realtime_provider(cfg) == "gemini_live":
-            url = urlparse(build_realtime_endpoint(cfg, "gemini_live")[0])
-            return f"{url.scheme}://{url.netloc}"
-        return None
-
     async def get_config(_req: Request) -> JSONResponse:
         provider = resolve_realtime_provider(rt.cfg.llm)
         has_token = bool(rt.cfg.llm.api_key())
@@ -277,7 +269,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
-            previous_origin = gemini_origin(r)
+            previous_origin = gemini_origin(r.cfg.llm)
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
             if cap_in.get("max_edge") is not None:
@@ -304,7 +296,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
-            elif previous_origin != gemini_origin(r):
+            elif previous_origin != gemini_origin(r.cfg.llm):
                 # An omitted token may keep an existing key only for the same Live provider.
                 r.cfg.llm.api_key_value = ""
                 r.cfg.llm.api_key_cleared = True

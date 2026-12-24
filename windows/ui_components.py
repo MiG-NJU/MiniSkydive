@@ -1119,7 +1119,7 @@ class RichWindowsUIMixin:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
                 record.pop(k, None)
         if "dialect" in record and not record.get("token") and needs_key_clear(
-            self._key_dialect, record["dialect"], self._has_secret["token"], self._load_settings_fn(),
+            self._key_dialect, record, self._has_secret["token"], self._load_settings_fn(),
         ):
             if not confirm_clear_key(self._settings_win or self.root, chinese=self._lang() == "zh-CN"):
                 return

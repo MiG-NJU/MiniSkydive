@@ -72,9 +72,17 @@ def test_gemini_reconnect_upgrades_old_presets(tmp_path, monkeypatch, capsys, cl
 
 def test_stale_saved_key_requires_confirmation_even_after_runtime_switch():
     saved = {"dialect": "deepseek", "token": "old-key"}
-    assert needs_key_clear("gemini_live", "gemini_live", False, saved)
-    assert not needs_key_clear("deepseek", "deepseek", True, saved)
-    assert not needs_key_clear("deepseek", "gemini_live", False, {})
+    assert needs_key_clear("gemini_live", {"dialect": "gemini_live"}, False, saved)
+    assert not needs_key_clear("deepseek", {"dialect": "deepseek"}, True, saved)
+    assert not needs_key_clear("deepseek", {"dialect": "gemini_live"}, False, {})
+
+
+def test_saved_live_key_cannot_follow_a_gateway_change_on_restart():
+    saved = {"dialect": "gemini_live", "url": GEMINI[0], "token": "old-key"}
+    assert needs_key_clear("gemini_live", {"dialect": "gemini_live", "url": "wss://gateway.invalid/ws"}, True, saved)
+    assert not needs_key_clear("gemini_live", {"dialect": "gemini_live", "model": "gemini-4-live"}, True, saved)
+    assert needs_key_clear("deepseek", {"dialect": "deepseek", "model": "gemini-4-live"}, True,
+                           {"dialect": "deepseek", "token": "other-key"})
 
 
 @pytest.mark.parametrize(("previous", "selected"), [

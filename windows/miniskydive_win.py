@@ -839,8 +839,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             except ValueError:
                 status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
                 return
+            selection = {"dialect": dialect_var.get(), "url": clean_url, "model": clean_model}
             clear_key = not clean_key and needs_key_clear(
-                dialect, dialect_var.get(), bool(cfg_data.get("has_token") or llm_sec.get("has_api_key")),
+                dialect, selection, bool(cfg_data.get("has_token") or llm_sec.get("has_api_key")),
                 _load_saved_win_settings(),
             )
             if clear_key and not confirm_clear_key(win):
@@ -849,9 +850,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             if not self.virtual_cursor_enabled:
                 self._clear_virtual_cursor()
             payload: dict[str, Any] = {
-                "dialect": dialect_var.get(),
-                "url": clean_url,
-                "model": clean_model,
+                **selection,
                 "virtual_cursor": self.virtual_cursor_enabled,
                 "asr": {"mode": asr_mode_var.get()},
             }
@@ -862,9 +861,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             if cap_payload:
                 payload["capture"] = cap_payload
             persist_rec: dict[str, Any] = {
-                "dialect": dialect_var.get(),
-                "url": clean_url,
-                "model": clean_model,
+                **selection,
                 "asr_mode": asr_mode_var.get(),
                 "device_target": tgt_var.get(),
                 "virtual_cursor": self.virtual_cursor_enabled,
