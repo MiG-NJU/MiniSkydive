@@ -12,6 +12,22 @@ from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
 
+def test_deepseek_official_api_uses_top_level_thinking_switch():
+    """api.deepseek.com ignores `chat_template_kwargs`, so fast mode would silently keep thinking enabled."""
+    llm = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com/v1", model="deepseek-flash"))
+    fast = llm.build_fast_action_payload([])
+    slow = llm.build_low_reflect_payload([])
+    assert fast["thinking"] == {"type": "disabled"}
+    assert slow["thinking"] == {"type": "enabled"}
+    assert slow["reasoning_effort"] == "low"
+    assert "chat_template_kwargs" not in fast and "chat_template_kwargs" not in slow
+
+    # Self-hosted endpoints keep the template switch.
+    vllm = UnifiedDualModeLLM(LLMConfig(base_url="http://127.0.0.1:8000/v1", model="deepseek-flash"))
+    fast = vllm.build_fast_action_payload([])
+    assert fast["chat_template_kwargs"]["enable_thinking"] is False and "thinking" not in fast
+
+
 def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
     qwen_llm = UnifiedDualModeLLM(LLMConfig(dialect="qwen4", model="Qwen4-35B-A3B"))
     q_fast = qwen_llm.build_fast_action_payload([{"role": "user", "content": "hi"}])

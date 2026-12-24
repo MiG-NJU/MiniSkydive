@@ -189,6 +189,10 @@ class UnifiedDualModeLLM:
             return False
         return True
 
+    def _is_deepseek_official(self) -> bool:
+        """api.deepseek.com ignores `chat_template_kwargs`; it needs top-level `thinking` / `reasoning_effort`."""
+        return "api.deepseek.com" in (self.cfg.base_url or "").strip().lower()
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -198,7 +202,9 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
+        if self._is_deepseek_official():
+            payload["thinking"] = {"type": "disabled"}
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
@@ -214,7 +220,10 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        if self._supports_template_kwargs():
+        if self._is_deepseek_official():
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,
