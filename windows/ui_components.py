@@ -99,6 +99,8 @@ class RichWindowsUIMixin:
             face = "Cascadia Mono"
         elif self._lang() == "zh-CN":
             face = self._chinese_medium if self._clear_glass and not bold else self._chinese_face
+        elif self._lang() == "ko":
+            face = self._korean_face
         else:
             face = "Segoe UI Semibold" if bold else "Segoe UI"
             bold = False
@@ -311,6 +313,7 @@ class RichWindowsUIMixin:
         families = font.families(root)
         self._chinese_face = "Noto Sans SC" if "Noto Sans SC" in families else "Microsoft YaHei UI"
         self._chinese_medium = "Noto Sans SC Medium" if "Noto Sans SC Medium" in families else self._chinese_face
+        self._korean_face = "Noto Sans KR" if "Noto Sans KR" in families else "Malgun Gothic"
         self.p = self._palette()
         self._drawer_win = self._reply_win = self._settings_win = self._history_win = None
         self._active_drawer = self._caption_win = self._tip = self._tip_timer = None
@@ -1226,6 +1229,28 @@ class RichWindowsUIMixin:
         entry.bind("<FocusOut>", paint)
         return entry
 
+    def _combo(self, row, values, current, on_pick):
+        """Native drop-down that calls on_pick with the chosen index."""
+        from tkinter import ttk
+
+        p, sp = self.p, self._sp
+        style = ttk.Style(self.root)
+        style.theme_use("clam")  # the only built-in Windows theme that honors custom colors
+        style.configure("Form.TCombobox", background=p["field"], foreground=p["fg"], arrowcolor=p["fg"],
+                        bordercolor=p["field"], lightcolor=p["field"], darkcolor=p["field"],
+                        padding=(sp(5), sp(3)), arrowsize=sp(12))
+        style.map("Form.TCombobox", fieldbackground=[("", p["field"])], background=[("", p["field"])],
+                  foreground=[("", p["fg"])], bordercolor=[("focus", p["accent"])],
+                  selectbackground=[("", p["field"])], selectforeground=[("", p["fg"])])
+        for option, color in (("background", "field"), ("foreground", "fg"), ("selectBackground", "accent")):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", p[color])
+        self.root.option_add("*TCombobox*Listbox.font", self._font(12))
+        box = ttk.Combobox(row, values=values, style="Form.TCombobox", font=self._font(12), state="readonly")
+        box.set(current)
+        box.bind("<<ComboboxSelected>>", lambda _e: on_pick(box.current()))
+        box.bind("<MouseWheel>", lambda _e: "break")  # scrolling the form must not change the value
+        box.pack(side="right", fill="x", expand=True)
+
     def _api_fields(self, parent, *, quick=False):
         sp, t, f = self._sp, self._t, self._form
         group = parent if quick else self._group(parent, "grp_llm")
@@ -1420,9 +1445,10 @@ class RichWindowsUIMixin:
     def _general_fields(self, body):
         sp, t = self._sp, self._t
         group = self._group(body, "grp_lang_theme")
-        self._segmented(self._row(group, "lbl_ui_lang", 43),
-                        [("auto", t("opt_auto")), ("en", "English"), ("zh-CN", "简体中文")],
-                        self.ui_language_pref, self.set_ui_language)
+        languages = {"auto": t("opt_auto"), "en": "English", "ko": "한국어", "zh-CN": "简体中文"}
+        self._combo(self._row(group, "lbl_ui_lang", 43), list(languages.values()),
+                    current=languages.get(self.ui_language_pref, languages["auto"]),
+                    on_pick=lambda i: self.set_ui_language(list(languages)[i]))
 
         self._segmented(self._row(group, "lbl_theme", 43),
                         [("auto", t("opt_auto")), ("light", t("opt_light")), ("dark", t("opt_dark")),
