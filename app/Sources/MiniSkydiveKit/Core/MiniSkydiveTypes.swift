@@ -272,6 +272,61 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     }
 }
 
+// MARK: - ChatGPT plan sign-in (/v1/auth/oauth)
+
+public struct ChatGPTPlanAccount: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
+public struct ChatGPTPlanStatus: Equatable, Sendable {
+    public var connected: Bool
+    public var pending: Bool
+    public var email: String
+    public var error: String
+    public var otherAccounts: [ChatGPTPlanAccount]
+
+    public init(
+        connected: Bool = false, pending: Bool = false, email: String = "", error: String = "",
+        otherAccounts: [ChatGPTPlanAccount] = []
+    ) {
+        self.connected = connected
+        self.pending = pending
+        self.email = email
+        self.error = error
+        self.otherAccounts = otherAccounts
+    }
+
+    public init(json: [String: Any]) {
+        self.init(
+            connected: json["connected"] as? Bool ?? false,
+            pending: json["pending"] as? Bool ?? false,
+            email: json["email"] as? String ?? "",
+            error: json["error"] as? String ?? "",
+            otherAccounts: (json["other_accounts"] as? [[String: Any]] ?? []).compactMap { item in
+                guard let id = item["id"] as? String, let label = item["label"] as? String else { return nil }
+                return ChatGPTPlanAccount(id: id, label: label)
+            }
+        )
+    }
+}
+
+public struct ChatGPTPlanModel: Equatable, Hashable, Identifiable, Sendable {
+    public let slug: String
+    public let name: String
+    public var id: String { slug }
+
+    public init(slug: String, name: String) {
+        self.slug = slug
+        self.name = name
+    }
+}
+
 // MARK: - Media Binary Framing (>BdI)
 
 public enum MediaChannel: UInt8, Sendable {

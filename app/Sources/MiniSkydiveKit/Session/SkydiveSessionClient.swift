@@ -228,6 +228,53 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    // MARK: - ChatGPT plan sign-in (/v1/auth/oauth)
+
+    private static func planRequest(
+        wsURL: URL, path: String, body: [String: Any]? = nil, timeout: TimeInterval = 8
+    ) async -> [String: Any]? {
+        var req = URLRequest(url: httpBaseURL(from: wsURL).appendingPathComponent(path))
+        req.timeoutInterval = timeout
+        if let body {
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    public static func fetchPlanStatus(wsURL: URL) async -> ChatGPTPlanStatus? {
+        await planRequest(wsURL: wsURL, path: "v1/auth/oauth/status").map(ChatGPTPlanStatus.init(json:))
+    }
+
+    /// Opens the ChatGPT approval page in the browser.
+    public static func startPlanSignIn(
+        wsURL: URL, account: String = "", newAccount: Bool = false
+    ) async -> ChatGPTPlanStatus? {
+        let body: [String: Any] = ["account": account, "new_account": newAccount]
+        let obj = await planRequest(wsURL: wsURL, path: "v1/auth/oauth/start", body: body)
+        return (obj?["status"] as? [String: Any]).map(ChatGPTPlanStatus.init(json:))
+    }
+
+    /// Returns whether OpenAI confirmed the sign-out, or nil if the local engine did not answer.
+    public static func signOutOfPlan(wsURL: URL) async -> Bool? {
+        await planRequest(wsURL: wsURL, path: "v1/auth/oauth/logout", body: [:], timeout: 45)?["revoked"] as? Bool
+    }
+
+    public static func fetchPlanModels(wsURL: URL) async -> [ChatGPTPlanModel] {
+        let obj = await planRequest(wsURL: wsURL, path: "v1/auth/oauth/models", timeout: 45)
+        return (obj?["models"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let slug = item["slug"] as? String else { return nil }
+            return ChatGPTPlanModel(slug: slug, name: item["name"] as? String ?? slug)
+        }
+    }
+
+    public static func setPlanSaver(wsURL: URL, enabled: Bool) async {
+        _ = await planRequest(wsURL: wsURL, path: "v1/config", body: ["plan_saver": enabled])
+    }
+
     // MARK: - Internal Socket Management
 
     private func openSocket() {

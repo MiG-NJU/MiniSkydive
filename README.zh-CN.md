@@ -131,7 +131,7 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 | :--- | :--- |
 | **桌面端 App 界面（`macOS` / `Windows` / `Linux`）** | 点击悬浮栏右侧 **`⚙`**（或 macOS **Settings → API &amp; Model**）→ 选择 **HTTP VLM**、**OpenAI Realtime** 或 **Gemini Live**，按需开关 **Virtual AI Cursor**，填写 **URL**、**Model** 与 **API Token** → **Save &amp; Apply**（免重启实时热切） |
 | **本地 `.env.local`** | `cp .env.example .env.local` 并配置 `SKYDIVE_API_BASE_URL`、`SKYDIVE_MODEL`、`SKYDIVE_API_TOKEN`（已被 Git 忽略） |
-| **项目 [`config.toml`](config.toml)** | 直接编辑 `[llm]` 与 `[agent]` 中的 `dialect`（`deepseek` / `openai_realtime` / `gemini_live`）、`base_url`、`model`、`virtual_cursor` |
+| **项目 [`config.toml`](config.toml)** | 直接编辑 `[llm]` 与 `[agent]` 中的 `dialect`（`deepseek` / `chatgpt_oauth` / `openai_realtime` / `gemini_live`）、`base_url`、`model`、`virtual_cursor` |
 | **运行时 HTTP 接口** | 无需重启，通过 `GET` / `POST http://127.0.0.1:8790/v1/config` 动态热切换 |
 
 > **本地接口安全（v0.2.1 起）：** `127.0.0.1:8790` 上的本地服务会拒绝来自其他网页的跨站请求（跨站 `fetch` / WebSocket）和 DNS 重绑定域名，浏览器里打开的恶意网站无法修改模型地址或下发指令。原生客户端、`curl` 和内置 `/console` 页面不受影响。如需让可信网页调用接口，请在 `config.toml` 的 `[server] allowed_origins`（或环境变量 `SKYDIVE_ALLOWED_ORIGINS`）中加入其 origin。请保持 `[server] host = "127.0.0.1"`：该接口没有登录校验。
@@ -163,6 +163,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 > **模型与协议说明：**
 > - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
+> - **ChatGPT 订阅（`dialect: "chatgpt_oauth"`）**：无需 API Key。在 macOS 中依次选择 **Settings → API &amp; Model → ChatGPT Plan → Continue with ChatGPT**，并在浏览器中授权。请求会计入你的订阅额度（[查看用量](https://chatgpt.com/settings/usage)）。**Save plan usage**（默认开启）会跳过由空闲屏幕变化和未说完的语句触发的模型调用。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-2.0-flash-live-001`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
 > - **语音识别模型（ASR）**：默认内置本地 `SenseVoice-Small int8` 流式语音模型（零 API Key 开箱即用），也支持随时切换 **Remote API**（使用原生 Realtime 语音流模式时音频直连实时大模型，无需额外 ASR）。
 

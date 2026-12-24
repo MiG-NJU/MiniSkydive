@@ -10,6 +10,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,22 +22,16 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
-from .chatgpt_oauth import get_chatgpt_oauth_store
+from .chatgpt_oauth import RESOURCE as CHATGPT_API_BASE, get_chatgpt_oauth_store
 
 
 def _ensure_loopback_no_proxy() -> None:
     """Prevent macOS system proxies (e.g. ClashX/Surge) from intercepting local 127.0.0.1/localhost LLM tunnels."""
     for key in ("NO_PROXY", "no_proxy"):
         cur = os.environ.get(key, "")
-        # Some macOS environments export bare IPv6 entries (`::1`) that
-        # httpx 0.29 parses as an invalid URL port. Remove those forms before
-        # constructing the client. The embedded service is IPv4 loopback.
-        raw_items = [x.strip() for x in cur.split(",") if x.strip()]
-        items = [x for x in raw_items if x not in {"::1", "::1/128"}]
-        changed = items != raw_items
-        # httpx's URLPattern parser treats a bare `::1` in NO_PROXY as a port
-        # separator. The embedded desktop service only uses IPv4 loopback.
-        for host in ("127.0.0.1", "localhost"):
+        items = [x.strip() for x in cur.split(",") if x.strip()]
+        changed = False
+        for host in ("127.0.0.1", "localhost", "::1"):
             if host not in items:
                 items.append(host)
                 changed = True
@@ -177,19 +172,14 @@ class UnifiedDualModeLLM:
             "Content-Type": "application/json",
             "X-SkyDive-Session-Id": safe_sid,
         }
-        key = get_chatgpt_oauth_store().access_token() if self._is_chatgpt_oauth() else self.cfg.api_key()
-        if key := sanitize_api_token(key):
+        if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
         if self._is_opencode_endpoint():
             headers["x-opencode-session"] = safe_sid if safe_sid.startswith("ses_") else f"ses_{safe_sid}"
         return headers
 
     def _is_chatgpt_oauth(self) -> bool:
-        return (self.cfg.dialect or "").strip().lower() in {"chatgpt_oauth", "codex_oauth", "openai_chatgpt_plan"}
-
-    def _responses_endpoint(self) -> str:
-        base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
-        return f"{base}/responses"
+        return self.cfg.uses_chatgpt_plan()
 
     @staticmethod
     def _responses_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -206,55 +196,124 @@ class UnifiedDualModeLLM:
                     instructions.append(text)
                 continue
             parts: list[dict[str, Any]] = []
+            # output_text is the documented type for earlier assistant turns.
+            text_type = "output_text" if role == "assistant" else "input_text"
             if isinstance(content, str):
-                parts.append({"type": "input_text", "text": content})
+                parts.append({"type": text_type, "text": content})
             elif isinstance(content, list):
                 for part in content:
                     if not isinstance(part, dict):
                         continue
                     kind = part.get("type")
                     if kind in {"text", "input_text"} and part.get("text") is not None:
-                        parts.append({"type": "input_text", "text": str(part["text"])})
+                        parts.append({"type": text_type, "text": str(part["text"])})
                     elif kind == "image_url":
                         image = part.get("image_url")
                         url = image.get("url") if isinstance(image, dict) else image
                         if isinstance(url, str) and url.startswith(("data:image/", "https://", "http://")):
                             parts.append({"type": "input_image", "image_url": url})
             if parts:
-                # Responses accepts assistant history as a regular input message.
                 items.append({"role": "assistant" if role == "assistant" else "user", "content": parts})
         return "\n\n".join(instructions), items
 
-    def _build_responses_payload(self, messages: list[dict[str, Any]], *, stream: bool, reflect: bool = False) -> dict[str, Any]:
+    def _build_responses_payload(self, messages: list[dict[str, Any]], *, reflect: bool = False) -> dict[str, Any]:
         instructions, items = self._responses_messages(messages)
+        # ChatGPT plan requests must stream, must not be stored, and reject max_output_tokens.
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "input": items,
-            # ChatGPT plan Responses requests must always use SSE.  The
-            # preview endpoint also rejects max_output_tokens, so the local
-            # action/reflection limits are intentionally not sent here.
             "stream": True,
             "store": False,
+            "reasoning": {"effort": (self.cfg.reflect_reasoning_effort or "low") if reflect else "low"},
         }
         if instructions:
             payload["instructions"] = instructions
         if reflect:
-            payload["reasoning"] = {"effort": self.cfg.reflect_reasoning_effort or "low"}
             payload["text"] = {"format": {"type": "json_object"}}
         return payload
 
     @staticmethod
-    def _responses_text(data: dict[str, Any]) -> str:
-        if isinstance(data.get("output_text"), str):
-            return data["output_text"].strip()
-        out: list[str] = []
-        for item in data.get("output", []) or []:
-            if not isinstance(item, dict):
-                continue
-            for part in item.get("content", []) or []:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    out.append(part["text"])
-        return "".join(out).strip()
+    def _chatgpt_plan_error(status: int | None, detail: Any) -> RuntimeError:
+        """Turn an OpenAI error into a short message the user can act on."""
+        err = detail.get("error") if isinstance(detail, dict) else None
+        code = str(err.get("code") or "") if isinstance(err, dict) else ""
+        if code == "subscription_sharing_usage_limit_exceeded":
+            return RuntimeError("ChatGPT plan limit reached. Check it at chatgpt.com/settings/usage")
+        if code == "subscription_sharing_user_not_eligible":
+            return RuntimeError("This ChatGPT account or workspace does not allow plan use in other apps.")
+        if status in (502, 503, 504):
+            return RuntimeError(f"ChatGPT is busy right now (HTTP {status}). Please try again in a moment.")
+        message = str(err.get("message") or "") if isinstance(err, dict) else ""
+        if not message and isinstance(detail, dict):
+            message = str(detail.get("detail") or "")
+        where = f" (HTTP {status})" if status else ""
+        return RuntimeError(f"ChatGPT plan request failed{where}: {(message or code or 'unknown error')[:300]}")
+
+    async def _stream_responses(self, payload: dict[str, Any]) -> AsyncIterator[tuple[int, str]]:
+        """Yield (output index, text) from the ChatGPT plan; raise unless the response completes."""
+        store = get_chatgpt_oauth_store()
+        self.last_usage = {}
+        rejected = ""
+        busy_waits = [0.5, 1.5]
+        while True:
+            token = await asyncio.to_thread(store.access_token, rejected=rejected)
+            if not token:
+                raise RuntimeError("ChatGPT is not connected. Open Settings and choose Continue with ChatGPT.")
+            # Always OpenAI's own address: the sign-in must never follow a configurable base_url.
+            async with self._client.stream(
+                "POST",
+                f"{CHATGPT_API_BASE}/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=payload,
+            ) as resp:
+                if resp.status_code == 401 and not rejected:
+                    rejected = token
+                    continue
+                # Nothing has been said or done yet at this point, so a short retry is safe.
+                if resp.status_code in (502, 503, 504) and busy_waits:
+                    await asyncio.sleep(busy_waits.pop(0))
+                    continue
+                if resp.status_code >= 400:
+                    raw_body = await resp.aread()
+                    try:
+                        detail = json.loads(raw_body)
+                    except ValueError:
+                        detail = None
+                    if resp.status_code == 401:
+                        raise RuntimeError("ChatGPT did not accept the sign-in. Open Settings and sign in again.")
+                    raise self._chatgpt_plan_error(resp.status_code, detail)
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    kind = ev.get("type")
+                    if kind == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                        yield int(ev.get("output_index") or 0), ev["delta"]
+                    elif kind == "response.completed":
+                        self.last_usage = self._chat_style_usage((ev.get("response") or {}).get("usage"))
+                        return
+                    elif kind in {"response.failed", "response.incomplete"}:
+                        raise self._chatgpt_plan_error(None, ev.get("response"))
+                    elif kind == "error":
+                        raise self._chatgpt_plan_error(None, ev if isinstance(ev.get("error"), dict) else {"error": ev})
+                raise RuntimeError("ChatGPT plan reply was cut off. Please try again.")
+
+    @staticmethod
+    def _chat_style_usage(usage: Any) -> dict[str, Any]:
+        """Add the chat-completions names the context manager reads, so it can track the window size."""
+        if not isinstance(usage, dict):
+            return {}
+        out = dict(usage)
+        if isinstance(usage.get("input_tokens"), int):
+            out["prompt_tokens"] = usage["input_tokens"]
+        if isinstance(usage.get("output_tokens"), int):
+            out["completion_tokens"] = usage["output_tokens"]
+        if isinstance(usage.get("input_tokens_details"), dict):
+            out["prompt_tokens_details"] = usage["input_tokens_details"]
+        return out
 
     def _endpoint(self) -> str:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
@@ -271,7 +330,7 @@ class UnifiedDualModeLLM:
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         if self._is_chatgpt_oauth():
-            return self._build_responses_payload(messages, stream=True)
+            return self._build_responses_payload(messages)
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -289,7 +348,7 @@ class UnifiedDualModeLLM:
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         if self._is_chatgpt_oauth():
-            return self._build_responses_payload(messages, stream=False, reflect=True)
+            return self._build_responses_payload(messages, reflect=True)
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -312,39 +371,16 @@ class UnifiedDualModeLLM:
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         if self._is_chatgpt_oauth():
-            self.last_usage = {}
             self.last_ttft_ms = None
             t0 = time.perf_counter()
-            completed = False
-            async with self._client.stream("POST", self._responses_endpoint(), headers=self._headers(), json=self.build_fast_action_payload(messages)) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise RuntimeError(f"Codex OAuth Responses HTTP {resp.status_code}: {body}")
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
-                    try:
-                        ev = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    kind = ev.get("type")
-                    if kind == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                        if self.last_ttft_ms is None:
-                            self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                        yield ev["delta"]
-                    elif kind == "response.completed":
-                        completed = True
-                        response = ev.get("response") or {}
-                        if isinstance(response.get("usage"), dict):
-                            self.last_usage = response["usage"]
-                    elif kind in {"response.failed", "response.incomplete", "error"}:
-                        detail = ev.get("error") or ev.get("response") or ev
-                        raise RuntimeError(f"Codex OAuth Responses stream failed: {detail}")
-                if not completed:
-                    raise RuntimeError("Codex OAuth Responses stream ended without response.completed")
+            previous: int | None = None
+            async for index, delta in self._stream_responses(self.build_fast_action_payload(messages)):
+                if self.last_ttft_ms is None:
+                    self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                if previous is not None and index != previous:
+                    yield "\n"  # separate messages must not merge into one action line
+                previous = index
+                yield delta
             return
         await self._ensure_dedup_probe()
         self.last_usage = {}
@@ -408,40 +444,15 @@ class UnifiedDualModeLLM:
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         if self._is_chatgpt_oauth():
-            self.last_usage = {}
             t0 = time.perf_counter()
-            chunks: list[str] = []
-            completed = False
-            async with self._client.stream("POST", self._responses_endpoint(), headers=self._headers(), json=self.build_low_reflect_payload(messages)) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise RuntimeError(f"Codex OAuth reflection HTTP {resp.status_code}: {body}")
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
-                    try:
-                        ev = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    kind = ev.get("type")
-                    if kind == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                        chunks.append(ev["delta"])
-                    elif kind == "response.completed":
-                        completed = True
-                        response = ev.get("response") or {}
-                        if isinstance(response.get("usage"), dict):
-                            self.last_usage = response["usage"]
-                    elif kind in {"response.failed", "response.incomplete", "error"}:
-                        detail = ev.get("error") or ev.get("response") or ev
-                        raise RuntimeError(f"Codex OAuth reflection stream failed: {detail}")
-                if not completed:
-                    raise RuntimeError("Codex OAuth reflection stream ended without response.completed")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            content = "".join(chunks).strip()
-            return LLMCallResult(content=content, elapsed_ms=elapsed_ms, usage=self.last_usage)
+            texts: dict[int, str] = {}
+            async for index, delta in self._stream_responses(self.build_low_reflect_payload(messages)):
+                texts[index] = texts.get(index, "") + delta
+            return LLMCallResult(
+                content=texts[max(texts)].strip() if texts else "",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                usage=self.last_usage,
+            )
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -518,8 +529,8 @@ class UnifiedDualModeLLM:
         warms BOTH the fast (`chat`) and slow (`thinking/low`) prefix trees so the next fast AND
         slow calls both hit 100% of the rolled-over KV cache immediately.
         """
-        import asyncio
-
+        if self._is_chatgpt_oauth():
+            return 0.0  # OpenAI caches prefixes itself; a warm-up call would only spend plan usage
         await self._ensure_dedup_probe()
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
@@ -527,8 +538,7 @@ class UnifiedDualModeLLM:
         req_msgs, newly_sent = self._compress_images(req_msgs)
 
         async def _send(payload: dict[str, Any]) -> None:
-            endpoint = self._responses_endpoint() if self._is_chatgpt_oauth() else self._endpoint()
-            resp = await self._client.post(endpoint, headers=self._headers(), json=payload)
+            resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"Prefill HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -550,6 +560,8 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        if self._is_chatgpt_oauth():
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)

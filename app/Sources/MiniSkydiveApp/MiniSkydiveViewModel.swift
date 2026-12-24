@@ -81,6 +81,14 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var asrTokenInput: String = ""
     @Published var hasSavedASRToken: Bool = false
 
+    // ChatGPT plan (sign-in instead of an API key)
+    static let chatGPTDialect = "chatgpt_oauth"
+    @Published var plan = ChatGPTPlanStatus()
+    @Published var planModels: [ChatGPTPlanModel] = []
+    @Published var planNotice: String? = nil
+    @Published var planSaver: Bool = true
+    private var planSignInTask: Task<Void, Never>?
+
     @Published var configBanner: String? = nil
     @Published var isSavingConfig: Bool = false
 
@@ -116,6 +124,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
+        self.planSaver = defaults.object(forKey: "ms.planSaver") as? Bool ?? true
         self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
         self.asrEndpoint = defaults.string(forKey: "ms.saved.asrEndpoint") ?? "https://api.siliconflow.cn/v1/audio/transcriptions"
         self.asrModel = defaults.string(forKey: "ms.saved.asrModel") ?? "FunAudioLLM/SenseVoiceSmall"
@@ -219,6 +228,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         if let savedModel = defaults.string(forKey: "ms.saved.llmModel"), !savedModel.isEmpty {
             env["SKYDIVE_MODEL"] = savedModel
         }
+        env["SKYDIVE_PLAN_SAVER"] = planSaver ? "1" : "0"
         if let savedASRMode = defaults.string(forKey: "ms.saved.asrMode"), !savedASRMode.isEmpty {
             env["SKYDIVE_ASR_MODE"] = savedASRMode
         }
@@ -278,6 +288,77 @@ final class MiniSkydiveViewModel: ObservableObject {
         asrModel = cfg.asrModel
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
         session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
+    }
+
+    // MARK: - ChatGPT plan
+
+    func refreshPlan() async {
+        guard let status = await SkydiveSessionClient.fetchPlanStatus(wsURL: parsedWSURL) else { return }
+        plan = status
+        if status.pending {
+            followPlanSignIn()
+        } else if status.connected {
+            planModels = await SkydiveSessionClient.fetchPlanModels(wsURL: parsedWSURL)
+        }
+    }
+
+    func signInToPlan(account: String = "", newAccount: Bool = false) {
+        planNotice = nil
+        Task {
+            guard let status = await SkydiveSessionClient.startPlanSignIn(
+                wsURL: parsedWSURL, account: account, newAccount: newAccount
+            ) else {
+                planNotice = "MiniSkydive's local engine isn't responding. Try General → Reconnect."
+                return
+            }
+            plan = status
+            followPlanSignIn()
+        }
+    }
+
+    private func followPlanSignIn() {
+        guard planSignInTask == nil else { return }
+        planSignInTask = Task {
+            defer { planSignInTask = nil }
+            while plan.pending {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let status = await SkydiveSessionClient.fetchPlanStatus(wsURL: parsedWSURL) else { break }
+                plan = status
+            }
+            guard plan.connected, plan.error.isEmpty else { return }
+            await syncConfigFromBackend()
+            saveLLMChoice()
+            planModels = await SkydiveSessionClient.fetchPlanModels(wsURL: parsedWSURL)
+            planNotice = "You're using your ChatGPT plan. Requests here count toward its limits."
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func signOutOfPlan() {
+        Task {
+            let revoked = await SkydiveSessionClient.signOutOfPlan(wsURL: parsedWSURL)
+            if revoked == false {
+                planNotice = "Signed out on this Mac, but OpenAI didn't confirm it. You can also remove MiniSkydive in ChatGPT settings."
+            } else {
+                planNotice = revoked == nil ? "Couldn't sign out. Please try again." : nil
+            }
+            planModels = []
+            await refreshPlan()
+            await syncConfigFromBackend()
+            saveLLMChoice()
+        }
+    }
+
+    func setPlanSaver(_ enabled: Bool) {
+        planSaver = enabled
+        defaults.set(enabled, forKey: "ms.planSaver")
+        Task { await SkydiveSessionClient.setPlanSaver(wsURL: parsedWSURL, enabled: enabled) }
+    }
+
+    private func saveLLMChoice() {
+        defaults.set(llmDialect, forKey: "ms.saved.llmDialect")
+        defaults.set(llmBaseURL, forKey: "ms.saved.llmBaseURL")
+        defaults.set(llmModel, forKey: "ms.saved.llmModel")
     }
 
     private var backendHTTPBase: URL {
@@ -397,9 +478,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.asrModel = updated.asrModel
                 self.hasSavedLLMToken = updated.llmHasToken
                 self.hasSavedASRToken = updated.asrHasToken
-                self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
-                self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
-                self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
+                self.saveLLMChoice()
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrEndpoint")
                 self.defaults.set(updated.asrModel, forKey: "ms.saved.asrModel")

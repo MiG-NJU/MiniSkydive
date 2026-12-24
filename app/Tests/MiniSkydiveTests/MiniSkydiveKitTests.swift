@@ -213,4 +213,15 @@ struct MiniSkydiveKitTests {
         engine.stop()
         #expect(engine.isRunning == false)
     }
+
+    @Test("ChatGPT plan status reads saved accounts and tolerates missing fields")
+    func planStatusParsing() {
+        let status = ChatGPTPlanStatus(json: [
+            "connected": true, "email": "a@example.com",
+            "other_accounts": [["id": "app_1", "label": "b@example.com"], ["id": "no label"]],
+        ])
+        #expect(status.connected && !status.pending && status.error.isEmpty)
+        #expect(status.otherAccounts == [ChatGPTPlanAccount(id: "app_1", label: "b@example.com")])
+        #expect(ChatGPTPlanStatus(json: [:]) == ChatGPTPlanStatus())
+    }
 }

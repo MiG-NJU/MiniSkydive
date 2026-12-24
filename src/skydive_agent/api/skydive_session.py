@@ -1460,6 +1460,8 @@ class SkydiveAppSession:
         # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
         if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
             return
+        if self.runtime.cfg.llm.saving_plan():
+            return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
         # normal browsing, throttle and then switch to silent zero-LLM HistoryStore archiving so context
