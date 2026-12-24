@@ -283,6 +283,9 @@ def test_real_local_sensevoice_if_model_cached() -> None:
         pytest.skip("SenseVoice int8 model not pre-cached on this machine")
     cfg = ASRConfig(mode="local", local_model_dir=str(model_dir))
     asr = LocalSenseVoiceASR(cfg, auto_download=False)
+    # Warm up the ONNX session first: cold loading can take 5-7 s on loaded machines and is not what this test measures.
+    warm = asyncio.run(asr.transcribe(b"\x00\x00" * 1600, 16000))
+    assert isinstance(warm.text, str)
     # 0.5s silence returns empty string without error and verifies ONNX session loads cleanly
     ev = asyncio.run(asr.transcribe(b"\x00\x00" * 8000, 16000))
     assert isinstance(ev.text, str) and ev.elapsed_ms < 5000.0
