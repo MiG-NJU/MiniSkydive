@@ -1038,7 +1038,7 @@ class SkydiveAppSession:
                 await asyncio.wait_for(self._frame_ready.wait(), timeout=0.4)
             except TimeoutError:
                 pass
-        if self._realtime_active() and source != "voice":
+        if self._realtime_active():
             await self._ensure_realtime_bridge().submit_text(goal)
             return
         self._task_serial += 1
@@ -1322,6 +1322,8 @@ class SkydiveAppSession:
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
+                    if self._realtime is not None:
+                        await self._realtime.cancel_current(reason="drive_consent_revoked")
                     await self.runtime.stop_current(reason="drive_consent_revoked")
                     self.mode = "dry-run"
                     self.runtime.cfg.agent.dry_run = True
@@ -1409,6 +1411,8 @@ class SkydiveAppSession:
             rec = self._tasks.get(tid)
             if not rec:
                 return
+            if self._realtime is not None and tid == self._active_task_id:
+                await self._realtime.cancel_current(reason=etype)
             await self.runtime.stop_current(reason=etype)
             if etype == "task.activate":
                 await self._start_task(rec["title"], source="task_reactivate")
@@ -1571,7 +1575,9 @@ class SkydiveAppSession:
                     frame.jpeg_bytes,
                 )
                 self._local_watch_prev_gray = gray
-                if true_ratio > 0.0:
+                if self._realtime_active():
+                    await self._ensure_realtime_bridge().push_frame(frame, true_ratio)
+                elif true_ratio > 0.0:
                     await self._maybe_trigger_screen_watch(
                         {"seq": seq, "width": fw, "height": fh, "changed_rect": rect, "change_ratio": true_ratio},
                         frame_override=frame,
@@ -1590,7 +1596,7 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc on macOS."""
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
-        if not busy and not is_double:
+        if not busy and not is_double and not (self._realtime and self._realtime.busy):
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
         asyncio.create_task(self._handle_global_esc(is_double))

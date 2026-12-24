@@ -40,6 +40,9 @@ from skydive_agent.actions.windows_executor import (
     relaunch_windows_as_admin,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.desktop_settings import (
+    confirm_clear_key, migrate_gemini_settings, needs_key_clear, protocol_fields, switching_gemini,
+)
 from skydive_agent.types import ScreenFrame
 
 if __package__:
@@ -114,6 +117,7 @@ def _load_saved_win_settings() -> dict[str, Any]:
         if p.is_file():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                migrate_gemini_settings(data)
                 return data
     except Exception:
         pass
@@ -745,46 +749,24 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        dialect_var = tk.StringVar(value=str(llm_sec.get("dialect") or "deepseek"))
+        dialect = str(llm_sec.get("dialect") or "deepseek")
+        dialect_var = tk.StringVar(value="gemini_live" if dialect == "gemini-live" else dialect)
         tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         dial_row = tk.Frame(win, bg="#111622")
         dial_row.pack(fill="x", padx=sp(18))
 
-        _known_default_urls = {
-            "",
-            "http://127.0.0.1:8000/v1",
-            "wss://api.openai.com/v1/realtime",
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-        }
-        _known_default_models = {"", "your-vision-model", "gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"}
-
-        url_e: Any = None
-        mod_e: Any = None
+        last_selection = dialect_var.get()
 
         def _on_dialect_selected() -> None:
-            if url_e is None or mod_e is None:
-                return
-            sel = dialect_var.get()
-            cur_u = url_e.get().strip()
-            cur_m = mod_e.get().strip()
-            if sel == "openai_realtime":
-                if cur_u in _known_default_urls:
-                    url_e.delete(0, "end")
-                    url_e.insert(0, "wss://api.openai.com/v1/realtime")
-                if cur_m in _known_default_models:
-                    mod_e.delete(0, "end")
-                    mod_e.insert(0, "gpt-4o-realtime-preview")
-            elif sel == "gemini_live":
-                if cur_u in _known_default_urls:
-                    url_e.delete(0, "end")
-                    url_e.insert(0, "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
-                if cur_m in _known_default_models:
-                    mod_e.delete(0, "end")
-                    mod_e.insert(0, "gemini-2.0-flash-live-001")
-            else:
-                if cur_u in _known_default_urls:
-                    url_e.delete(0, "end")
-                    url_e.insert(0, "http://127.0.0.1:8000/v1")
+            nonlocal last_selection
+            if switching_gemini(last_selection, dialect_var.get()):
+                key_e.delete(0, "end")
+            last_selection = dialect_var.get()
+            url, model = protocol_fields(dialect_var.get(), url_e.get(), mod_e.get())
+            for entry, value in ((url_e, url), (mod_e, model)):
+                if entry.get() != value:
+                    entry.delete(0, "end")
+                    entry.insert(0, value)
 
         tk.Radiobutton(dial_row, text="HTTP VLM", variable=dialect_var, value="deepseek", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
         tk.Radiobutton(dial_row, text="OpenAI Realtime", variable=dialect_var, value="openai_realtime", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=sp(10))
@@ -792,7 +774,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
         url_e = add_field("Vision LLM Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
         mod_e = add_field("Vision / Realtime Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
-        key_e = add_field("Vision LLM API Key (leave blank to keep existing)", "", secret=True)
+        key_e = add_field("Vision LLM API Key (leave blank to keep for this provider)", "", secret=True)
+        if dialect_var.get() == "gemini_live":
+            _on_dialect_selected()
         asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
         tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
         asr_row = tk.Frame(win, bg="#111622")
@@ -844,9 +828,6 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             clean_model = _clean_ascii_field(mod_e.get())
             clean_key = _clean_ascii_field(key_e.get())
             clean_asr_key = _clean_ascii_field(asr_key_e.get())
-            self.virtual_cursor_enabled = vcur_var.get() == "1"
-            if not self.virtual_cursor_enabled:
-                self._clear_virtual_cursor()
             cap_payload: dict[str, Any] = {}
             edge_txt = str(cap_edge_e.get()).strip()
             quality_txt = str(cap_quality_e.get()).strip()
@@ -858,6 +839,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             except ValueError:
                 status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
                 return
+            clear_key = not clean_key and needs_key_clear(
+                dialect, dialect_var.get(), bool(cfg_data.get("has_token") or llm_sec.get("has_api_key")),
+                _load_saved_win_settings(),
+            )
+            if clear_key and not confirm_clear_key(win):
+                return
+            self.virtual_cursor_enabled = vcur_var.get() == "1"
+            if not self.virtual_cursor_enabled:
+                self._clear_virtual_cursor()
             payload: dict[str, Any] = {
                 "dialect": dialect_var.get(),
                 "url": clean_url,
@@ -865,7 +855,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 "virtual_cursor": self.virtual_cursor_enabled,
                 "asr": {"mode": asr_mode_var.get()},
             }
-            if clean_key:
+            if clean_key or clear_key:
                 payload["token"] = clean_key
             if clean_asr_key:
                 payload["asr"]["api_key"] = clean_asr_key
@@ -879,7 +869,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 "device_target": tgt_var.get(),
                 "virtual_cursor": self.virtual_cursor_enabled,
             }
-            if clean_key:
+            if clean_key or clear_key:
                 persist_rec["token"] = clean_key
             if clean_asr_key:
                 persist_rec["asr_api_key"] = clean_asr_key
@@ -1193,8 +1183,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):
             cfg_payload["model"] = _clean_ascii_field(str(saved["model"]))
-        if saved.get("token"):
-            cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        # Missing keeps the backend key. An explicit empty string clears it on reconnect.
+        if isinstance(saved.get("token"), str):
+            cfg_payload["token"] = _clean_ascii_field(saved["token"])
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         asr_sec: dict[str, Any] = {}

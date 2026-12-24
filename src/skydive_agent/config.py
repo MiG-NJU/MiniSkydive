@@ -8,6 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
@@ -71,19 +72,26 @@ class LLMConfig:
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
 
-    def api_key(self) -> str | None:
+    def api_key(self, *, endpoint: str | None = None, gemini_live: bool = False) -> str | None:
         if self.api_key_cleared:
             return None
         if self.api_key_value:
             cleaned = sanitize_api_token(self.api_key_value)
             if cleaned:
                 return cleaned
+        # Select provider-specific defaults only after resolving the actual destination.
+        url = urlparse(endpoint if endpoint is not None else self.base_url)
+        fallback = "OPENAI_API_KEY"
+        if url.hostname == "generativelanguage.googleapis.com":
+            fallback = "GEMINI_API_KEY" if url.scheme in ("https", "wss") else None
+        elif gemini_live or self.dialect in ("gemini", "gemini_live", "gemini-live"):
+            fallback = None
         for env_name in (
             self.api_key_env,
             "SKYDIVE_LLM_API_KEY",
             "SKYDIVE_API_TOKEN",
             "SKYDIVE_DS_LLM_API_KEY",
-            "OPENAI_API_KEY",
+            fallback,
         ):
             if env_name and (val := os.environ.get(env_name)):
                 if cleaned := sanitize_api_token(val):
@@ -264,7 +272,6 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         os.environ.get("SKYDIVE_LLM_API_KEY")
         or os.environ.get("SKYDIVE_API_TOKEN")
         or os.environ.get("SKYDIVE_DS_LLM_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
     ):
         cfg.llm.api_key_value = v
     if v := (os.environ.get("SKYDIVE_FALLBACK_API_BASE_URL") or os.environ.get("SKYDIVE_FALLBACK_LLM_BASE_URL")):
