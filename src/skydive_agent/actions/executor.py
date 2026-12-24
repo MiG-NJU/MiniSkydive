@@ -741,7 +741,7 @@ def make_platform_executor(
     if resolved == "linux":
         from .linux_executor import LinuxExecutor
 
-        return LinuxExecutor(coord_space=coord_space)
+        return LinuxExecutor(coord_space=coord_space, capture_display=capture_display)
     return MacOSExecutor(coord_space=coord_space)
 
 
@@ -774,7 +774,7 @@ def capture_platform_screen(
     if resolved == "linux":
         from .linux_executor import capture_linux_screen
 
-        return capture_linux_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_linux_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display=display)
     return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
 
 

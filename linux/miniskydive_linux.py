@@ -33,10 +33,12 @@ from PIL import Image
 from skydive_agent.actions.linux_executor import (
     LinuxExecutor,
     capture_linux_screen,
+    get_linux_display_bounds,
     get_linux_primary_bounds,
 )
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.config import normalize_capture_display
 from skydive_agent.types import ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -300,9 +302,13 @@ class MiniSkydiveLinuxClient:
         self.live_on = True
         self.task_active = False
         self.status_label = "Connecting"
-        self.executor = LinuxExecutor(coord_space="pixel")
-
-        self.origin_x, self.origin_y, self.screen_w, self.screen_h = get_linux_primary_bounds()
+        self.capture_display = "primary"
+        self.origin_x = 0
+        self.origin_y = 0
+        self.screen_w = 0
+        self.screen_h = 0
+        self.executor = LinuxExecutor(coord_space="pixel", capture_display=lambda: self.capture_display)
+        self._apply_capture_display("primary")
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
         # IMPORTANT on Ubuntu/GNOME/KDE/Wayland: NEVER use `overrideredirect(True)` on the interactive Floating Bar!
@@ -988,8 +994,30 @@ class MiniSkydiveLinuxClient:
         except Exception:
             pass
 
+    def _apply_capture_display(self, display: str) -> None:
+        """Adopt the backend `capture.display` selector for client capture / click mapping."""
+        try:
+            normalized = normalize_capture_display(display)
+        except ValueError:
+            normalized = "primary"
+        try:
+            if normalized == "primary":
+                ox, oy, sw, sh = get_linux_primary_bounds()
+            else:
+                ox, oy, sw, sh = get_linux_display_bounds(normalized)
+        except Exception as exc:
+            if normalized != "primary":
+                print(f"[LINUX-CONFIG] capture.display={normalized!r} unavailable ({exc}); using primary", flush=True)
+            normalized = "primary"
+            try:
+                ox, oy, sw, sh = get_linux_primary_bounds()
+            except Exception:
+                ox, oy, sw, sh = 0, 0, 1920, 1080
+        self.capture_display = normalized
+        self.origin_x, self.origin_y, self.screen_w, self.screen_h = int(ox), int(oy), int(sw), int(sh)
+
     def _sync_runtime_config_from_backend(self) -> None:
-        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality`)."""
+        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality` / `capture.display`)."""
         http_base = self._http_base()
         try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
@@ -1014,6 +1042,8 @@ class MiniSkydiveLinuxClient:
                 self.jpeg_quality = max(30, min(95, int(cap["jpeg_quality"])))
         except (TypeError, ValueError):
             pass
+        if cap.get("display") is not None:
+            self._apply_capture_display(str(cap["display"]))
 
     async def _network_main(self) -> None:
         import websockets
@@ -1095,6 +1125,7 @@ class MiniSkydiveLinuxClient:
                                     max_edge=self.max_edge,
                                     jpeg_quality=self.jpeg_quality,
                                     seq=seq + 1,
+                                    display=self.capture_display,
                                 )
                             except Exception:
                                 continue
@@ -1256,6 +1287,7 @@ class MiniSkydiveLinuxClient:
                                         max_edge=self.max_edge,
                                         jpeg_quality=self.jpeg_quality,
                                         seq=seq,
+                                        display=self.capture_display,
                                     )
                                     latest_sent_frame["frame"] = fresh
                                     await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, seq) + fresh.jpeg_bytes)

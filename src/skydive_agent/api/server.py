@@ -161,16 +161,23 @@ def _is_loopback_request(req: Request) -> bool:
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
-def _windows_display_inventory() -> list[dict[str, Any]]:
-    """Best-effort Windows monitor inventory for `/v1/config` (`capture.displays`); empty elsewhere."""
-    if sys.platform != "win32":
-        return []
-    try:
-        from ..actions.windows_executor import list_windows_monitors
+def _capture_display_inventory() -> list[dict[str, Any]]:
+    """Best-effort monitor inventory for `/v1/config` (`capture.displays`); empty on unsupported platforms."""
+    if sys.platform == "win32":
+        try:
+            from ..actions.windows_executor import list_windows_monitors
 
-        return list_windows_monitors()
-    except Exception:
-        return []
+            return list_windows_monitors()
+        except Exception:
+            return []
+    if sys.platform.startswith("linux"):
+        try:
+            from ..actions.linux_executor import list_linux_monitors
+
+            return list_linux_monitors()
+        except Exception:
+            return []
+    return []
 
 
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
@@ -224,7 +231,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
                     "display": str(rt.cfg.agent.watch_display),
-                    "displays": _windows_display_inventory(),
+                    "displays": _capture_display_inventory(),
                 },
             }
         )

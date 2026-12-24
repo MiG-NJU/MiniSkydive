@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from PIL import Image
 
+from ..config import normalize_capture_display
 from ..types import ActionCommand, ActionResult, ScreenFrame
 
 LINUX_APP_ALIASES: dict[str, tuple[str, ...]] = {
@@ -186,6 +187,103 @@ def get_linux_primary_bounds() -> tuple[int, int, int, int]:
     return (0, 0, 1920, 1080)
 
 
+def _linux_mss_monitors() -> list[dict[str, Any]]:
+    """Return raw `mss.monitors` dicts (`[0]` = whole virtual screen, `[1:]` = individual displays)."""
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        import mss  # type: ignore[import-not-found]
+
+        with mss.mss() as sct:
+            return [dict(m) for m in (sct.monitors or [])]
+    except Exception:
+        return []
+
+
+def list_linux_monitors() -> list[dict[str, Any]]:
+    """Enumerate Linux monitors in `mss.monitors[1:]` order (X11 / XWayland / Xvfb); `[]` when unavailable."""
+    raw = _linux_mss_monitors()
+    individual = raw[1:] if len(raw) >= 2 else []
+    if not individual:
+        return []
+    primary = get_linux_primary_bounds()
+    monitors: list[dict[str, Any]] = []
+    for index, monitor in enumerate(individual):
+        left = int(monitor.get("left", 0))
+        top = int(monitor.get("top", 0))
+        width = int(monitor.get("width", 0))
+        height = int(monitor.get("height", 0))
+        monitors.append(
+            {
+                "left": left,
+                "top": top,
+                "width": width,
+                "height": height,
+                "is_primary": (left, top, width, height) == primary,
+                "device": str(monitor.get("name") or f"display{index}"),
+            }
+        )
+    return monitors
+
+
+def get_linux_display_bounds(display: str = "primary") -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` pixels of the selected Linux display.
+
+    `display` accepts `'primary'` (default), `'all'` (whole X11 virtual desktop), or a 0-based monitor
+    index in `mss.monitors[1:]` order. Non-primary selection requires an X11/XWayland session with `mss`.
+    """
+    selector = normalize_capture_display(display)
+    if selector == "all":
+        raw = _linux_mss_monitors()
+        if raw:
+            m = raw[0]
+            width, height = int(m.get("width", 0)), int(m.get("height", 0))
+            if width > 0 and height > 0:
+                return (int(m.get("left", 0)), int(m.get("top", 0)), width, height)
+        listed = list_linux_monitors()
+        if listed:
+            left = min(m["left"] for m in listed)
+            top = min(m["top"] for m in listed)
+            right = max(m["left"] + m["width"] for m in listed)
+            bottom = max(m["top"] + m["height"] for m in listed)
+            return (left, top, right - left, bottom - top)
+        return get_linux_primary_bounds()
+    if selector == "primary":
+        for monitor in list_linux_monitors():
+            if monitor.get("is_primary"):
+                return (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+        return get_linux_primary_bounds()
+    index = int(selector)
+    listed = list_linux_monitors()
+    if not listed:
+        raise RuntimeError(
+            f"Cannot select Linux display index {index}: monitor enumeration is unavailable (only 'primary' is supported)"
+        )
+    if index >= len(listed):
+        raise ValueError(f"Linux display index {index} is out of range ({len(listed)} display(s) available)")
+    monitor = listed[index]
+    return (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+
+
+def _select_linux_mss_monitor(monitors: list[dict[str, Any]], selector: str) -> dict[str, Any]:
+    """Pick the `mss.monitors` entry for a normalized selector (`primary` / `all` / index)."""
+    if not monitors:
+        raise RuntimeError("Linux monitor enumeration is unavailable")
+    if selector == "all":
+        return monitors[0]
+    if selector == "primary":
+        return monitors[1] if len(monitors) >= 2 else monitors[0]
+    index = int(selector)
+    individual = monitors[1:]
+    if not individual:
+        raise RuntimeError(
+            f"Cannot select Linux display index {index}: monitor enumeration is unavailable (only 'primary' is supported)"
+        )
+    if index >= len(individual):
+        raise ValueError(f"Linux display index {index} is out of range ({len(individual)} display(s) available)")
+    return individual[index]
+
+
 def coords_to_linux_screen(
     x: int | float,
     y: int | float,
@@ -251,20 +349,31 @@ def capture_linux_screen(
     max_edge: int = 1280,
     jpeg_quality: int = 65,
     seq: int = 0,
+    display: str = "primary",
 ) -> ScreenFrame:
-    """Capture primary Linux desktop screen across X11, Wayland, and Xvfb."""
+    """Capture the selected Linux desktop display (default: primary) across X11, Wayland, and Xvfb.
+
+    `display` accepts `'primary'` (default), `'all'` (whole virtual desktop), or a 0-based monitor index
+    (mss order). Non-primary selection needs python-mss on X11/XWayland; pure Wayland only captures primary.
+    """
+    selector = normalize_capture_display(display)
     # 1. Fast XShm capture via `mss` if installed (works on X11 & XWayland & Xvfb)
     if os.environ.get("DISPLAY") and detect_linux_session_type() != "wayland":
         try:
             import mss  # type: ignore[import-not-found]
 
             with mss.mss() as sct:
-                mon = sct.monitors[1] if len(sct.monitors) >= 2 else sct.monitors[0]
+                mon = _select_linux_mss_monitor([dict(m) for m in (sct.monitors or [])], selector)
                 shot = sct.grab(mon)
                 im = Image.frombytes("RGB", shot.size, shot.rgb)
                 return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
-        except Exception:
-            pass
+        except (ValueError, RuntimeError):
+            raise
+        except Exception as exc:
+            if selector != "primary":
+                raise RuntimeError(f"Linux screen capture failed for display {display!r}: {exc}") from exc
+    elif selector != "primary":
+        raise RuntimeError(f"Linux capture.display {display!r} requires an X11/XWayland session with python-mss")
 
     # 2. Pillow ImageGrab (uses xcb / gnome-screenshot under the hood on modern Pillow)
     try:
@@ -553,11 +662,25 @@ class LinuxExecutor:
         coord_space: str = "pixel",
         bounds_provider: Callable[[], tuple[int, int, int, int]] | None = None,
         runner: Callable[[list[str], bytes | None], subprocess.CompletedProcess[bytes]] | None = None,
+        capture_display: str | Callable[[], str] = "primary",
     ) -> None:
         self.coord_space = coord_space
-        self._bounds_provider = bounds_provider or get_linux_primary_bounds
+        self.capture_display = capture_display
+        self._bounds_provider = bounds_provider
         self._runner = runner
         self._xtest: _XTestFallback | None = None
+
+    def _selected_display(self) -> str:
+        display = self.capture_display
+        return display() if callable(display) else display
+
+    def _display_bounds(self) -> tuple[int, int, int, int]:
+        if self._bounds_provider is not None:
+            return self._bounds_provider()
+        selector = self._selected_display()
+        if selector == "primary":
+            return get_linux_primary_bounds()
+        return get_linux_display_bounds(selector)
 
     def _run_cmd(self, argv: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 5.0) -> subprocess.CompletedProcess[bytes]:
         if self._runner is not None:
@@ -589,7 +712,7 @@ class LinuxExecutor:
             x,
             y,
             frame=frame,
-            bounds=self._bounds_provider(),
+            bounds=self._display_bounds(),
             coord_space=self.coord_space,
         )
 

@@ -73,7 +73,7 @@ active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1280
 jpeg_quality = 60
-# Which Windows display to capture & map clicks to: "primary" (default) | "all" (whole virtual desktop) | 0-based monitor index ("0", "1", ...)
+# Which display to capture & map clicks to (Windows & Linux X11/XWayland): "primary" (default) | "all" (whole virtual desktop) | 0-based monitor index ("0", "1", ...)
 watch_display = "primary"
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true

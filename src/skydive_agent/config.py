@@ -192,7 +192,7 @@ class AgentConfig:
     think_frame_interval_ms: int = 180
     watch_max_edge: int = 1470
     jpeg_quality: int = 65
-    watch_display: str = "primary"  # "primary" (main display) | "all" (virtual desktop) | 0-based monitor index ("0", "1", ...)
+    watch_display: str = "primary"  # "primary" (main display) | "all" (virtual desktop) | 0-based monitor index ("0", "1", ...); Windows & Linux X11/XWayland
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
