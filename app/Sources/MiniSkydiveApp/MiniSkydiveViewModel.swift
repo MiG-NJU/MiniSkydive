@@ -83,6 +83,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     @Published var configBanner: String? = nil
     @Published var isSavingConfig: Bool = false
+    private var appliedVisionDestination: VisionCredentialDestination?
 
     // Multi-device target (macOS Desktop vs Android Phone via ADB)
     @Published var deviceTarget: String = "auto"
@@ -271,6 +272,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
+        appliedVisionDestination = .init(dialect: cfg.llmDialect, baseURL: cfg.llmBaseURL)
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
         virtualCursorEnabled = cfg.virtualCursor
         asrMode = cfg.asrMode
@@ -336,7 +338,17 @@ final class MiniSkydiveViewModel: ObservableObject {
         return String(String.UnicodeScalarView(scalars))
     }
 
+    func selectHTTPVisionPreset(_ preset: HTTPVisionPreset) {
+        let current = VisionCredentialDestination(dialect: llmDialect, baseURL: llmBaseURL)
+        let selected = VisionCredentialDestination(dialect: "deepseek", baseURL: preset.baseURL)
+        if current != selected { llmTokenInput = "" }
+        llmDialect = "deepseek"
+        llmBaseURL = preset.baseURL
+        llmModel = preset.model
+    }
+
     func applyConfig(clearLLMToken: Bool = false, clearASRToken: Bool = false) {
+        guard !isSavingConfig else { return }
         llmBaseURL = Self.sanitizeASCIIIdentifier(llmBaseURL)
         llmModel = Self.sanitizeASCIIIdentifier(llmModel)
         asrEndpoint = Self.sanitizeASCIIIdentifier(asrEndpoint)
@@ -344,14 +356,20 @@ final class MiniSkydiveViewModel: ObservableObject {
         let newLLMTok = Self.sanitizeASCIIIdentifier(llmTokenInput)
         let newASRTok = Self.sanitizeASCIIIdentifier(asrTokenInput)
 
-        if clearLLMToken {
-            KeychainStore.delete(account: llmKeyAccount)
-            llmTokenInput = ""
-            hasSavedLLMToken = false
-        } else if !newLLMTok.isEmpty {
-            KeychainStore.save(account: llmKeyAccount, secret: newLLMTok)
-            llmTokenInput = ""
-            hasSavedLLMToken = true
+        let destination = VisionCredentialDestination(dialect: llmDialect, baseURL: llmBaseURL)
+        // The backend ignores blank URLs rather than clearing the previous endpoint.
+        if destination != appliedVisionDestination && llmBaseURL.isEmpty {
+            configBanner = "Enter an API address before switching connections."
+            return
+        }
+        if destination.requiresCredentialDecision(
+            previous: appliedVisionDestination,
+            hasSavedToken: appliedVisionDestination == nil || hasSavedLLMToken || KeychainStore.load(account: llmKeyAccount) != nil,
+            hasReplacement: !newLLMTok.isEmpty,
+            clearsToken: clearLLMToken
+        ) {
+            configBanner = "Enter a key for the new API address or protocol, or clear the saved key before switching."
+            return
         }
 
         if clearASRToken {
@@ -388,6 +406,16 @@ final class MiniSkydiveViewModel: ObservableObject {
             self.isSavingConfig = false
             switch result {
             case .success(let updated):
+                if clearLLMToken {
+                    KeychainStore.delete(account: llmKeyAccount)
+                } else if let effectiveLLMTok {
+                    KeychainStore.save(account: llmKeyAccount, secret: effectiveLLMTok)
+                }
+                if (clearLLMToken || effectiveLLMTok != nil),
+                   Self.sanitizeASCIIIdentifier(self.llmTokenInput) == newLLMTok {
+                    self.llmTokenInput = ""
+                }
+                self.appliedVisionDestination = .init(dialect: updated.llmDialect, baseURL: updated.llmBaseURL)
                 self.llmDialect = updated.llmDialect
                 self.llmBaseURL = updated.llmBaseURL
                 self.llmModel = updated.llmModel
