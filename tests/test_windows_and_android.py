@@ -1819,3 +1819,176 @@ def test_active_backend_phase_keeps_stop_visible(phase):
     client._ui_tick()
     client.stop_btn.pack_forget.assert_called_once()
     assert not client.task_active
+
+
+def test_relaunch_windows_as_admin_passes_cwd_and_handles_missing_cwd(monkeypatch: Any, tmp_path: Path) -> None:
+    import skydive_agent.actions.windows_executor as win_mod
+
+    shell_calls: list[tuple[Any, ...]] = []
+
+    class _Shell32:
+        def ShellExecuteW(self, hwnd: Any, op: str, file: str, params: str, directory: Any, show: int) -> int:
+            shell_calls.append((op, file, params, directory, show))
+            return 42
+
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32", executable="C:\\MiniSkydive\\python.exe", argv=["a.py"]))
+    monkeypatch.setattr(win_mod, "_get_uipi_dlls", lambda: (None, None, None, _Shell32(), False))
+
+    assert win_mod.relaunch_windows_as_admin(
+        executable="C:\\MiniSkydive\\pythonw.exe",
+        args=["windows\\miniskydive_win.py", "--url", "ws://127.0.0.1:8790/v1/session"],
+        cwd=str(tmp_path),
+        show_cmd=0,
+    ) is True
+    assert shell_calls[-1] == (
+        "runas",
+        "C:\\MiniSkydive\\pythonw.exe",
+        "windows\\miniskydive_win.py --url ws://127.0.0.1:8790/v1/session",
+        str(tmp_path),
+        0,
+    )
+
+    monkeypatch.setattr(win_mod.os, "getcwd", lambda: (_ for _ in ()).throw(FileNotFoundError("deleted cwd")))
+    assert win_mod.relaunch_windows_as_admin() is True
+    assert shell_calls[-1][3] is None
+
+
+def test_windows_restart_as_admin_relaunch_modes(monkeypatch: Any, tmp_path: Path) -> None:
+    module = _stop_client_module()
+    fake_py = tmp_path / "python.exe"
+    fake_pyw = tmp_path / "pythonw.exe"
+    fake_launcher = tmp_path / "MiniSkydive.exe"
+    fake_py.write_bytes(b"")
+    fake_pyw.write_bytes(b"")
+    fake_launcher.write_bytes(b"")
+
+    fake_sys = SimpleNamespace(
+        platform="win32",
+        executable=str(fake_py),
+        argv=["windows\\miniskydive_win.py", "--url", "ws://127.0.0.1:8790/v1/session", "--owns-backend"],
+        frozen=False,
+    )
+    monkeypatch.setattr(module, "sys", fake_sys)
+    monkeypatch.setattr(module, "enable_windows_dpi_awareness", lambda: None)
+    monkeypatch.setattr(module, "get_windows_primary_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(module, "is_windows_admin_or_high_integrity", lambda: False)
+    monkeypatch.setattr(module, "_load_saved_win_settings", lambda: {})
+    monkeypatch.setattr(module.MiniSkydiveWindowsClient, "_refresh_overlay_platform_mask", lambda _self: None)
+    monkeypatch.setattr(module._NO_PROXY_OPENER, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("offline")))
+
+    def _run_case(*, owns_backend: bool, has_launcher: bool, uac_accepted: bool, ws_url: str = "ws://127.0.0.1:8790/v1/session"):
+        buttons: dict[str, Any] = {}
+
+        class _TrackingButton(module._HeadlessTkStub._Widget):
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                super().__init__(*a, **kw)
+                if "text" in kw and "command" in kw:
+                    buttons[kw["text"]] = kw["command"]
+
+        class _TrackingToplevel(module._HeadlessTkStub._Widget):
+            def destroy(self) -> None:
+                self.destroyed = True
+
+        class _TrackingRoot(module._HeadlessTkStub.Tk):
+            def after(self, _ms: int, _fn: Any) -> None:
+                pass
+
+        class _TrackingTk(module._HeadlessTkStub):
+            Tk = _TrackingRoot
+            Button = _TrackingButton
+            Toplevel = _TrackingToplevel
+
+        client = module.MiniSkydiveWindowsClient(ws_url, tk_module=_TrackingTk, owns_backend=owns_backend)
+        relaunch_calls: list[dict[str, Any]] = []
+        quit_calls: list[bool] = []
+
+        def _fake_relaunch(executable: str | None = None, args: list[str] | None = None, *, cwd: str | None = None, show_cmd: int = 1) -> bool:
+            relaunch_calls.append({"executable": executable, "args": args, "cwd": cwd, "show_cmd": show_cmd})
+            return uac_accepted
+
+        client._quit_app = lambda *, shutdown_backend=True: quit_calls.append(bool(shutdown_backend))  # type: ignore[method-assign]
+        monkeypatch.setattr(module, "relaunch_windows_as_admin", _fake_relaunch)
+        monkeypatch.setattr(module, "_find_windows_launcher_exe", lambda: fake_launcher if has_launcher else None)
+
+        client._open_settings_dialog()
+        buttons["🛡 Restart as Admin"]()
+        return relaunch_calls, quit_calls
+
+    script_abs = str(Path(module.__file__).resolve())
+
+    # 1. Launcher-managed mode + UAC accepted -> handoff restarts MiniSkydive.exe elevated and shuts down old backend
+    rc, qc = _run_case(owns_backend=True, has_launcher=True, uac_accepted=True, ws_url="ws://127.0.0.1:8795/v1/session")
+    assert len(rc) == 1
+    assert rc[0]["executable"] == str(fake_pyw)
+    assert rc[0]["args"] == [script_abs, "--relaunch-launcher", str(fake_launcher), "--wait-port", "8795"]
+    assert rc[0]["cwd"] == str(fake_launcher.parent)
+    assert qc == [True]
+
+    # 2. Launcher-managed mode + UAC cancelled -> keep old UI and backend running untouched
+    rc, qc = _run_case(owns_backend=True, has_launcher=True, uac_accepted=False)
+    assert len(rc) == 1
+    assert qc == []
+
+    # 3. External backend (e.g. start_windows.bat) + UAC accepted -> elevate UI only, never shut down backend
+    rc, qc = _run_case(owns_backend=False, has_launcher=True, uac_accepted=True)
+    assert len(rc) == 1
+    assert rc[0]["executable"] == str(fake_pyw)
+    assert rc[0]["args"] == [script_abs, "--url", "ws://127.0.0.1:8790/v1/session", "--owns-backend"]
+    assert qc == [False]
+
+    # 4. Owned backend without MiniSkydive.exe (e.g. MiniSkydive.vbs) -> elevate UI only without killing backend
+    rc, qc = _run_case(owns_backend=True, has_launcher=False, uac_accepted=True)
+    assert len(rc) == 1
+    assert rc[0]["executable"] == str(fake_pyw)
+    assert rc[0]["args"] == [script_abs, "--url", "ws://127.0.0.1:8790/v1/session", "--owns-backend"]
+    assert qc == [False]
+
+
+def test_relaunch_launcher_handoff_waits_for_port_release(monkeypatch: Any, tmp_path: Path) -> None:
+    import socket
+    import threading
+    import time
+
+    module = _stop_client_module()
+    fake_launcher = tmp_path / "MiniSkydive.exe"
+    fake_launcher.write_bytes(b"")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    busy_port = srv.getsockname()[1]
+
+    def _release_soon() -> None:
+        time.sleep(0.35)
+        srv.close()
+
+    t = threading.Thread(target=_release_soon, daemon=True)
+    t.start()
+
+    launched: list[tuple[list[str], dict[str, Any], float]] = []
+    t0 = time.monotonic()
+    monkeypatch.setattr(
+        module.subprocess,
+        "Popen",
+        lambda cmd, **kw: launched.append((list(cmd), dict(kw), time.monotonic() - t0)),
+    )
+
+    module._run_relaunch_launcher_handoff(str(fake_launcher), busy_port, wait_timeout_s=4.0)
+    t.join(timeout=1.0)
+
+    assert len(launched) == 1
+    cmd, kw, elapsed = launched[0]
+    assert cmd == [str(fake_launcher.resolve()), "--port", str(busy_port)]
+    assert kw["cwd"] == str(fake_launcher.parent.resolve())
+    assert elapsed >= 0.45
+    assert elapsed < 3.5
+
+    # Default port 8790 omits redundant --port flag
+    launched.clear()
+    monkeypatch.setattr(module, "_can_bind_loopback_port", lambda _p: True)
+    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    module._run_relaunch_launcher_handoff(str(fake_launcher), 8790, wait_timeout_s=1.0)
+    assert launched[0][0] == [str(fake_launcher.resolve())]
+

@@ -527,7 +527,13 @@ def is_windows_admin_or_high_integrity() -> bool:
     return rid is not None and rid >= SECURITY_MANDATORY_HIGH_RID
 
 
-def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | None = None) -> bool:
+def relaunch_windows_as_admin(
+    executable: str | None = None,
+    args: list[str] | None = None,
+    *,
+    cwd: str | None = None,
+    show_cmd: int = 1,
+) -> bool:
     """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch MiniSkydive elevated."""
     if sys.platform != "win32":
         return False
@@ -537,7 +543,13 @@ def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | N
     exe = executable or sys.executable
     arg_list = list(sys.argv) if args is None else list(args)
     params = subprocess.list2cmdline(arg_list) if arg_list else ""
-    rc = int(shell32.ShellExecuteW(None, "runas", exe, params, None, 1) or 0)
+    work_dir = cwd
+    if work_dir is None:
+        try:
+            work_dir = os.getcwd()
+        except OSError:
+            work_dir = None
+    rc = int(shell32.ShellExecuteW(None, "runas", exe, params, work_dir, int(show_cmd)) or 0)
     return rc > 32
 
 
