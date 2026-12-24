@@ -38,6 +38,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+from ..audio.self_audio import SelfAudioCanceller
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
@@ -561,6 +562,8 @@ class SkydiveAppSession:
 
         self.live_on: bool = True
         self._ptt_audio = bytearray()
+        self._self_audio = SelfAudioCanceller()
+        self._self_audio_logged: bool = False
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
         self._asr_in_flight: int = 0
@@ -1200,6 +1203,15 @@ class SkydiveAppSession:
             self._frame_ready.set()
             return
 
+        if kind == 3:
+            # 24 kHz mono PCM16 of what the host is playing (reference for removing its own sound)
+            if len(payload) % 2 == 0 and self.live_on and not self._realtime_active():
+                self._self_audio.push_reference(resample_pcm16(payload, 24000, 16000), ts)
+                if not self._self_audio_logged and any(payload):
+                    self._self_audio_logged = True
+                    print("[AUDIO] System audio reference active; removing this computer's own sound", flush=True)
+            return
+
         if kind == 2:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
@@ -1209,6 +1221,8 @@ class SkydiveAppSession:
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
                     return
                 pcm16k = resample_pcm16(payload, 24000, self.runtime.cfg.vad.sample_rate)
+                if self.runtime.cfg.vad.sample_rate == 16000:
+                    pcm16k = self._self_audio.process(pcm16k, ts)
                 if not self._audio_logged_nonzero:
                     from ..audio.vad import rms_dbfs
                     db = rms_dbfs(pcm16k)
