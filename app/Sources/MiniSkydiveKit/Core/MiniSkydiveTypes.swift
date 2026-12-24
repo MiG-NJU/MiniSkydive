@@ -238,6 +238,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var llmModel: String
     public var llmHasToken: Bool
     public var virtualCursor: Bool
+    public var cursorCount: Int
+    public var multiCursorEnabled: Bool
     public var asrMode: String
     public var asrEndpoint: String
     public var asrModel: String
@@ -251,6 +253,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         llmModel: String = "",
         llmHasToken: Bool = false,
         virtualCursor: Bool = true,
+        cursorCount: Int = 1,
+        multiCursorEnabled: Bool = true,
         asrMode: String = "local",
         asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
         asrModel: String = "FunAudioLLM/SenseVoiceSmall",
@@ -263,6 +267,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.llmModel = llmModel
         self.llmHasToken = llmHasToken
         self.virtualCursor = virtualCursor
+        self.cursorCount = cursorCount
+        self.multiCursorEnabled = multiCursorEnabled
         self.asrMode = asrMode
         self.asrEndpoint = asrEndpoint
         self.asrModel = asrModel

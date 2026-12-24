@@ -36,6 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
+from ..actions.multi_cursor import CoordinatedExecutor
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
@@ -308,6 +309,12 @@ class _SkydiveWireExecutor:
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
 
+    def _cursor_meta(self, cmd: ActionCommand) -> dict[str, Any]:
+        arb = self._session.runtime.cursor_arbiter
+        cid = arb.assign_cursor(cmd) if len(arb._cursors) > 1 else cmd.args.get("cursor_id")
+        cur = arb.cursor_for(cid)
+        return {"cursor_id": cur.cursor_id, "label": cur.label, "color": cur.color_css}
+
     def _local_executor(self) -> ActionExecutor:
         target = self._session._resolved_target()
         if target == "macos":
@@ -394,6 +401,7 @@ class _SkydiveWireExecutor:
                             ny=round(min(1.0, max(0.0, float(end_pt[1]) / max(1.0, float(fh)))), 4),
                             verb=verb,
                             display=self._session.display_id,
+                            **self._cursor_meta(cmd),
                         )
                     await self._session.emit(
                         "ink.draw",
@@ -481,6 +489,7 @@ class _SkydiveWireExecutor:
                     ny=round(min(1.0, max(0.0, float(ty) / max(1.0, float(fh)))), 4),
                     verb=verb,
                     display=self._session.display_id,
+                    **self._cursor_meta(cmd),
                 )
 
         t_dispatch = time.perf_counter()
@@ -629,6 +638,8 @@ class SkydiveAppSession:
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
         )
+        self.runtime.cursor_arbiter = base_runtime.cursor_arbiter
+        self.runtime.executor = CoordinatedExecutor(self._wire_executor, self.runtime.cursor_arbiter)
         self.runtime.on_event(self._on_runtime_event)
 
     def _now(self) -> float:

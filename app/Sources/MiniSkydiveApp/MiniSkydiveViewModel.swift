@@ -64,7 +64,17 @@ final class MiniSkydiveViewModel: ObservableObject {
             overlay.virtualCursorEnabled = virtualCursorEnabled
             if !virtualCursorEnabled {
                 overlay.hideVirtualCursor()
+            } else if overlay.virtualCursorsPersistent {
+                overlay.presentVirtualCursors()
             }
+        }
+    }
+    @Published var cursorCount: Int {
+        didSet {
+            let clamped = max(1, min(8, cursorCount))
+            if clamped != cursorCount { cursorCount = clamped }
+            defaults.set(clamped, forKey: "ms.cursorCount")
+            overlay.setVirtualCursorCount(clamped)
         }
     }
 
@@ -113,6 +123,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
+        self.cursorCount = max(1, min(8, defaults.integer(forKey: "ms.cursorCount") == 0 ? 4 : defaults.integer(forKey: "ms.cursorCount")))
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
@@ -128,6 +139,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
         overlay.model.routeRepliesToCaptions = routeRepliesToCaptions
         overlay.virtualCursorEnabled = virtualCursorEnabled
+        overlay.setVirtualCursorCount(cursorCount)
         overlay.model.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -273,6 +285,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         llmModel = cfg.llmModel
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
         virtualCursorEnabled = cfg.virtualCursor
+        cursorCount = max(1, min(8, cfg.cursorCount))
         asrMode = cfg.asrMode
         asrEndpoint = cfg.asrEndpoint
         asrModel = cfg.asrModel
@@ -379,6 +392,8 @@ final class MiniSkydiveViewModel: ObservableObject {
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
                 virtualCursor: virtualCursorEnabled,
+                cursorCount: cursorCount,
+                multiCursorEnabled: true,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
@@ -392,6 +407,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.llmBaseURL = updated.llmBaseURL
                 self.llmModel = updated.llmModel
                 self.virtualCursorEnabled = updated.virtualCursor
+                self.cursorCount = max(1, min(8, updated.cursorCount))
                 self.asrMode = updated.asrMode
                 self.asrEndpoint = updated.asrEndpoint
                 self.asrModel = updated.asrModel
@@ -705,6 +721,31 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
     nonisolated func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {
         Task { @MainActor in
             self.overlay.showVirtualCursor(atDisplayPoint: point, verb: verb)
+        }
+    }
+
+    nonisolated func sessionDidMoveVirtualCursor(
+        cursorId: Int,
+        label: String,
+        colorHex: Int,
+        atDisplayPoint point: CGPoint,
+        verb: String
+    ) {
+        Task { @MainActor in
+            self.overlay.showVirtualCursor(cursorId: cursorId, label: label, colorHex: colorHex, atDisplayPoint: point, verb: verb)
+        }
+    }
+
+    nonisolated func sessionDidSelectDisplay(_ displayId: CGDirectDisplayID) {
+        Task { @MainActor in
+            self.overlay.setActiveDisplay(displayId)
+        }
+    }
+
+    nonisolated func sessionDidUpdateCursorCount(_ count: Int, enabled: Bool) {
+        Task { @MainActor in
+            if enabled { self.cursorCount = count }
+            self.overlay.virtualCursorEnabled = enabled && self.virtualCursorEnabled
         }
     }
 

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import signal
+import sys
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -27,7 +28,8 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.android_executor import list_android_devices
-from ..actions.executor import check_platform_permissions, normalize_device_target
+from ..actions.executor import check_platform_permissions, get_macos_logical_bounds, normalize_device_target
+from ..actions.multi_cursor import MAX_CURSORS, MIN_CURSORS, CoordinatedExecutor
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
@@ -77,10 +79,13 @@ class SessionManager:
                 cfg,
                 llm=session_llm,
                 asr=self.base.asr,
-                executor=self.base.executor if self.base._custom_executor else None,
+                executor=self.base._raw_executor if self.base._custom_executor else None,
                 history=HistoryStore(cfg.context.runs_dir, session_id=sid),
                 frame_provider=self.base._frame_provider,
             )
+            # All sessions share one physical pointer -> one arbiter.
+            rt.cursor_arbiter = self.base.cursor_arbiter
+            rt.executor = CoordinatedExecutor(rt._raw_executor, rt.cursor_arbiter)
             self._sessions[sid] = rt
         return rt
 
@@ -164,6 +169,52 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
 
+    def _all_runtimes() -> list[SkyDiveRuntime]:
+        return [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+
+    async def _broadcast_cursor_event(kind: str, **data: Any) -> None:
+        # Cursor overlay events target macOS App sessions only; generic /v1/stream
+        # consumers (tests, headless clients) must not be flooded with cursor syncs.
+        for s in list(sessions._app_sessions.values()):
+            if "virtual_cursor" not in s.client_capabilities:
+                continue
+            try:
+                await s.emit(kind, **data)
+            except Exception:
+                pass
+
+    async def _on_cursor_move_broadcast(
+        cursor_id: int, label: str, color: str, x: float, y: float, verb: str
+    ) -> None:
+        if not rt.cfg.agent.virtual_cursor:
+            return
+        # Arbiter positions live in the 0..10000 normalized action grid, not screen pixels.
+        # Convert to 0..1 display fraction for the Swift overlay's `cursor.move` event.
+        grid = 10000.0
+        await _broadcast_cursor_event(
+            "cursor.move",
+            cursor_id=cursor_id,
+            label=label,
+            color=color,
+            nx=round(max(0.0, min(1.0, x / grid)), 4),
+            ny=round(max(0.0, min(1.0, y / grid)), 4),
+            verb=verb,
+        )
+
+    async def _on_cursors_config_broadcast(count: int, scheduler: str, enabled: bool) -> None:
+        if not rt.cfg.agent.virtual_cursor:
+            return
+        await _broadcast_cursor_event(
+            "cursors.updated",
+            count=count,
+            scheduler=scheduler,
+            enabled=enabled,
+            cursors=rt.cursor_arbiter.snapshot(),
+        )
+
+    rt.cursor_arbiter._on_cursor_move = _on_cursor_move_broadcast
+    rt.cursor_arbiter._on_config_changed = _on_cursors_config_broadcast
+
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         if hasattr(rt.asr, "prewarm"):
@@ -193,6 +244,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                "multi_cursor_enabled": bool(rt.cfg.agent.multi_cursor_enabled),
+                "cursor_count": int(rt.cursor_arbiter.snapshot()["count"]),
+                "cursor_scheduler": str(rt.cfg.agent.cursor_scheduler),
+                "cursors": rt.cursor_arbiter.snapshot(),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -251,8 +306,13 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asr_in["api_key"] = asr_in["token"]
 
         vcur_in = body.get("virtual_cursor")
-        if vcur_in is None and isinstance(body.get("agent"), dict):
-            vcur_in = body["agent"].get("virtual_cursor")
+        agent_in = body.get("agent") if isinstance(body.get("agent"), dict) else {}
+        if vcur_in is None:
+            vcur_in = agent_in.get("virtual_cursor")
+
+        mc_count = body.get("cursor_count", agent_in.get("cursor_count"))
+        mc_enabled = body.get("multi_cursor_enabled", agent_in.get("multi_cursor_enabled"))
+        mc_scheduler = body.get("cursor_scheduler", agent_in.get("cursor_scheduler"))
 
         cap_in = dict(body.get("capture")) if isinstance(body.get("capture"), dict) else {}
         if "max_edge" not in cap_in and body.get("watch_max_edge") is not None:
@@ -264,6 +324,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if mc_count is not None:
+                try:
+                    r.cfg.agent.cursor_count = max(MIN_CURSORS, min(MAX_CURSORS, int(mc_count)))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(mc_enabled, bool):
+                r.cfg.agent.multi_cursor_enabled = mc_enabled
+            if isinstance(mc_scheduler, str) and mc_scheduler.strip():
+                r.cfg.agent.cursor_scheduler = mc_scheduler.strip().lower()
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
@@ -298,11 +367,112 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+        if mc_count is not None or mc_enabled is not None or mc_scheduler is not None:
+            rt.cursor_arbiter.configure(
+                count=rt.cfg.agent.cursor_count,
+                scheduler=rt.cfg.agent.cursor_scheduler,
+                enabled=rt.cfg.agent.multi_cursor_enabled,
+            )
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
+
+    # --------------------------------------------------------- multi-cursor API
+    async def get_cursors(_req: Request) -> JSONResponse:
+        return JSONResponse(rt.cursor_arbiter.snapshot())
+
+    async def update_cursors(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        count = body.get("count", body.get("cursor_count"))
+        enabled = body.get("enabled", body.get("multi_cursor_enabled"))
+        scheduler = body.get("scheduler", body.get("cursor_scheduler"))
+        kw: dict[str, Any] = {}
+        if count is not None:
+            try:
+                kw["count"] = max(MIN_CURSORS, min(MAX_CURSORS, int(count)))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "count must be an integer 1..8"}, status_code=400)
+        if isinstance(enabled, bool):
+            kw["enabled"] = enabled
+        if isinstance(scheduler, str) and scheduler.strip():
+            s = scheduler.strip().lower()
+            if s not in ("priority", "round_robin", "lock"):
+                return JSONResponse({"error": "scheduler must be priority|round_robin|lock"}, status_code=400)
+            kw["scheduler"] = s
+        snap = rt.cursor_arbiter.configure(**kw)
+        for r in _all_runtimes():
+            r.cfg.agent.cursor_count = snap["count"]
+            r.cfg.agent.multi_cursor_enabled = snap["enabled"]
+            r.cfg.agent.cursor_scheduler = snap["scheduler"]
+        for sess in list(sessions._app_sessions.values()):
+            await sess.notify_config_updated()
+        return JSONResponse({"ok": True, **snap})
+
+    async def bind_cursor(req: Request) -> JSONResponse:
+        try:
+            cid = int(req.path_params["cursor_id"])
+        except (TypeError, ValueError, KeyError):
+            return JSONResponse({"error": "invalid cursor_id"}, status_code=400)
+        if not 0 <= cid < rt.cursor_arbiter.snapshot()["count"]:
+            return JSONResponse({"error": "cursor_id out of range"}, status_code=400)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        task_id = str(body.get("task_id") or "") if isinstance(body, dict) else ""
+        if task_id:
+            rt.cursor_arbiter.bind_task(cid, task_id)
+        else:
+            rt.cursor_arbiter.release_task(cid)
+        return JSONResponse({"ok": True, **rt.cursor_arbiter.snapshot()})
+
+    async def cursor_action(req: Request) -> JSONResponse:
+        try:
+            cid = int(req.path_params["cursor_id"])
+        except (TypeError, ValueError, KeyError):
+            return JSONResponse({"error": "invalid cursor_id"}, status_code=400)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        verb = str(body.get("verb") or "").strip()
+        if not verb:
+            return JSONResponse({"error": "missing verb"}, status_code=400)
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        result = await rt.cursor_arbiter.submit(
+            cid,
+            verb,
+            args,
+            executor=rt._raw_executor,
+            frame=rt.latest_frame,
+            priority=int(body.get("priority", 0)),
+            task_id=str(body.get("task_id") or ""),
+        )
+        return JSONResponse({"ok": result.ok, "result": result.to_dict(), "cursors": rt.cursor_arbiter.snapshot()})
+
+    async def coordinate_plan(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
+        outcome = await rt.cursor_arbiter.run_plan(
+            plan,
+            executor=rt._raw_executor,
+            frame=rt.latest_frame,
+        )
+        return JSONResponse(outcome)
 
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
@@ -471,9 +641,18 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             await asyncio.gather(sender, return_exceptions=True)
             target.unsubscribe(q)
 
+    async def _announce_cursors() -> None:
+        # Give the freshly connected app a moment to register its event listener,
+        # then publish all configured virtual cursors so they stay visible on screen.
+        await asyncio.sleep(0.6)
+        arb = rt.cursor_arbiter
+        await _on_cursors_config_broadcast(len(arb.snapshot()["cursors"]), arb.scheduler, arb.enabled)
+        arb.sync_all_cursors(home=True)
+
     async def skydive_session_ws(ws: WebSocket) -> None:
         session = SkydiveAppSession(ws, rt)
         sessions.register_app_session(session)
+        asyncio.create_task(_announce_cursors())
         try:
             await session.run()
         finally:
@@ -514,8 +693,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 rt.cfg.agent.device_target = val
         if "adb_serial" in body and isinstance(body["adb_serial"], str):
             rt.cfg.agent.adb_serial = body["adb_serial"].strip()
-        if not rt._custom_executor:
-            rt.executor = rt._build_default_executor()
+        rt.rebuild_executor()
         rt.sync_target_prompt()
         # Propagate updated target/serial to all live app/console sessions
         for sess in list(sessions._app_sessions.values()):
@@ -600,6 +778,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/cursors", get_cursors, methods=["GET"]),
+            Route("/v1/cursors", update_cursors, methods=["POST"]),
+            Route("/v1/cursors/coordinate", coordinate_plan, methods=["POST"]),
+            Route("/v1/cursors/{cursor_id}/bind", bind_cursor, methods=["POST"]),
+            Route("/v1/cursors/{cursor_id}/action", cursor_action, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),

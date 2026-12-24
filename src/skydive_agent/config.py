@@ -130,7 +130,7 @@ class ASRConfig:
     api_key_env: str = "SKYDIVE_ASR_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
-    language: str = ""
+    language: str = "zh"
     timeout_s: float = 15.0
 
     def api_key(self) -> str | None:
@@ -158,6 +158,10 @@ class AgentConfig:
     adb_path: str = "adb"
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
+    # Multi-virtual-cursor coordination (N logical cursors -> 1 real macOS pointer)
+    multi_cursor_enabled: bool = True
+    cursor_count: int = 4  # 1..8 user-configurable virtual cursors
+    cursor_scheduler: str = "round_robin"  # priority | round_robin | lock
     post_action_settle_ms: int = 250
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
@@ -250,7 +254,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.host = v
     if v := os.environ.get("SKYDIVE_DS_PORT"):
         cfg.server.port = int(v)
-    if v := os.environ.get("SKYDIVE_DS_DIALECT"):
+    if v := (os.environ.get("SKYDIVE_DS_DIALECT") or os.environ.get("SKYDIVE_DS_LLM_DIALECT")):
         cfg.llm.dialect = v
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
@@ -285,6 +289,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.asr.api_key_value = v
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_CURSOR_COUNT"):
+        cfg.agent.cursor_count = max(1, min(8, int(v)))
+    if v := os.environ.get("SKYDIVE_MULTI_CURSOR"):
+        cfg.agent.multi_cursor_enabled = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_CURSOR_SCHEDULER"):
+        cfg.agent.cursor_scheduler = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):
         cfg.agent.device_target = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

@@ -251,6 +251,33 @@ Try “Circle this button on screen” for a temporary overlay, or “Draw a cir
 
 <br />
 
+## Multi-Cursor Collaboration
+
+macOS exposes a single system pointer, so MiniSkydive emulates **up to 8 independent virtual cursors (M1–M8)** on top of one physical pointer:
+
+- **Configurable count**: set `cursor_count = 1..8` in `config.toml` (or the *Virtual mouse count* slider in Settings). Every cursor gets its own label, color, position, and action badge on the overlay (e.g. `M2 click`).
+- **Parallel batch mode**: ask for several cursors to collaborate (e.g. *"Let 3 cursors fill 3 columns of a spreadsheet at the same time"*). The model emits the entire batch in one turn, each line pinned with `@M1`..`@M8` (or `cursor_id=0..7`), such as:
+  ```text
+  @M1 click 240 320
+  @M1 type "Name"
+  @M1 press return
+  @M2 click 430 320
+  @M2 type "Age"
+  @M2 press return
+  ```
+- **Atomic gestures, fair scheduling**: with `cursor_scheduler = "round_robin"`, the arbiter treats each cursor's `click -> type -> press` chain as one atomic gesture, so cursors take turns writing their own targets without stealing each other's keyboard focus. `priority` and `lock` schedulers are also available.
+- **Zero extra latency for single-cursor tasks**: only explicitly cursor-pinned (`@Mn`) actions are batched; regular streaming actions still execute while the model is generating.
+- **HTTP API**: `GET/POST /v1/cursors`, `POST /v1/cursors/{id}/bind`, `POST /v1/cursors/{id}/action`, and `POST /v1/cursors/coordinate` (phase-barrier plans).
+
+## Mandarin ASR Accuracy
+
+Improvements for the built-in on-device SenseVoice-Small ASR:
+
+- **Mandarin decoding by default** (`language = "zh"`): short command utterances no longer misfire language auto-detection.
+- **Audio preprocessing**: DC-offset removal, peak-safe automatic gain for quiet microphones (up to +18 dB), and leading/trailing silence padding so final syllables are not clipped; VAD hangover raised to 450 ms.
+- **Command-vocabulary correction** (`audio/asr_correction.py`): high-precision fixes for common homophone confusions (e.g. 单机 → 点击, 新件 → 新建), app-name casing (`excel` → `Excel`), and stray spaces between Chinese characters.
+- **Optional full-precision model**: drop a fp32 `model.onnx` next to `model.int8.onnx` and it is loaded automatically.
+
 ## Community
 
 Scan a group QR code with WeChat to join the MiniSkydive Discussion Group: Group 3 (valid until December 30, 2026) or Group 2 (valid until December 28, 2026). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.

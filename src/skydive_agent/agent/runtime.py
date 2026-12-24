@@ -28,6 +28,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
+from ..actions.multi_cursor import CoordinatedExecutor, MultiCursorArbiter
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
@@ -43,6 +44,11 @@ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
+})
+# Actions that may be dispatched concurrently in a multi-cursor batch turn.
+_PARALLEL_BATCH_VERBS = frozenset({
+    "move", "click", "double_click", "right_click", "triple_click", "scroll",
+    "drag", "mouse_down", "mouse_up", "type", "press", "hotkey",
 })
 _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
@@ -78,7 +84,13 @@ class SkyDiveRuntime:
         self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
         self.asr: FastASR = asr or make_asr(self.cfg.asr)
         self._custom_executor = executor is not None
-        self.executor: ActionExecutor = executor or self._build_default_executor()
+        self.cursor_arbiter = MultiCursorArbiter(
+            count=self.cfg.agent.cursor_count,
+            scheduler=self.cfg.agent.cursor_scheduler,
+            enabled=self.cfg.agent.multi_cursor_enabled,
+        )
+        self._raw_executor: ActionExecutor = executor or self._build_default_executor()
+        self.executor: ActionExecutor = CoordinatedExecutor(self._raw_executor, self.cursor_arbiter)
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
@@ -295,7 +307,8 @@ class SkyDiveRuntime:
             "dry_run": self.cfg.agent.dry_run,
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "device_target": normalize_device_target(self.cfg.agent.device_target),
-            "executor": type(self.executor).__name__,
+            "executor": type(self._raw_executor).__name__,
+            "multi_cursor": self.cursor_arbiter.snapshot(),
             "permissions": self._check_permissions(),
             "context": self.memory.stats(),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
@@ -321,6 +334,12 @@ class SkyDiveRuntime:
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
         )
+
+    def rebuild_executor(self) -> None:
+        """Rebuild the platform executor while keeping the multi-cursor wrapper intact."""
+        if not self._custom_executor:
+            self._raw_executor = self._build_default_executor()
+            self.executor = CoordinatedExecutor(self._raw_executor, self.cursor_arbiter)
 
     def _check_permissions(self) -> dict[str, Any]:
         target = self._resolved_target()
@@ -1210,11 +1229,31 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                # Multi-cursor parallel batch: actions from one turn are dispatched
+                # together so the arbiter runs each cursor's chain concurrently.
+                parallel_multi = (
+                    self.cursor_arbiter.enabled
+                    and len(self.cursor_arbiter._cursors) > 1
+                    and not early_partial
+                )
+                parallel_tasks: list[tuple[ActionCommand, asyncio.Task[ActionResult]]] = []
+                buffered_cmds: list[ActionCommand] = []
+
+                async def flush_parallel_tasks() -> None:
+                    if not parallel_tasks:
+                        return
+                    pending = list(parallel_tasks)
+                    parallel_tasks.clear()
+                    results = await asyncio.gather(*(t for _, t in pending))
+                    for (_, _), res_i in zip(pending, results):
+                        step_results.append(res_i)
+                        await self._emit("action.result", step=step, **res_i.to_dict())
 
                 async def executor_worker() -> None:
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
+                            await flush_parallel_tasks()
                             return
                         if not self._resume_event.is_set():
                             try:
@@ -1234,6 +1273,12 @@ class SkyDiveRuntime:
                             step_results.append(res)
                             continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                        if parallel_multi and cmd.verb.lower() in _PARALLEL_BATCH_VERBS:
+                            parallel_tasks.append(
+                                (cmd, asyncio.create_task(self.executor.execute(cmd, self._latest_frame)))
+                            )
+                            continue
+                        await flush_parallel_tasks()
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
@@ -1283,13 +1328,35 @@ class SkyDiveRuntime:
                                 break
                             raw_chunks.append(delta)
                             for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
+                                batch_cmd = (
+                                    cmd.verb.lower() in _PARALLEL_BATCH_VERBS
+                                    and "cursor_id" in cmd.args
+                                )
+                                if parallel_multi and (buffered_cmds or batch_cmd):
+                                    buffered_cmds.append(cmd)
+                                else:
+                                    cmd_queue.put_nowait(cmd)
                         if not self._cancel_event.is_set():
                             for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                                batch_cmd = (
+                                    cmd.verb.lower() in _PARALLEL_BATCH_VERBS
+                                    and "cursor_id" in cmd.args
+                                )
+                                if parallel_multi and (buffered_cmds or batch_cmd):
+                                    buffered_cmds.append(cmd)
+                                else:
+                                    cmd_queue.put_nowait(cmd)
+                        # Buffer a parallel batch until the full turn is generated so all
+                        # cursors enter the arbiter together (fair interleaving from line 1).
+                        for buffered_cmd in buffered_cmds:
+                            cmd_queue.put_nowait(buffered_cmd)
+                        buffered_cmds.clear()
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
+                    for _, ptask in parallel_tasks:
+                        ptask.cancel()
+                    parallel_tasks.clear()
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
