@@ -1,6 +1,6 @@
-"""Opt-in paid Google Live smoke test. No screen capture, mic, or real input events.
+"""Opt-in paid realtime smoke test. No screen capture, mic, or real input events.
 
-Run after installing the project with python scripts/smoke_gemini_live.py.
+Run after installing the project with python scripts/smoke_realtime.py --model MODEL.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from PIL import Image
 
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.gemini_live import DEFAULT_LIVE_MODEL, DEFAULT_LIVE_URL
-from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
+from skydive_agent.llm.realtime_bridge import DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL, RealtimeSessionBridge
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
 
@@ -25,7 +25,9 @@ def screen(color: str, seq: int) -> ScreenFrame:
 
 
 async def run(key: str, model: str) -> None:
-    config = LLMConfig(dialect="gemini_live", base_url=DEFAULT_LIVE_URL,
+    google = model.startswith("gemini-")
+    config = LLMConfig(dialect="gemini_live" if google else "openai_realtime",
+                       base_url=DEFAULT_LIVE_URL if google else DEFAULT_OPENAI_URL,
                        model=model, api_key_value=key)
     moves = []
     captions = []
@@ -77,9 +79,12 @@ async def run(key: str, model: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=(DEFAULT_LIVE_MODEL, "gemini-4-live"), default=DEFAULT_LIVE_MODEL)
+    parser.add_argument("--model", required=True, choices=(
+        DEFAULT_LIVE_MODEL, "gemini-4-live", DEFAULT_OPENAI_MODEL, "gpt-realtime-2.1",
+    ))
     args = parser.parse_args()
-    token = os.environ.get("GEMINI_API_KEY") or getpass.getpass()
+    env = "GEMINI_API_KEY" if args.model.startswith("gemini-") else "OPENAI_API_KEY"
+    token = os.environ.get(env) or getpass.getpass()
     if not token:
-        raise SystemExit("A Google AI Studio API key is required")
+        raise SystemExit(f"{env} is required")
     asyncio.run(run(token, args.model))

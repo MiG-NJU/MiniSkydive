@@ -81,11 +81,19 @@ class LLMConfig:
                 return cleaned
         # Select provider-specific defaults only after resolving the actual destination.
         url = urlparse(endpoint if endpoint is not None else self.base_url)
-        fallback = "OPENAI_API_KEY"
-        if url.hostname == "generativelanguage.googleapis.com":
-            fallback = "GEMINI_API_KEY" if url.scheme in ("https", "wss") else None
-        elif gemini_live or self.dialect in ("gemini", "gemini_live", "gemini-live"):
-            fallback = None
+        fallback = None
+        if endpoint is not None or url.scheme in ("ws", "wss"):
+            # A custom realtime gateway needs its own explicitly configured credential.
+            if url.scheme == "wss":
+                host = url.netloc.lower().removesuffix(":443")
+                if host == "generativelanguage.googleapis.com":
+                    fallback = "GEMINI_API_KEY"
+                elif host == "api.openai.com" and not gemini_live:
+                    fallback = "OPENAI_API_KEY"
+        elif url.hostname == "generativelanguage.googleapis.com":
+            fallback = "GEMINI_API_KEY" if url.scheme == "https" else None
+        elif self.dialect not in ("gemini", "gemini_live", "gemini-live"):
+            fallback = "OPENAI_API_KEY"
         for env_name in (
             self.api_key_env,
             "SKYDIVE_LLM_API_KEY",

@@ -155,7 +155,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
   -d '{
     "dialect": "openai_realtime",
     "url": "wss://api.openai.com/v1/realtime",
-    "model": "gpt-4o-realtime-preview",
+    "model": "gpt-realtime-2.1-mini",
     "token": "sk-your-openai-api-key",
     "virtual_cursor": true
   }'
@@ -164,6 +164,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
 > - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-live-1`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
+> - **OpenAI Realtime** uses the GA WebSocket API. Choose `gpt-realtime-2.1-mini` or `gpt-realtime-2.1` and enter your OpenAI API key. Screen images and enabled microphone audio are sent to OpenAI. Replies appear as captions. Desktop actions use tool calls.
 > - **Gemini Live** supports `gemini-live-1` and `gemini-4-live` at `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`. Enter your Google AI Studio key in the key field and keep it out of the URL. Live sends screen frames and enabled microphone audio to Google. Replies appear as captions. Desktop actions use tool calls.
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
 

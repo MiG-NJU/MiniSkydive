@@ -150,7 +150,7 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
     import urllib.request
 
     assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="deepseek-v4")) is None
-    assert resolve_realtime_provider(LLMConfig(dialect="openai_realtime", model="gpt-4o-realtime-preview")) == "openai_realtime"
+    assert resolve_realtime_provider(LLMConfig(dialect="openai_realtime", model="gpt-realtime-2.1-mini")) == "openai_realtime"
     assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="gpt-4o-realtime-preview")) == "openai_realtime"
     assert resolve_realtime_provider(LLMConfig(dialect="gemini_live", model="gemini-2.0-flash-exp")) == "gemini_live"
     assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="gemini-4-live")) == "gemini_live"
@@ -160,7 +160,7 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
         LLMConfig(dialect="openai_realtime", base_url="http://127.0.0.1:8000/v1", model="your-vision-model", api_key_value="sk-w"),
         "openai_realtime",
     )
-    assert oai_def_url == "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
+    assert oai_def_url == "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini"
 
     # Clash / v2rayN Windows System Proxy returns BOTH `socks` and `https`/`http` -> MUST pick HTTP CONNECT (`http://...`)
     # instead of `socks5h://` so Windows never crashes without `python-socks`!
@@ -177,8 +177,8 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
         LLMConfig(dialect="openai_realtime", base_url="https://api.openai.com/v1", model="gpt-4o-realtime-preview", api_key_value="sk-test123"),
         "openai_realtime",
     )
-    assert oai_url == "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
-    assert oai_hdr["OpenAI-Beta"] == "realtime=v1"
+    assert oai_url == oai_def_url  # Retired preview preset migrates to the GA default.
+    assert "openai-beta" not in {name.lower() for name in oai_hdr}
     assert oai_hdr["Authorization"] == "Bearer sk-test123"
 
     gem_url, gem_hdr = build_realtime_endpoint(
@@ -216,144 +216,189 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
 def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
     import websockets
 
-    rt_port = _free_port()
-    received_events: list[dict[str, Any]] = []
-    response_turn = {"n": 0}
-    server_loop_holder: dict[str, Any] = {}
-    stop_srv_evt = threading.Event()
+    received: list[dict[str, Any]] = []
+    handshakes: list[tuple[str, str, bool]] = []
+    ready = threading.Event()
+    stop = threading.Event()
+    initial = _make_jpeg()
+    fresh = _make_jpeg(color=(80, 120, 160))
+    pcm24k = np.arange(2400, dtype="<i2").tobytes()
+    goal = "Click center button"
+    transcript = "语音测试你好"
+    greeting = "你好，OpenAI Realtime 已连接"
+    # Even a valid action on its own line is inert in assistant text.
+    final_reply = "click 30 40 left\n已完成点击确认"
+    call = {
+        "type": "function_call", "name": "desktop_action", "call_id": "call_click",
+        "arguments": json.dumps({"command": "click 500 500 left"}),
+    }
 
     async def _mock_openai_realtime_handler(ws: Any) -> None:
+        request = getattr(ws, "request", None)
+        headers = request.headers if request is not None else ws.request_headers
+        path = request.path if request is not None else ws.path
+        handshakes.append((path, headers.get("Authorization"), "OpenAI-Beta" in headers))
+
+        async def send(event: str, **fields: Any) -> None:
+            await ws.send(json.dumps({"type": event, **fields}))
+
+        async def respond(response_id: str, metadata: dict, text: str = "") -> None:
+            await send("response.created", response={"id": response_id, "status": "in_progress"})
+            if text:
+                for delta in text.splitlines(keepends=True):
+                    await send("response.output_text.delta", response_id=response_id, delta=delta)
+                output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]
+            else:
+                output = [call]
+            await send("response.done", response={"id": response_id, "metadata": metadata, "status": "completed", "output": output})
+
+        await send("session.created", session={"id": "session_1", "type": "realtime"})
+        turn = 0
         async for raw in ws:
-            ev = json.loads(raw)
-            received_events.append(ev)
-            etype = ev.get("type")
-            if etype == "session.update":
-                await ws.send(json.dumps({"type": "session.updated", "session": ev.get("session")}))
-            elif etype == "input_audio_buffer.append":
-                # Simulate Server VAD speech detection + voice transcription + reply on first audio packet!
-                if not any(x.get("type") == "_voice_handled" for x in received_events):
-                    received_events.append({"type": "_voice_handled"})
-                    await ws.send(json.dumps({"type": "input_audio_buffer.speech_started"}))
-                    await ws.send(json.dumps({"type": "input_audio_buffer.speech_stopped"}))
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.input_audio_transcription.completed",
-                                "transcript": "语音测试你好",
-                            }
-                        )
-                    )
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'say "你好，OpenAI Realtime 已连接"\n'}))
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'done "greeted"\n'}))
-                    await ws.send(json.dumps({"type": "response.done"}))
-            elif etype == "response.create":
-                response_turn["n"] += 1
-                if response_turn["n"] == 1:
-                    # Step 1: emit normalized 0..1000 click (500, 500 -> 400, 250 on 800x500 frame!) without `done`
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": "click 500 500 left\n"}))
-                    await ws.send(json.dumps({"type": "response.done"}))
+            event = json.loads(raw)
+            received.append(event)
+            if event["type"] == "session.update":
+                await send("session.updated", session=event["session"])
+            elif event["type"] == "input_audio_buffer.append":
+                await send("input_audio_buffer.speech_started", item_id="voice", audio_start_ms=0)
+                await send("input_audio_buffer.speech_stopped", item_id="voice", audio_end_ms=100)
+                await send("conversation.item.input_audio_transcription.completed", item_id="voice", transcript=transcript)
+                await send("input_audio_buffer.committed", item_id="voice")
+            elif event["type"] == "response.create":
+                turn += 1
+                metadata = event["response"]["metadata"]
+                if turn == 1:
+                    # An interrupted request may arrive after the new voice command.
+                    await respond("late_call", {"request_id": "superseded"})
+                    await respond("voice_reply", metadata, greeting)
+                elif turn == 2:
+                    await respond("click_request", metadata)
                 else:
-                    # Step 2 (after receiving post-action fresh_frame!): verify & finish
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'say "已完成点击确认"\ndone "clicked"\n'}))
-                    await ws.send(json.dumps({"type": "response.done"}))
+                    await respond("confirmation", metadata, final_reply)
+                    await ws.wait_closed()
+                    return
 
-    def _run_mock_rt_server() -> None:
-        async def _serve() -> None:
-            server_loop_holder["ready"] = True
-            async with websockets.serve(_mock_openai_realtime_handler, "127.0.0.1", rt_port):
-                while not stop_srv_evt.is_set():
-                    await asyncio.sleep(0.05)
+    async def serve() -> None:
+        nonlocal port
+        async with websockets.serve(_mock_openai_realtime_handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            ready.set()
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
 
-        asyncio.run(_serve())
-
-    t_srv = threading.Thread(target=_run_mock_rt_server, daemon=True)
-    t_srv.start()
-    while "ready" not in server_loop_holder:
-        time.sleep(0.02)
-
+    port = 0
+    thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True)
+    thread.start()
     try:
+        assert ready.wait(timeout=5)
         cfg = AppConfig()
         cfg.context.runs_dir = str(tmp_path)
         cfg.llm.dialect = "openai_realtime"
-        cfg.llm.base_url = f"ws://127.0.0.1:{rt_port}/v1/realtime"
-        cfg.llm.model = "gpt-4o-realtime-preview"
-        cfg.llm.api_key_value = "sk-local-realtime-test"
-
+        cfg.llm.base_url = f"ws://127.0.0.1:{port}/v1/realtime"
+        cfg.llm.model = "gpt-realtime-2.1-mini"
+        cfg.llm.api_key_value = "mock-realtime-token"
         rt = SkyDiveRuntime(cfg, asr=MockASR("unused"), history=HistoryStore(tmp_path, session_id="rt-oai"))
         app = create_app(runtime=rt)
 
-        with TestClient(app) as client:
-            with client.websocket_connect("/v1/session") as ws:
-                ws.send_json(
-                    {
-                        "type": "session.create",
-                        "data": {
-                            "mode": "drive",
-                            "capabilities": ["fresh_frame", "virtual_cursor"],
-                            "displays": [{"id": 1, "width_pt": 800, "height_pt": 500, "scale": 1.0, "origin": [0, 0]}],
-                        },
-                    }
-                )
-                _ = ws.receive_json()
-                _ = ws.receive_json()
-                ws.send_bytes(MEDIA_HEADER.pack(1, 0.05, 1) + _make_jpeg(800, 500))
+        async def bounded_app(scope, receive, send):
+            async with asyncio.timeout(15 if scope["type"] == "websocket" else None):
+                await app(scope, receive, send)
 
-                # (A) Send live 24kHz PCM audio -> routed directly to OpenAI Realtime WS!
-                pcm24k = np.zeros(2400, dtype=np.int16).tobytes()
-                ws.send_bytes(MEDIA_HEADER.pack(2, 0.10, 1) + pcm24k)
+        with TestClient(bounded_app) as client, client.websocket_connect("/v1/session") as ws:
+            ws.send_json({
+                "type": "session.create",
+                "data": {
+                    "mode": "drive",
+                    "capabilities": ["fresh_frame", "virtual_cursor"],
+                    "displays": [{"id": 1, "width_pt": 800, "height_pt": 500, "scale": 1.0, "origin": [0, 0]}],
+                },
+            })
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_bytes(MEDIA_HEADER.pack(1, 0.05, 1) + initial)
+            ws.send_bytes(MEDIA_HEADER.pack(2, 0.10, 1) + pcm24k)
 
-                saw_voice_transcript = False
-                saw_voice_reply = False
-                for _ in range(30):
-                    ev = ws.receive_json()
-                    if ev["type"] == "live.transcript" and ev["data"]["text"] == "语音测试你好":
-                        saw_voice_transcript = True
-                    elif ev["type"] == "say" and "OpenAI Realtime 已连接" in ev["data"]["text"]:
-                        saw_voice_reply = True
-                    elif ev["type"] == "computer.commands":
-                        # Acknowledge the greeting's done command instead of waiting for a 30s timeout.
-                        results = [{"cmd_id": c["cmd_id"], "ok": True} for c in ev["data"]["cmds"]]
-                        ws.send_json({"type": "computer.command.results", "data": {"results": results}})
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_voice_reply:
-                        break
-                assert saw_voice_transcript and saw_voice_reply
-
-                # (B) Multi-step closed-loop GUI task over OpenAI Realtime + Virtual Agent Cursor!
-                ws.send_json({"type": "input.text.append", "data": {"text": "Click center button"}})
-                executed_lines: list[str] = []
-                cursor_moves: list[dict[str, Any]] = []
-                saw_fresh_pull = False
-                saw_final_say = False
+            commands: list[str] = []
+            cursor_moves: list[dict[str, Any]] = []
+            transcripts: list[str] = []
+            for phase, expected_reply in (("voice", greeting), ("desktop", final_reply)):
+                if phase == "desktop":
+                    ws.send_json({"type": "input.text.append", "data": {"text": goal}})
+                captions: list[str] = []
                 for _ in range(45):
-                    ev = ws.receive_json()
-                    if ev["type"] == "cursor.move":
-                        cursor_moves.append(ev["data"])
-                    elif ev["type"] == "computer.commands":
-                        for c in ev["data"]["cmds"]:
-                            executed_lines.append(c["line"])
-                            ws.send_json(
-                                {
-                                    "type": "computer.command.results",
-                                    "data": {"results": [{"cmd_id": c["cmd_id"], "ok": True, "exec_ms": 9.5}]},
-                                }
-                            )
-                    elif ev["type"] == "media.frame.request":
-                        saw_fresh_pull = True
-                        ws.send_bytes(MEDIA_HEADER.pack(1, 0.4, 2) + _make_jpeg(800, 500, (80, 120, 160)))
-                        ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": 2}})
-                    elif ev["type"] == "say" and "已完成点击确认" in ev["data"]["text"]:
-                        saw_final_say = True
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_final_say:
+                    event = ws.receive_json()
+                    kind, data = event["type"], event["data"]
+                    if kind == "live.transcript" and data.get("role") == "user" and data.get("final"):
+                        transcripts.append(data["text"])
+                    elif kind == "say":
+                        captions.append(data["text"])
+                    elif kind == "cursor.move":
+                        cursor_moves.append(data)
+                    elif kind == "computer.commands":
+                        assert phase == "desktop"
+                        [cmd] = data["cmds"]
+                        commands.append(cmd["line"])
+                        assert commands == ["click 400 250"]
+                        results = [{"cmd_id": cmd["cmd_id"], "ok": True, "exec_ms": 9.5}]
+                        ws.send_json({"type": "computer.command.results", "data": {"results": results}})
+                    elif kind == "media.frame.request":
+                        assert commands == ["click 400 250"]
+                        ws.send_bytes(MEDIA_HEADER.pack(1, 0.4, 2) + fresh)
+                        ws.send_json({"type": "media.frame.result", "data": {"request_id": data["request_id"], "ok": True, "seq": 2}})
+                    elif kind == "error":
+                        raise AssertionError(data)
+                    elif kind == "task.outcome":
+                        assert data["outcome"] == "completed"
                         break
+                else:
+                    raise AssertionError(f"Realtime did not finish {phase} task")
+                assert "".join(captions) == expected_reply
 
-                assert executed_lines == ["click 400 250", 'done "clicked"']
-                assert saw_fresh_pull is True
-                assert saw_final_say is True
-                assert len(cursor_moves) >= 1
-                assert abs(cursor_moves[0]["nx"] - 0.5) < 0.01 and abs(cursor_moves[0]["ny"] - 0.5) < 0.01
+            assert transcripts == [transcript]
+            assert commands == ["click 400 250"]
+            assert cursor_moves
+            assert abs(cursor_moves[0]["nx"] - 0.5) < 0.01
+            assert abs(cursor_moves[0]["ny"] - 0.5) < 0.01
+
+            assert handshakes == [(f"/v1/realtime?model={cfg.llm.model}", "Bearer mock-realtime-token", False)]
+            assert received[0]["type"] == "session.update"
+            session = received[0]["session"]
+            assert session["type"] == "realtime" and session["output_modalities"] == ["text"]
+            beta_fields = {"modalities", "input_audio_format", "input_audio_transcription", "turn_detection", "temperature"}
+            assert beta_fields.isdisjoint(session)
+            audio = session["audio"]["input"]
+            assert audio["format"] == {"type": "audio/pcm", "rate": 24000}
+            assert audio["turn_detection"]["type"] == "server_vad"
+            assert audio["transcription"]["model"] == "gpt-transcribe"
+            [tool] = [tool for tool in session["tools"] if tool["name"] == "desktop_action"]
+            assert tool["type"] == "function" and tool["parameters"]["required"] == ["command"]
+            [chunk] = [event for event in received if event["type"] == "input_audio_buffer.append"]
+            assert base64.b64decode(chunk["audio"]) == pcm24k
+
+            voice, first, followup = [i for i, event in enumerate(received) if event["type"] == "response.create"]
+            assert audio["turn_detection"]["create_response"] is False
+            assert len({received[i]["response"]["metadata"]["request_id"] for i in (voice, first, followup)}) == 3
+            for index in (voice, first, followup):
+                assert "modalities" not in received[index].get("response", {})
+            parts = [
+                part for event in received[:first] if event["type"] == "conversation.item.create"
+                for part in event["item"]["content"]
+            ]
+            assert any(part["type"] == "input_text" and goal in part["text"] for part in parts)
+            initial_url = "data:image/jpeg;base64," + base64.b64encode(initial).decode("ascii")
+            assert any(part["type"] == "input_image" and part["image_url"] == initial_url for part in parts)
+            result_event, image_event = received[first + 1:followup]
+            assert result_event["type"] == image_event["type"] == "conversation.item.create"
+            result = result_event["item"]
+            assert result["type"] == "function_call_output" and result["call_id"] == call["call_id"]
+            assert json.loads(result["output"])["ok"] is True
+            assert image_event["item"]["role"] == "user"
+            [image] = image_event["item"]["content"]
+            assert image["type"] == "input_image" and image["image_url"].startswith("data:image/jpeg;base64,")
+            assert base64.b64decode(image["image_url"].split(",", 1)[1]) == fresh
     finally:
-        stop_srv_evt.set()
-        t_srv.join(timeout=2.0)
+        stop.set()
+        thread.join(timeout=2)
 
 
 # ---------------------------------------------------------------------------

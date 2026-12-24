@@ -32,7 +32,7 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
-from ..llm.realtime_bridge import build_realtime_endpoint, gemini_origin, resolve_realtime_provider
+from ..llm.realtime_bridge import build_realtime_endpoint, realtime_origin, resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -189,10 +189,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def get_config(_req: Request) -> JSONResponse:
         provider = resolve_realtime_provider(rt.cfg.llm)
-        has_token = bool(rt.cfg.llm.api_key())
-        if provider == "gemini_live":
+        if provider:
             _, headers = build_realtime_endpoint(rt.cfg.llm, provider)
-            has_token = bool(headers.get("x-goog-api-key"))
+            has_token = bool(headers.get("x-goog-api-key") or headers.get("Authorization"))
+        else:
+            has_token = bool(rt.cfg.llm.api_key())
         return JSONResponse(
             {
                 "url": rt.cfg.llm.base_url,
@@ -269,7 +270,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
-            previous_origin = gemini_origin(r.cfg.llm)
+            previous_origin = realtime_origin(r.cfg.llm)
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
             if cap_in.get("max_edge") is not None:
@@ -296,8 +297,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
-            elif previous_origin != gemini_origin(r.cfg.llm):
-                # An omitted token may keep an existing key only for the same Live provider.
+            elif previous_origin != realtime_origin(r.cfg.llm):
+                # An omitted token may keep an existing key only for the same realtime provider and gateway.
                 r.cfg.llm.api_key_value = ""
                 r.cfg.llm.api_key_cleared = True
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():

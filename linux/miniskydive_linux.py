@@ -38,7 +38,7 @@ from skydive_agent.actions.linux_executor import (
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.desktop_settings import (
-    confirm_clear_key, migrate_gemini_settings, needs_key_clear, protocol_fields, switching_gemini,
+    confirm_clear_key, migrate_realtime_settings, needs_key_clear, protocol_fields,
 )
 from skydive_agent.types import ScreenFrame
 
@@ -98,7 +98,7 @@ def _load_saved_linux_settings() -> dict[str, Any]:
         if p.is_file():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                migrate_gemini_settings(data)
+                migrate_realtime_settings(data)
                 return data
     except Exception:
         pass
@@ -736,8 +736,13 @@ class MiniSkydiveLinuxClient:
 
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        dialect = str(llm_sec.get("dialect") or "deepseek")
-        dialect_var = tk.StringVar(value="gemini_live" if dialect == "gemini-live" else dialect)
+        previous = {
+            "dialect": llm_sec.get("dialect") or "deepseek",
+            "url": llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1",
+            "model": llm_sec.get("model") or cfg_data.get("model") or "",
+        }
+        migrate_realtime_settings(previous)
+        dialect_var = tk.StringVar(value=previous["dialect"])
         tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         dial_row = tk.Frame(win, bg="#111622")
         dial_row.pack(fill="x", padx=sp(18))
@@ -746,7 +751,7 @@ class MiniSkydiveLinuxClient:
 
         def _on_dialect_selected() -> None:
             nonlocal last_selection
-            if switching_gemini(last_selection, dialect_var.get()):
+            if last_selection != dialect_var.get():
                 key_e.delete(0, "end")
             last_selection = dialect_var.get()
             url, model = protocol_fields(dialect_var.get(), url_e.get(), mod_e.get())
@@ -758,11 +763,9 @@ class MiniSkydiveLinuxClient:
         for lbl_d, val_d in (("HTTP VLM", "deepseek"), ("OpenAI Realtime", "openai_realtime"), ("Gemini Live", "gemini_live")):
             tk.Radiobutton(dial_row, text=lbl_d, variable=dialect_var, value=val_d, command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=(0, sp(10)))
 
-        url_e = add_field("API Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Vision / Realtime Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        url_e = add_field("API Base URL / Realtime WS URL", previous["url"])
+        mod_e = add_field("Vision / Realtime Model ID", previous["model"])
         key_e = add_field("API Key (leave blank to keep for this provider)", "", secret=True)
-        if dialect_var.get() == "gemini_live":
-            _on_dialect_selected()
 
         asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
         tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
@@ -827,8 +830,9 @@ class MiniSkydiveLinuxClient:
                 status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
                 return
             selection = {"dialect": dialect_var.get(), "url": clean_url, "model": clean_model}
+            migrate_realtime_settings(selection)
             clear_key = not clean_key and needs_key_clear(
-                dialect, selection, bool(cfg_data.get("has_token") or llm_sec.get("has_api_key")),
+                previous, selection, bool(cfg_data.get("has_token") or llm_sec.get("has_api_key")),
                 _load_saved_linux_settings(),
             )
             if clear_key and not confirm_clear_key(win):

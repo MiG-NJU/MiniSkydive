@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from skydive_agent.config import LLMConfig
-from skydive_agent.llm.gemini_live import DEFAULT_LIVE_URL, build_setup, parse_tool_action
+from skydive_agent.llm.gemini_live import DEFAULT_LIVE_URL, build_setup
+from skydive_agent.llm.realtime_tools import parse_tool_action
 from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge, build_realtime_endpoint
 from skydive_agent.types import ActionResult, ScreenFrame
 

@@ -155,7 +155,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
   -d '{
     "dialect": "openai_realtime",
     "url": "wss://api.openai.com/v1/realtime",
-    "model": "gpt-4o-realtime-preview",
+    "model": "gpt-realtime-2.1-mini",
     "token": "sk-your-openai-api-key",
     "virtual_cursor": true
   }'
@@ -164,6 +164,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 > **模型与协议说明：**
 > - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-live-1`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
+> - **OpenAI Realtime** 使用正式版 WebSocket API。选择 `gpt-realtime-2.1-mini` 或 `gpt-realtime-2.1`，填入 OpenAI API 密钥。启用后会向 OpenAI 发送屏幕画面和开启的麦克风音频。回复以字幕显示，桌面操作使用工具调用。
 > - **Gemini Live** 选择 `gemini-live-1` 或 `gemini-4-live`，使用 `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`。在密钥栏填写 Google AI Studio 密钥，请勿拼入网址。启用后会向 Google 发送屏幕画面和开启的麦克风音频。回复以字幕显示，桌面操作使用工具调用。
 > - **语音识别模型（ASR）**：默认内置本地 `SenseVoice-Small int8` 流式语音模型（零 API Key 开箱即用），也支持随时切换 **Remote API**（使用原生 Realtime 语音流模式时音频直连实时大模型，无需额外 ASR）。
 
