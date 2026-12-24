@@ -213,4 +213,45 @@ struct MiniSkydiveKitTests {
         engine.stop()
         #expect(engine.isRunning == false)
     }
+
+    @Test("Muting the microphone replaces the voice with silence of the same length")
+    func mutedMicSendsOnlySilence() {
+        let voice = Data([1, 2, 3, 4])
+        let gate = MicMuteGate()
+        var sent: [Data] = []
+        gate.pass(voice) { sent.append($0) }
+        gate.setMuted(true)
+        gate.pass(voice) { sent.append($0) }
+        gate.setMuted(false)
+        gate.pass(voice) { sent.append($0) }
+        #expect(sent == [voice, Data(count: 4), voice])
+    }
+
+    @Test("No sound goes out after muting returns, even if a packet was being sent at that moment")
+    func mutingWaitsForThePacketInFlight() {
+        final class Log: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [String] = []
+            func add(_ entry: String) { lock.withLock { entries.append(entry) } }
+            var all: [String] { lock.withLock { entries } }
+        }
+        let gate = MicMuteGate()
+        let log = Log()
+        let sending = DispatchSemaphore(value: 0)
+        let done = DispatchGroup()
+
+        DispatchQueue.global().async(group: done) {
+            gate.pass(Data([1])) { audio in
+                sending.signal()
+                Thread.sleep(forTimeInterval: 0.2)
+                log.add("sent \(audio[0])")
+            }
+        }
+        sending.wait()
+        gate.setMuted(true)
+        log.add("muted")
+        gate.pass(Data([1])) { log.add("sent \($0[0])") }
+        done.wait()
+        #expect(log.all == ["sent 1", "muted", "sent 0"])
+    }
 }

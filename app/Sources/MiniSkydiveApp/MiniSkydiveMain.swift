@@ -170,7 +170,10 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         toggleBar.target = self
         menu.addItem(toggleBar)
 
-        let toggleLive = NSMenuItem(title: "Toggle Live Voice (⌃Space)", action: #selector(menuToggleLive), keyEquivalent: "")
+        let toggleMic = NSMenuItem(title: "Mute / Unmute Microphone (⌃Space)", action: #selector(menuToggleMic), keyEquivalent: "")
+        toggleMic.target = self
+        menu.addItem(toggleMic)
+        let toggleLive = NSMenuItem(title: "Pause / Resume Voice & Vision", action: #selector(menuToggleLive), keyEquivalent: "")
         toggleLive.target = self
         menu.addItem(toggleLive)
 
@@ -323,6 +326,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuToggleBar() { toggleFloatingPanel(focus: true) }
     @objc private func menuToggleLive() { vm.toggleLive() }
+    @objc private func menuToggleMic() { vm.toggleMic() }
     @objc private func menuToggleDraw() { vm.overlay.toggleDrawMode() }
     @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuOpenHistory() { openHistoryWindow() }
