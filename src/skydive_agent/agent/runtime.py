@@ -37,7 +37,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
-from .reflector import PostActionReflector
+from .reflector import PostActionReflector, ReflectionReport
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -989,6 +989,20 @@ class SkyDiveRuntime:
                     return k
             return 0
 
+        consecutive_reflect_parse_failures = 0
+
+        def _guard_reflection_parse(report: ReflectionReport) -> None:
+            """Allow one malformed reflection to re-ground, but pause after two in a row."""
+            nonlocal consecutive_reflect_parse_failures
+            consecutive_reflect_parse_failures = consecutive_reflect_parse_failures + 1 if report.parse_failed else 0
+            if consecutive_reflect_parse_failures >= 2 and report.decision.should_continue:
+                report.decision = report.decision.model_copy(
+                    update={
+                        "should_continue": False,
+                        "next_action_plan": "Paused after two consecutive unparseable reflection outputs.",
+                    }
+                )
+
         try:
             while step < self.cfg.agent.max_steps_per_task:
                 if self._cancel_event.is_set():
@@ -1628,6 +1642,7 @@ class SkyDiveRuntime:
                     recent_signatures.clear()
                     consecutive_waits = 0
                     from_reflect = True
+                    _guard_reflection_parse(report)
                     if report.evicted_before_call:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
@@ -1715,6 +1730,7 @@ class SkyDiveRuntime:
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
                             )
+                        _guard_reflection_parse(report)
                         if report.evicted_before_call:
                             st = self.memory.stats()
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
