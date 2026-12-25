@@ -1,10 +1,11 @@
 """Post-action low-thinking JSON reflector sharing 100% of the append-only 32K KV-cache prefix."""
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 from ..actions.bash_tool import BashExecResult
 from ..context.history_store import HistoryRecallResult
@@ -12,32 +13,177 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, LLMCallResult
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
-_JSON_OBJ = re.compile(r"\{.*\}", re.S)
+_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*")
+_NESTED_KEYS = ("decision", "reflection", "result", "output", "data", "response", "reflection_result")
+_REFLECTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "task_completed": (
+        "task_completed", "completed", "is_completed", "task_done", "goal_completed", "finished",
+    ),
+    "should_continue": (
+        "should_continue", "need_continue", "needs_continue", "continue", "should_proceed", "keep_going",
+    ),
+    "next_action_plan": (
+        "next_action_plan", "next_step", "next_plan", "next_step_plan", "plan", "next_action",
+        "next_actions", "action_plan",
+    ),
+}
+_ALL_REFLECTION_KEYS = frozenset(k for aliases in _REFLECTION_ALIASES.values() for k in aliases)
+_TRUE_STRINGS = frozenset({"true", "yes", "y", "1", "done", "complete", "completed", "finished", "success", "ok"})
+_FALSE_STRINGS = frozenset({"false", "no", "n", "0", "incomplete", "not done", "not_done", "pending", ""})
+
+
+def _balanced_object_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield `(start, end)` spans of top-level balanced `{...}` blocks, ignoring braces in strings."""
+    n = len(text)
+    for start, ch in enumerate(text):
+        if ch != "{":
+            continue
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(start, n):
+            c = text[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_str = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    yield start, idx + 1
+                    break
+
+
+def _iter_json_dicts(raw: str) -> Iterator[dict[str, Any]]:
+    """Yield candidate JSON objects from model text: strict JSON, fenced JSON, prose-wrapped JSON, Python literals."""
+    text = (raw or "").strip()
+    if not text:
+        return
+    cleaned = _FENCE_RE.sub("", text).strip()
+    for candidate in (text, cleaned):
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+    for start, end in _balanced_object_spans(cleaned):
+        candidate = cleaned[start:end]
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            try:
+                obj = ast.literal_eval(candidate)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                continue
+        if isinstance(obj, dict):
+            yield obj
+    try:
+        obj = ast.literal_eval(cleaned)
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return
+    if isinstance(obj, dict):
+        yield obj
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        m = _JSON_OBJ.search(text)
-        if not m:
-            raise ValueError(f"reflection did not return JSON: {raw[:200]!r}") from None
-        obj = json.loads(m.group(0))
-    if not isinstance(obj, dict):
-        raise ValueError("reflection JSON must be an object")
-    return obj
+    for obj in _iter_json_dicts(raw):
+        return obj
+    raise ValueError(f"reflection did not return JSON: {(raw or '')[:200]!r}")
+
+
+def _coerce_bool(value: Any, default: bool | None) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in _TRUE_STRINGS:
+            return True
+        if s in _FALSE_STRINGS:
+            return False
+    return default
+
+
+def _coerce_plan(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    parts.append(item.strip())
+            elif isinstance(item, dict):
+                parts.append(json.dumps(item, ensure_ascii=False))
+            elif item is not None:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _normalize_reflection_fields(obj: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap nested envelopes and map common key aliases to the canonical 3-key schema."""
+    current = obj
+    for _ in range(2):
+        lowered = {str(k).strip().lower(): v for k, v in current.items()}
+        if any(k in lowered for k in _ALL_REFLECTION_KEYS):
+            break
+        nested = next((lowered[k] for k in _NESTED_KEYS if isinstance(lowered.get(k), dict)), None)
+        if nested is None:
+            break
+        current = nested
+    lowered = {str(k).strip().lower(): v for k, v in current.items()}
+    fields: dict[str, Any] = {}
+    for field, aliases in _REFLECTION_ALIASES.items():
+        for alias in aliases:
+            if alias in lowered and lowered[alias] is not None:
+                fields[field] = lowered[alias]
+                break
+    return fields
 
 
 def parse_reflection_json(raw: str) -> ReflectionDecision:
-    obj = _extract_json_dict(raw)
-    if "need_continue" in obj and "should_continue" not in obj:
-        obj["should_continue"] = obj.pop("need_continue")
-    if "next_step" in obj and "next_action_plan" not in obj:
-        obj["next_action_plan"] = obj.pop("next_step")
-    return ReflectionDecision.model_validate(obj)
+    """Tolerantly parse the slow reflector's JSON (lists, aliases, fences, prose, single quotes)."""
+    last_error: Exception | None = None
+    for obj in _iter_json_dicts(raw):
+        fields = _normalize_reflection_fields(obj)
+        if not fields:
+            continue
+        try:
+            plan = _coerce_plan(fields.get("next_action_plan", ""))
+            task_completed = _coerce_bool(fields.get("task_completed"), None)
+            should_continue = _coerce_bool(fields.get("should_continue"), None)
+            if task_completed is None and should_continue is None:
+                task_completed = not plan
+                should_continue = bool(plan) and not task_completed
+            elif task_completed is None:
+                task_completed = (not should_continue) and not plan
+            elif should_continue is None:
+                should_continue = (not task_completed) and bool(plan)
+            return ReflectionDecision(
+                task_completed=bool(task_completed),
+                should_continue=bool(should_continue),
+                next_action_plan=plan,
+            )
+        except Exception as exc:  # keep scanning other candidate objects before giving up
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise ValueError(f"reflection did not return JSON with task_completed/should_continue/next_action_plan: {(raw or '')[:200]!r}")
 
 
 @dataclass
@@ -66,6 +212,7 @@ class ReflectionReport:
     usage: dict[str, Any]
     messages_sent: int
     evicted_before_call: bool
+    parse_failed: bool = False
 
 
 class PostActionReflector:
@@ -265,9 +412,13 @@ class PostActionReflector:
             raise
         memory.record_usage(res.usage)
 
+        parse_failed = False
         try:
             decision = parse_reflection_json(res.content)
-        except Exception as exc:
+        except Exception:
+            # Never turn a formatting slip into a silent task abort: keep the task runnable with a
+            # generic re-grounding plan, and store a valid JSON reply so the next turn stays in protocol.
+            parse_failed = True
             if not res.content.strip() and res.reasoning_content:
                 decision = ReflectionDecision(
                     task_completed=False,
@@ -277,12 +428,15 @@ class PostActionReflector:
             else:
                 decision = ReflectionDecision(
                     task_completed=False,
-                    should_continue=False,
-                    next_action_plan=f"invalid reflection JSON: {exc}",
+                    should_continue=True,
+                    next_action_plan=(
+                        "Your previous reflection output was not valid JSON. Inspect the latest screenshot: "
+                        'if the goal is complete emit `done "brief summary"`, otherwise execute the immediate next action.'
+                    ),
                 )
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
-        reply_to_store = res.content.strip() or decision.model_dump_json()
+        reply_to_store = res.content.strip() if (res.content.strip() and not parse_failed) else decision.model_dump_json()
         memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
 
         return ReflectionReport(
@@ -293,4 +447,5 @@ class PostActionReflector:
             usage=res.usage,
             messages_sent=len(messages),
             evicted_before_call=evicted,
+            parse_failed=parse_failed,
         )
