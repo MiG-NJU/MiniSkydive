@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install Pillow pytest
+      - run: python -m pip install Pillow numpy pytest
       - run: node --test windows/kurocat/pose.test.mjs
       - run: python -m pytest -q tests/test_native_pet_bridge.py tests/test_pet_protocol.py tests/test_pet_settings.py
       - uses: actions/cache@v4
@@ -34,7 +34,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: kurocat-msvc-v1-${{ hashFiles('windows/kurocat/Cargo.toml') }}
-      - name: Build embedded black cat
+      - name: Build KuroCat renderer
         shell: pwsh
         run: ./windows/kurocat/build.ps1
       - run: python -m pytest -q tests/test_kurocat_runtime.py
@@ -93,9 +93,10 @@ jobs:
   release:
     needs: package
     if: >-
-      github.repository == 'luckily268/MiniSkydive' &&
+      github.repository == 'yin-lf/MiniSkydive' &&
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' && inputs.publish
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
     concurrency:
       group: windows-stable-release
       cancel-in-progress: false
