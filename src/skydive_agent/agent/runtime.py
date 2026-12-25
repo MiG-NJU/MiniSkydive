@@ -1239,21 +1239,26 @@ class SkyDiveRuntime:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
                             t_w0 = time.perf_counter()
-                            wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
+                            wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 15000))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
                                 if not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
-                                    try:
-                                        await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
-                                    except TimeoutError:
-                                        pass
-                                    # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
-                                    rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
-                                    if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
-                                        try:
-                                            await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
-                                        except TimeoutError:
-                                            pass
+                                    deadline = t_w0 + wait_ms / 1000.0
+                                    while (
+                                        time.perf_counter() < deadline
+                                        and not self._cancel_event.is_set()
+                                        and not self._live_speech_event.is_set()
+                                    ):
+                                        if self._live_stream_event.is_set():
+                                            # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
+                                            rem_s = deadline - time.perf_counter()
+                                            if self._live_stream_frames and rem_s > 0.04:
+                                                try:
+                                                    await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
+                                                except TimeoutError:
+                                                    pass
+                                            break
+                                        await asyncio.sleep(0.04)
                                 elif self._live_stream_frames:
                                     # Ongoing continuous animation: observe up to min(wait_ms, 550ms), waking instantly on speech
                                     try:
@@ -1385,8 +1390,20 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                if had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run:
+                    settle_ms = self.cfg.agent.post_action_settle_ms
+                    navigation_like = any(
+                        r.command.verb == "open_url"
+                        or (
+                            r.command.verb == "press"
+                            and any(k in ("enter", "return") for k in r.command.args.get("keys", []))
+                        )
+                        for r in step_results
+                    )
+                    if navigation_like:
+                        settle_ms = max(settle_ms, 800)
+                    if settle_ms > 0:
+                        await asyncio.sleep(settle_ms / 1000.0)
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
