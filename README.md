@@ -4,19 +4,9 @@
 
 MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
 
-[本分支 Releases](https://github.com/yin-lf/MiniSkydive/releases) · [Windows 使用指南](docs/windows.zh-CN.md)
+[**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
 
-## 选择安装方式
-
-- **普通用户** 在本分支 Releases 中下载 `MiniSkydive-Windows-x64-Setup.exe` 并双击。若尚未发布该文件，请使用下方源码流程。上游旧版不包含本分支的改动。
-- **源码用户** 可直接运行下方 CMD 命令。首次语音识别会自动下载缺少的 SenseVoice 权重。
-- **Windows 桌宠** 本分支的安装包内置 KuroCat 经典小黑猫。只需启动 MiniSkydive，左键切换语音条，右键打开面板，按住拖动可调整位置。渲染器不可用时自动使用悬浮球。详见 [桌宠构建说明](windows/kurocat/README.md)。
-
-## 新增交互
-
-点击桌宠或悬浮球开启声波。本地识别支持白名单内的提前打开操作、执行中补充指令以及「暂停」「继续」「取消」。复杂任务需在设置中配置支持图片输入的模型。语音在本地转写，任务文字和截图可能发送给你配置的模型服务。
-
-程序自动检测显示器布局。多屏时视觉操作使用 Windows 主显示器，请将目标窗口放在主屏。单独说「关闭当前浏览器标签页」时，程序只尝试一次选中标签的关闭按钮。若无法识别浏览器或标签，或操作时目标发生变化，程序会停止。此保护针对支持的单标签关闭指令，其他通用操作仍需监督。
+![悬浮球展开语音条，点击声波收回](docs/WIN-001-wave.gif)
 
 ## 第一次使用
 
@@ -27,6 +17,19 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 3. **收回或关麦。** 点声波收回语音条，启用唤醒词时会返回本地待机。要彻底关麦，右键打开面板，点击顶部「关麦」，或连按两次 `Esc`。只想中断当前任务时，点击「停止」或按一次 `Esc`。
 
 **语音条展开后无需重复唤醒，也没有 10 秒限制。** 唤醒词仅适用于「本地识别」和「视觉 HTTP」组合。若不希望待机时使用麦克风，在 **设置 → 语音与控制** 关闭唤醒词并点击「保存并应用」，之后用左键点球开始对话。文字输入始终无需唤醒。
+
+## 桌宠动作
+
+使用[带桌宠的 Windows 测试包](https://github.com/yin-lf/MiniSkydive/actions/workflows/windows-package.yml?query=branch%3Adev)时，只需启动 MiniSkydive。左键点击小黑猫可展开或收回语音条，右键打开面板，按住左键拖动可调整位置。桌宠无法启动时会自动显示悬浮球。
+
+| 助手状态或操作 | 小黑猫的动作 |
+| --- | --- |
+| 开始听指令、思考任务 | 听指令时露出好奇的表情，规划任务时进入思考状态 |
+| 输入文字、按组合键 | 输入时双爪交替敲键盘，按组合键时双爪同时落下 |
+| 移动、点击或拖拽鼠标 | 视线跟随目标，前爪模拟单击、双击、右键或按住拖动 |
+| 滚动页面 | 拨动鼠标滚轮 |
+| 暂停或取消任务 | 停止当前的键鼠动作 |
+| 任务完成或失败 | 成功时露出开心的表情，失败时露出生气的表情 |
 
 ## 可以试试这些指令
 
@@ -89,48 +92,28 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 说话没有响应 | 确认 Windows 已允许访问麦克风。若悬浮球没有绿点，先点球展开语音条，再直接说「打开计算器」。 |
 | 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
-| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/yin-lf/MiniSkydive/releases) 下载。 |
+| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
+[v0.3.3](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.3) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.3/SHA256SUMS.txt)。
 
 ## 从源码开发
 
-使用带 Tkinter 的 Python 3.11+ 和 Git，在 CMD 中运行以下命令。
+准备 Git 和带 Tkinter 的 Python 3.11 或更高版本。在 PowerShell 中运行以下命令。如果已用 VS Code 打开仓库，直接从第三行开始。
 
-```cmd
-git clone https://github.com/yin-lf/MiniSkydive.git
-cd /d MiniSkydive
-call windows\install_windows.bat
-call windows\start_windows.bat --paused
+```powershell
+git clone https://github.com/luckily268/MiniSkydive.git
+cd MiniSkydive
+.\windows\install_windows.bat
+.\windows\preview.bat
 ```
 
-已有 Conda 环境时也可以在仓库根目录运行下列命令，环境名可自行替换。每次启动前激活环境并设置解释器。无需写死代理端口，运行时使用当前环境或系统代理。
+**离线预览** 使用模拟任务，可以调试悬浮球、声波和中文面板。它不会启动后端、采集屏幕或麦克风、访问模型或执行桌面操作。预览设置仅在当前窗口生效。
 
-```cmd
-conda activate miniskydrive
-python -m pip install -e . mss
-python -m pip install --no-deps silero-vad
-set "MINISKYDIVE_PYTHON=%CONDA_PREFIX%\python.exe"
-python -X utf8 windows\launch_windows.py --paused
+要测试真实指令，退出预览后运行以下命令。源码版首次使用本地语音时，如果没有缓存，会尝试下载 SenseVoice 模型。
+
+```powershell
+.\windows\start_windows.bat
 ```
-
-首次启动后右键打开设置，选择本地 ASR，填入你自己的视觉模型地址、模型名和密钥。点击保存并应用。先测试「打开计算器」，再测试「告诉我当前屏幕显示的数字」。第一条只走本地指令，第二条验证模型连接。离线界面预览使用 `windows\preview.bat`。
-
-### 维护者构建安装包
-
-每次推送到 dev 后，GitHub Actions 自动测试并打包。在 Actions → Windows installer → 对应运行记录 → Artifacts 下载测试包，解压后运行 Setup.exe。测试包保留 14 天，不自动合并或发布。
-
-在 GitHub Actions 中选择 **Windows installer → Run workflow** 可以生成公开版构建产物。校验后将 EXE、ZIP 和 SHA256SUMS.txt 一起上传到本仓库 Release。此流程不会自动发布。
-
-本地构建需要 Windows x64、Go 1.21+、Python 3.12 和[桌宠构建工具](windows/kurocat/README.md)。在仓库根目录运行以下命令。构建机需要联网获取依赖和缺失的模型文件。
-
-```cmd
-python -m pip install -e . uv mss
-python -m pip install --no-deps silero-vad
-pwsh -File windows\kurocat\build.ps1
-python windows\package_windows.py
-```
-
-`dist/public` 下生成安装程序、ZIP 和 SHA256SUMS.txt。构建时检查语音模型并解包校验。安装包包含黑猫渲染器和第三方许可。首次启动由安装包自动准备 Python 和依赖，需联网。用户无需单独安装权重或开发工具。
 
 | 开发入口 | 用途 |
 | --- | --- |
