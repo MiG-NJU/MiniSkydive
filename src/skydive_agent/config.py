@@ -67,6 +67,7 @@ class LLMConfig:
     fallback_api_key_value: str = ""
     timeout_s: float = 60.0
     action_max_tokens: int = 768
+    action_reasoning_effort: str = ""  # Optional for OpenAI reasoning models (e.g. "none" | "low"); blank = standard chat model
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
