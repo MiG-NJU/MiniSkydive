@@ -2,11 +2,11 @@
 
 ## Windows 安装与使用
 
-从 [本仓库的最新正式版](https://github.com/yin-lf/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
+从 [本仓库的最新正式版](https://github.com/luckily268/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
 
 ### 打包与正式发布
 
-推送到 `dev` 会自动测试并构建 Windows 测试包。推送到 `yin-lf/MiniSkydive` 的 `main` 后，Windows installer 工作流会在测试、打包和校验通过后自动创建正式标签，上传安装程序、ZIP 和 SHA-256 校验文件，并设为最新正式版。已有版本不会被覆盖。也可以在 GitHub Actions 中手动运行该工作流，选择 `main` 并勾选 `publish` 才会发布。
+推送到 `dev` 会自动测试并构建 Windows 测试包。Fork 仓库仅构建测试包，不发布正式版。推送到 `luckily268/MiniSkydive` 的 `main` 后，Windows installer 工作流会在测试、打包和校验通过后自动创建正式标签，上传安装程序、ZIP 和 SHA-256 校验文件，并设为最新正式版。已有版本不会被覆盖。也可以在 GitHub Actions 中手动运行该工作流，选择 `main` 并勾选 `publish` 才会发布。
 
 版本取最新正式标签的下一个补丁号和源码版本两者中的较大值，跳过预发布标签。未发布的 CI 重建会沿用同一候选版本，用工作流运行编号区分。打包时只写入暂存副本，不会自动提交源码。若要升级主版本或次版本，请同步调整 pyproject.toml 和 src/skydive_agent/__init__.py。发布说明优先读取 docs/releases/vX.Y.Z.md，缺失时由 GitHub 生成。
 
@@ -125,7 +125,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 ## 方式二 · 从源码在 Windows 上运行
 
 ```bat
-git clone https://github.com/yin-lf/MiniSkydive.git
+git clone https://github.com/luckily268/MiniSkydive.git
 cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat

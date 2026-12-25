@@ -4,7 +4,7 @@
 
 MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
 
-[**下载安装版**](https://github.com/yin-lf/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/yin-lf/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/yin-lf/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
+[**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
 
 ![悬浮球展开语音条，点击声波收回](docs/WIN-001-wave.gif)
 
@@ -113,7 +113,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 说话没有响应 | 确认 Windows 已允许访问麦克风。若悬浮球没有绿点，先点球展开语音条，再直接说「打开计算器」。 |
 | 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
-| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/yin-lf/MiniSkydive/releases) 下载。 |
+| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
 [v0.3.4](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.4) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.4/SHA256SUMS.txt)。
 
@@ -122,7 +122,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 准备 Git 和带 Tkinter 的 Python 3.11 或更高版本。在 PowerShell 中运行以下命令。如果已用 VS Code 打开仓库，直接从第三行开始。
 
 ```powershell
-git clone https://github.com/yin-lf/MiniSkydive.git
+git clone https://github.com/luckily268/MiniSkydive.git
 cd MiniSkydive
 .\windows\install_windows.bat
 .\windows\preview.bat
