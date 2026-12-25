@@ -385,6 +385,31 @@ public final class OverlayController {
             return
         }
 
+        if shape == "undo" {
+            let count = max(1, instruction.count ?? 1)
+            inkCanvas?.undo(count: count)
+            model.hasActiveInk = hasVisibleOverlay
+            syncToolbarVisibility()
+            return
+        }
+
+        if shape == "erase" {
+            guard let scr = screen else { return }
+            let pts = Self.projectPoints(instruction: instruction, displaySize: scr.frame.size)
+            guard pts.count >= 2 else { return }
+            let rect = CGRect(
+                x: min(pts[0].x, pts[1].x),
+                y: min(pts[0].y, pts[1].y),
+                width: abs(pts[1].x - pts[0].x),
+                height: abs(pts[1].y - pts[0].y)
+            )
+            inkCanvas?.erase(in: rect)
+            labelLayer?.erase(in: rect)
+            model.hasActiveInk = hasVisibleOverlay
+            syncToolbarVisibility()
+            return
+        }
+
         if shape == "caption" {
             if let text = instruction.text, !text.isEmpty {
                 showCaption(text, ttlMs: instruction.ttlMs)

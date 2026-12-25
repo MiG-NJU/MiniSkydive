@@ -97,6 +97,8 @@ You operate in TWO strictly separated modes indicated by the final user message 
      label X Y "text" [color=...] [bg=on|off] [ttl=MS]  (crisp on-screen text anchored at X Y)
      caption "short live subtitle" [ttl=MS]  (streaming subtitle in the bottom Liquid-Glass bar)
      clear  (dissolve all on-screen ink, labels, and captions)
+     erase X1 Y1 X2 Y2  (erase only on-screen ink strokes and labels intersecting the rectangle from X1,Y1 to X2,Y2 — use this to remove or move a specific part of an existing drawing without clearing the rest!)
+     undo [N]  (undo the last N drawn overlay strokes, default 1 — use this to revert recent strokes before redrawing)
      stroke X1 Y1 X2 Y2 X3 Y3 ...   (__STROKE_HINT__)
      circle CX CY R [SEGMENTS]      (in-app mouse-drag circle when no `color=` option is set)
      ellipse CX CY RX RY [ANGLE]    (in-app mouse-drag oval when no `color=` option is set)

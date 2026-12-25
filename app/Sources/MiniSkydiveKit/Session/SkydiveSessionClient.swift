@@ -439,7 +439,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             y: toDouble(params["y"]),
             nx: toDouble(params["nx"]),
             ny: toDouble(params["ny"]),
-            bg: (params["bg"] as? Bool) ?? true
+            bg: (params["bg"] as? Bool) ?? true,
+            count: (params["count"] as? NSNumber)?.intValue
         )
     }
 

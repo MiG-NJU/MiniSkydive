@@ -20,6 +20,8 @@ _OVERLAY_ALIASES = {
     "highlight": "marker", "ink_marker": "marker",
     "annotate": "label", "subtitle": "caption",
     "clear_ink": "clear", "clear_overlay": "clear", "clear_draw": "clear",
+    "eraser": "erase", "erase_ink": "erase", "erase_rect": "erase",
+    "undo_ink": "undo", "undo_draw": "undo",
 }
 _OVERLAY_OPTIONS = {
     "pen": {"color", "width", "ttl"},
@@ -27,6 +29,8 @@ _OVERLAY_OPTIONS = {
     "label": {"color", "bg", "ttl"},
     "caption": {"ttl"},
     "clear": set(),
+    "erase": set(),
+    "undo": set(),
 }
 _INK_COLORS = {
     "coral", "amber", "sky", "mint", "violet", "white", "ink",
@@ -185,6 +189,25 @@ def _sample_overlay_shape(verb: str, body: str, line: str) -> ActionCommand | No
 def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
     if verb == "clear":
         return ActionCommand(verb=verb, args={}, raw=line) if not body else None
+    if verb == "undo":
+        clean = _strip_inline_comment(body).strip()
+        if not clean:
+            return ActionCommand(verb="undo", args={"count": 1}, raw=line)
+        toks = clean.split()
+        if len(toks) != 1:
+            return None
+        cnt = int(round(float(toks[0])))
+        if cnt < 1:
+            return None
+        return ActionCommand(verb="undo", args={"count": min(cnt, 200)}, raw=line)
+    if verb == "erase":
+        clean = _strip_inline_comment(body).strip()
+        toks = [p for tok in clean.split() for p in re.split(r"[,，;]+", tok) if p.strip().strip("()[]")]
+        if len(toks) != 4:
+            return None
+        x1, y1 = _parse_xy(toks[0], toks[1])
+        x2, y2 = _parse_xy(toks[2], toks[3])
+        return ActionCommand(verb="erase", args={"points": [[x1, y1], [x2, y2]]}, raw=line)
 
     # Peel options from the right. Stop at the closing quote so even literal
     # "ttl=500" inside a subtitle survives, along with spaces and contractions.

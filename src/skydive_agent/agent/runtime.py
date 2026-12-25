@@ -40,7 +40,7 @@ from .prompts import build_system_prompt
 from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
-_OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear", "erase", "undo"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
