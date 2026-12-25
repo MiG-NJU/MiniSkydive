@@ -600,6 +600,7 @@ class SkydiveAppSession:
         self._utterance_emitted_ink: bool = False
         self._esc_monitor: GlobalEscMonitor | None = None
         self._realtime: RealtimeSessionBridge | None = None
+        self._gemini_jobs: dict[str, asyncio.Task[None]] = {}
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
         # and per-session LLM headers/image-dedup tracking (reusing the HTTP pool + ASR client).
@@ -641,9 +642,71 @@ class SkydiveAppSession:
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
+    def _gemini_live_active(self) -> bool:
+        return resolve_realtime_provider(self.runtime.cfg.llm) == "gemini_live"
+
     async def notify_config_updated(self) -> None:
+        await self._cancel_gemini_jobs()
         if self._realtime is not None:
             await self._realtime.on_config_updated()
+
+    async def _gemini_refresh_frame(self) -> ScreenFrame | None:
+        """A paused companion streams only one baseline, which may be arbitrarily old."""
+        frame = self.latest_app_frame
+        if self.runtime.cfg.agent.dry_run:
+            return frame or self._provide_latest_frame(self.latest_app_seq)
+        if self._resolved_target() == "android":
+            return await self._capture_fresh_frame(self.latest_app_seq + 1)
+        if frame is not None and self.live_on and time.monotonic() - self._last_app_frame_at < 0.5:
+            return frame
+        if "fresh_frame" not in self.client_capabilities:
+            # The generic getter may synthesize a blank fallback on capture
+            # failure. Never use it as proof of a live screen.
+            return None
+        previous = self.latest_app_seq
+        fresh = await self._capture_fresh_frame(previous + 1)
+        if fresh is None or fresh.seq <= previous:
+            return None
+        return self.latest_app_frame if self.latest_app_seq > fresh.seq else fresh
+
+    async def _cancel_gemini_jobs(self) -> None:
+        pending = list(self._gemini_jobs.values())
+        self._gemini_jobs.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _queue_gemini(self, *, goal: str = "", frame: ScreenFrame | None = None, ratio: float = 0.0) -> None:
+        # The session reader must stay available for frame results, ACKs and Stop.
+        kind = "text" if goal else "frame"
+        if frame is not None and kind in self._gemini_jobs:
+            return
+
+        async def run() -> None:
+            try:
+                bridge = self._ensure_realtime_bridge()
+                if frame is not None:
+                    await bridge.push_frame(frame, ratio)
+                    return
+                if ("fresh_frame" in self.client_capabilities and not self.runtime.cfg.agent.dry_run
+                        and self._resolved_target() != "android" and not match_instant_clear(goal)):
+                    # Refresh after connection setup, which can outlast the cached frame.
+                    if not await bridge.ensure_connected():
+                        await self.emit("error", code="realtime", message="Gemini Live connection failed.")
+                        return
+                    if await self._gemini_refresh_frame() is None:
+                        await self.emit("error", code="realtime", message="Current screenshot unavailable.")
+                        return
+                if self._gemini_jobs.get(kind) is asyncio.current_task() and self._gemini_live_active():
+                    await bridge.submit_text(goal)
+            except Exception:
+                await self.emit("error", code="realtime", message="Gemini Live input failed.")
+            finally:
+                if self._gemini_jobs.get(kind) is asyncio.current_task():
+                    del self._gemini_jobs[kind]
+
+        self._gemini_jobs[kind] = asyncio.create_task(run())
 
     def _ensure_realtime_bridge(self) -> RealtimeSessionBridge:
         if self._realtime is None:
@@ -669,6 +732,9 @@ class SkydiveAppSession:
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
                 latest_frame_getter=lambda: self.latest_app_frame or self._provide_latest_frame(self.latest_app_seq),
                 fresh_frame_capturer=self._capture_fresh_frame,
+                post_action_settle_ms_getter=lambda: (
+                    0 if self.runtime.cfg.agent.dry_run else self.runtime.cfg.agent.post_action_settle_ms
+                ),
                 action_executor=self._wire_executor.execute,
                 event_emitter=self.emit,
                 label_setter=self.set_label,
@@ -1013,6 +1079,11 @@ class SkydiveAppSession:
                 pass
         if source != "voice":
             self._pending_asr_elapsed_ms = None
+        gemini_text = self._gemini_live_active()
+        if gemini_text:
+            await self._cancel_gemini_jobs()
+            if self._active_task_id and self._realtime is not None:
+                await self._realtime.cancel_current(reason="superseded_by_new_input")
         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
         if not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
@@ -1022,6 +1093,9 @@ class SkydiveAppSession:
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
             await self.emit("ink.draw", shape="clear", params={})
         self._utterance_emitted_ink = False
+        if gemini_text:
+            self._queue_gemini(goal=goal)
+            return
         # Only wait for App ScreenCaptureKit frame on non-macOS or dry-run; on macOS live drive,
         # local capture_macos_screen grabs the Retina screen in ~70ms without a 1.5s stall!
         if (
@@ -1296,10 +1370,11 @@ class SkydiveAppSession:
                 self.display_id = d["display"]
             if self._realtime_active():
                 if self.live_on:
-                    await self._ensure_realtime_bridge().push_frame(
-                        frame,
-                        float(d.get("change_ratio") or 0.0),
-                    )
+                    ratio = float(d.get("change_ratio") or 0.0)
+                    if self._gemini_live_active():
+                        self._queue_gemini(frame=frame, ratio=ratio)
+                    else:
+                        await self._ensure_realtime_bridge().push_frame(frame, ratio)
                 return
             await self._maybe_trigger_screen_watch(d, frame_override=frame)
             return
@@ -1322,6 +1397,9 @@ class SkydiveAppSession:
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
+                    await self._cancel_gemini_jobs()
+                    if self._realtime is not None and self._gemini_live_active():
+                        await self._realtime.cancel_current(reason="drive_consent_revoked")
                     await self.runtime.stop_current(reason="drive_consent_revoked")
                     self.mode = "dry-run"
                     self.runtime.cfg.agent.dry_run = True
@@ -1360,6 +1438,7 @@ class SkydiveAppSession:
             return
 
         if etype == "live.stop":
+            await self._cancel_gemini_jobs()
             self.live_on = False
             self._discard_pending_speech()
             if self._realtime is not None:
@@ -1387,6 +1466,7 @@ class SkydiveAppSession:
             return
 
         if etype == "computer.input.nack":
+            await self._cancel_gemini_jobs()
             self._discard_pending_speech()
             scope = str(d.get("scope", "user"))
             self._watch_paused_by_escape = True
@@ -1409,6 +1489,9 @@ class SkydiveAppSession:
             rec = self._tasks.get(tid)
             if not rec:
                 return
+            if self._realtime is not None and tid == self._active_task_id and self._gemini_live_active():
+                await self._cancel_gemini_jobs()
+                await self._realtime.cancel_current(reason=etype)
             await self.runtime.stop_current(reason=etype)
             if etype == "task.activate":
                 await self._start_task(rec["title"], source="task_reactivate")
@@ -1571,7 +1654,9 @@ class SkydiveAppSession:
                     frame.jpeg_bytes,
                 )
                 self._local_watch_prev_gray = gray
-                if true_ratio > 0.0:
+                if self._gemini_live_active():
+                    await self._ensure_realtime_bridge().push_frame(frame, true_ratio)
+                elif true_ratio > 0.0:
                     await self._maybe_trigger_screen_watch(
                         {"seq": seq, "width": fw, "height": fh, "changed_rect": rect, "change_ratio": true_ratio},
                         frame_override=frame,
@@ -1589,13 +1674,14 @@ class SkydiveAppSession:
 
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc on macOS."""
-        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
-        if not busy and not is_double:
+        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or "text" in self._gemini_jobs
+        if not busy and not is_double and not (self._realtime and self._gemini_live_active() and self._realtime.busy):
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
         asyncio.create_task(self._handle_global_esc(is_double))
 
     async def _handle_global_esc(self, is_double: bool) -> None:
+        await self._cancel_gemini_jobs()
         self._watch_paused_by_escape = True
         self._discard_pending_speech()
         if self._realtime is not None:
@@ -1640,6 +1726,7 @@ class SkydiveAppSession:
             if self._esc_monitor is not None:
                 self._esc_monitor.stop()
                 self._esc_monitor = None
+            await self._cancel_gemini_jobs()
             self._discard_pending_speech()
             if self._realtime is not None:
                 await self._realtime.aclose()

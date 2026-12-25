@@ -185,7 +185,7 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
         LLMConfig(dialect="gemini_live", base_url="", model="gemini-4-live", api_key_value="AIzaSyTest"),
         "gemini_live",
     )
-    assert "BidiGenerateContent" in gem_url and "key=AIzaSyTest" in gem_url
+    assert "BidiGenerateContent" in gem_url and "key=" not in gem_url and "AIzaSyTest" not in gem_url
     assert gem_hdr["x-goog-api-key"] == "AIzaSyTest"
 
     # Official HTTP OpenAI / Gemini endpoints must NOT receive vLLM-only `chat_template_kwargs`
@@ -310,6 +310,10 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                         saw_voice_transcript = True
                     elif ev["type"] == "say" and "OpenAI Realtime 已连接" in ev["data"]["text"]:
                         saw_voice_reply = True
+                    elif ev["type"] == "computer.commands":
+                        # Acknowledge the greeting's done command instead of waiting for a 30s timeout.
+                        results = [{"cmd_id": c["cmd_id"], "ok": True} for c in ev["data"]["cmds"]]
+                        ws.send_json({"type": "computer.command.results", "data": {"results": results}})
                     elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_voice_reply:
                         break
                 assert saw_voice_transcript and saw_voice_reply
@@ -360,55 +364,38 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
 
     gem_port = _free_port()
     gem_received: list[dict[str, Any]] = []
-    client_turns = {"n": 0}
-    ready_holder: dict[str, bool] = {}
+    ready_evt = threading.Event()
     stop_evt = threading.Event()
+    initial_jpeg = _make_jpeg(800, 500)
+    fresh_jpeg = _make_jpeg(800, 500, (90, 60, 40))
+    goal = "Click center button"
+    call = {"id": "click1", "name": "desktop_action", "args": {"command": "click 500 500 left"}}
+    spoken_command = "click 30 40 left\n"
+    reply = "Gemini Live 已完成点击"
 
     async def _mock_gemini_live_handler(ws: Any) -> None:
         async for raw in ws:
             ev = json.loads(raw)
             gem_received.append(ev)
+            realtime = ev.get("realtimeInput", {})
             if "setup" in ev:
                 await ws.send(json.dumps({"setupComplete": {}}))
-                await ws.send(
-                    json.dumps(
-                        {
-                            "sessionResumptionUpdate": {
-                                "newHandle": "gem_resume_token_001",
-                                "resumable": True,
-                            }
-                        }
-                    )
-                )
-            elif "clientContent" in ev:
-                client_turns["n"] += 1
-                if client_turns["n"] == 1:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": "click 250 500 left\n"}]},
-                                    "turnComplete": True,
-                                }
-                            }
-                        )
-                    )
-                else:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": 'say "Gemini Live 多步执行成功"\ndone "ok"\n'}]},
-                                    "turnComplete": True,
-                                }
-                            }
-                        )
-                    )
+                await ws.send(json.dumps({"sessionResumptionUpdate": {"newHandle": "mock-handle", "resumable": True}}))
+            elif "text" in realtime:
+                await ws.send(json.dumps({"toolCall": {"functionCalls": [call]}}))
+            elif "toolResponse" in ev:
+                # Neither model text nor speech transcriptions are executable actions.
+                await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "click 10 20 left\n"}]}}}))
+                await ws.send(json.dumps({"serverContent": {"outputTranscription": {"text": spoken_command}}}))
+                await ws.send(json.dumps({"serverContent": {"outputTranscription": {"text": reply, "finished": True}}}))
+                await ws.send(json.dumps({"serverContent": {"turnComplete": True}}))
+                await ws.wait_closed()
+                return
 
     def _run_gem_server() -> None:
         async def _serve() -> None:
-            ready_holder["ok"] = True
             async with websockets.serve(_mock_gemini_live_handler, "127.0.0.1", gem_port):
+                ready_evt.set()
                 while not stop_evt.is_set():
                     await asyncio.sleep(0.05)
 
@@ -416,8 +403,7 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
 
     t_srv = threading.Thread(target=_run_gem_server, daemon=True)
     t_srv.start()
-    while "ok" not in ready_holder:
-        time.sleep(0.02)
+    assert ready_evt.wait(timeout=5)
 
     try:
         cfg = AppConfig()
@@ -430,7 +416,12 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
         rt = SkyDiveRuntime(cfg, asr=MockASR("unused"), history=HistoryStore(tmp_path, session_id="rt-gem"))
         app = create_app(runtime=rt)
 
-        with TestClient(app) as client:
+        # Bound blocking receives if either side stops advancing the protocol.
+        async def _bounded_app(scope, receive, send):
+            async with asyncio.timeout(15 if scope["type"] == "websocket" else None):
+                await app(scope, receive, send)
+
+        with TestClient(_bounded_app) as client:
             with client.websocket_connect("/v1/session") as ws:
                 ws.send_json(
                     {
@@ -446,15 +437,14 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                 _ = ws.receive_json()
 
                 # Push screen frame + meta AND 24kHz audio chunk -> verify 16kHz audio + JPEG video forwarded to Gemini Live!
-                ws.send_bytes(MEDIA_HEADER.pack(1, 0.05, 1) + _make_jpeg(800, 500))
+                ws.send_bytes(MEDIA_HEADER.pack(1, 0.05, 1) + initial_jpeg)
                 ws.send_json({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "width": 800, "height": 500, "change_ratio": 0.4}})
                 ws.send_bytes(MEDIA_HEADER.pack(2, 0.10, 1) + np.zeros(2400, dtype=np.int16).tobytes())
 
-                # Trigger 2-step GUI task
-                ws.send_json({"type": "input.text.append", "data": {"text": "Click left pane"}})
+                ws.send_json({"type": "input.text.append", "data": {"text": goal}})
 
                 cmds_seen: list[str] = []
-                gem_said = False
+                captions: list[str] = []
                 for _ in range(45):
                     ev = ws.receive_json()
                     if ev["type"] == "computer.commands":
@@ -462,26 +452,49 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                             cmds_seen.append(c["line"])
                             ws.send_json({"type": "computer.command.results", "data": {"results": [{"cmd_id": c["cmd_id"], "ok": True}]}})
                     elif ev["type"] == "media.frame.request":
-                        ws.send_bytes(MEDIA_HEADER.pack(1, 0.3, 2) + _make_jpeg(800, 500, (90, 60, 40)))
+                        assert cmds_seen == ["click 400 250"]
+                        ws.send_bytes(MEDIA_HEADER.pack(1, 0.3, 2) + fresh_jpeg)
                         ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": 2}})
-                    elif ev["type"] == "say" and "Gemini Live 多步执行成功" in ev["data"]["text"]:
-                        gem_said = True
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and gem_said:
+                    elif ev["type"] == "say":
+                        captions.append(ev["data"]["text"])
+                    elif ev["type"] == "error":
+                        raise AssertionError(ev["data"])
+                    elif ev["type"] == "task.outcome":
+                        assert ev["data"]["outcome"] == "completed"
                         break
+                else:
+                    raise AssertionError("Gemini did not finish the task")
 
-                # 250/1000 of 800 -> 200, 500/1000 of 500 -> 250 (`X` horizontal first, `Y` vertical second!)
-                assert cmds_seen == ["click 200 250", 'done "ok"']
-                assert gem_said is True
+                assert cmds_seen == ["click 400 250"]
+                assert captions == [spoken_command + reply]
 
-                # Verify setup, 16kHz resampled PCM audio, and JPEG video chunks reached Gemini Live server
-                assert any("setup" in m and m["setup"]["model"] == "models/gemini-4-live" for m in gem_received)
-                audio_msgs = [m for m in gem_received if "realtimeInput" in m and "audio" in m["realtimeInput"]]
-                assert audio_msgs and audio_msgs[0]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
-                raw_16k = base64.b64decode(audio_msgs[0]["realtimeInput"]["audio"]["data"])
-                # 2400 samples @ 24kHz (4800 bytes) -> 1600 samples @ 16kHz (3200 bytes)
-                assert abs(len(raw_16k) - 3200) <= 4
-                video_msgs = [m for m in gem_received if "realtimeInput" in m and "video" in m["realtimeInput"]]
-                assert video_msgs and video_msgs[0]["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
+                setup = gem_received[0]["setup"]
+                assert setup["model"] == f"models/{cfg.llm.model}"
+                assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+                assert "inputAudioTranscription" in setup and "outputAudioTranscription" in setup
+                assert any(
+                    fn["name"] == call["name"] and fn["behavior"] == "BLOCKING"
+                    for tool in setup["tools"]
+                    for fn in tool.get("functionDeclarations", [])
+                )
+                assert not any("clientContent" in ev for ev in gem_received)
+                inputs = [ev["realtimeInput"] for ev in gem_received if "realtimeInput" in ev]
+                assert [item["text"] for item in inputs if "text" in item] == [goal]
+                [audio] = [item["audio"] for item in inputs if "audio" in item]
+                assert audio["mimeType"] == "audio/pcm;rate=16000"
+                # 2400 samples at 24 kHz become 1600 PCM16 samples at 16 kHz.
+                assert abs(len(base64.b64decode(audio["data"])) - 3200) <= 4
+                videos = [item["video"] for item in inputs if "video" in item]
+                assert all(video["mimeType"] == "image/jpeg" for video in videos)
+                assert base64.b64decode(videos[0]["data"]) == initial_jpeg
+                [tool_response] = [ev["toolResponse"] for ev in gem_received if "toolResponse" in ev]
+                [result] = tool_response["functionResponses"]
+                assert result["id"] == call["id"] and result["name"] == call["name"]
+                assert result["response"]["ok"] is True
+                assert result["response"]["screenUpdated"] is True
+                [part] = result["parts"]
+                assert part["inlineData"]["mimeType"] == "image/jpeg"
+                assert base64.b64decode(part["inlineData"]["data"]) == fresh_jpeg
     finally:
         stop_evt.set()
         t_srv.join(timeout=2.0)

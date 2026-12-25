@@ -149,7 +149,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
     "asr": { "mode": "local" }
   }'
 
-# Example 2: Full-duplex OpenAI Realtime API (or dialect="gemini_live" for Gemini Live)
+# Example 2: Full-duplex OpenAI Realtime API
 curl -X POST http://127.0.0.1:8790/v1/config \
   -H "Content-Type: application/json" \
   -d '{
@@ -163,7 +163,10 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
-> - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
+> - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-live-1`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
+> - **Gemini Live** supports `gemini-live-1` and `gemini-4-live` at `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`. Enter your Google AI Studio key in the key field and keep it out of the URL. Live sends screen frames and enabled microphone audio to Google. Replies appear as captions. Desktop actions use serialized tool calls with post-action screenshots.
+> - **Multi-step Gemini tasks.** Default mode is fast (`BLOCKING`, no thinking). For multi-step GUI layout or precise targeting, set `gemini_live_thinking = true` under `[llm]` in `config.toml` and restart the backend to opt the two official models into [LOW reasoning](https://aistudio.google.com/docs/live-api/thinking) (`NON_BLOCKING` wire mode, still executed strictly one step at a time). Expect higher latency and potentially higher API cost.
+> - **Screens and gateways.** Text requests can pull fresh frames while Live is paused. Custom Gemini gateways must accept `x-goog-api-key` in the handshake.
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
 
 <br />
