@@ -15,6 +15,11 @@ import subprocess
 import tempfile
 import zipfile
 
+if __package__:
+    from .release_version import archive_version, stamp
+else:
+    from release_version import archive_version, stamp
+
 from PIL import Image
 from skydive_agent.audio.asr import resolve_sensevoice_dir, ensure_sensevoice_model
 from skydive_agent.audio.vad import _locate_silero_onnx
@@ -67,7 +72,9 @@ def build(uv: Path, models: Path) -> None:
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
                      "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
-                     "windows/install_windows.bat", "windows/uninstall.ps1", "windows/pet_bubbles.py", "src/skydive_agent/agent/planner.py"):
+                     "windows/install_windows.bat", "windows/uninstall.ps1", "windows/pet_bubbles.py", "src/skydive_agent/agent/planner.py",
+                     "src/skydive_agent/agent/policy.py", "src/skydive_agent/context/layers.py",
+                     "src/skydive_agent/skill_install.py"):
             copy(ROOT / name, pkg / name)
         for feature in ("ocr", "annotate", "clipboard", "hands", "multiclick"):
             for entry in ("server.py", "skill.json"):
@@ -113,12 +120,15 @@ def build(uv: Path, models: Path) -> None:
         compile_go(pkg / "MiniSkydive.exe", "./cmd/launcher", gui=True)
         archive = stage / "MiniSkydive-Windows-x64.zip"
         installer = stage / "MiniSkydive-Windows-x64-Setup.exe"
+        version = stamp(pkg, output / archive.name)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as bundle:
             for path in sorted(pkg.rglob("*")):
                 if path.is_file():
                     if re.search(rb"sk-[0-9a-fA-F]{32}", path.read_bytes()):
                         raise ValueError(f"Possible API key in package: {path.name}")
                     bundle.write(path, path.relative_to(stage))
+        if archive_version(archive) != version:
+            raise ValueError("Unexpected portable version")
         copy(archive, launcher / "cmd/installer/payload.zip")
         compile_go(installer, "./cmd/installer")
         verify = stage / "extracted"

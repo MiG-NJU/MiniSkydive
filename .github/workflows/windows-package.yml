@@ -3,6 +3,12 @@ on:
   push:
     branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "构建成功后发布为最新正式版（仅 main）"
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 jobs:
@@ -43,9 +49,13 @@ jobs:
 
   package:
     needs: kurocat-renderer
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -60,7 +70,15 @@ jobs:
         with:
           name: MiniSkydive-KuroCat-renderer-${{ github.run_number }}
           path: windows/kurocat/out
+      - run: python -m pytest -q tests/test_release_version.py tests/test_reasoning_modes.py
       - run: python windows/package_windows.py
+      - id: version
+        shell: pwsh
+        run: |
+          $version = python windows/release_version.py --verify dist/public/MiniSkydive-Windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "### Windows v$version" >> $env:GITHUB_STEP_SUMMARY
       - run: python windows/kurocat/check_package.py
       - uses: actions/upload-artifact@v4
         with:
@@ -72,13 +90,15 @@ jobs:
             dist/public/MiniSkydive-Windows-x64.zip
             dist/public/SHA256SUMS.txt
 
-  release-034:
+  release:
     needs: package
     if: >-
       github.repository == 'luckily268/MiniSkydive' &&
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' &&
-      github.event.before == 'ec6133204574058bc9d0df133bb8806963201115'
+      github.event_name == 'workflow_dispatch' && inputs.publish
+    concurrency:
+      group: windows-stable-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -87,13 +107,16 @@ jobs:
         with:
           name: MiniSkydive-Windows-x64-main-${{ github.run_number }}
           path: verified
-      - name: Verify and publish the Windows v0.3.4 build
+      - name: Verify and publish the packaged version
         working-directory: verified
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
           set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$VERSION"
           test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
           sed -i 's/\r$//' SHA256SUMS.txt
           sha256sum --check --strict SHA256SUMS.txt
@@ -101,10 +124,17 @@ jobs:
           for file in MiniSkydive-Windows-x64-Setup.exe MiniSkydive-Windows-x64.zip; do
             grep -Fqx "$(sha256sum "$file")" SHA256SUMS.txt
           done
-          gh api "repos/$GH_REPO/contents/pyproject.toml?ref=$GITHUB_SHA" --jq .content | base64 -d | grep -Fx 'version = "0.3.4"'
-          gh api "repos/$GH_REPO/contents/docs/releases/v0.3.4.md?ref=$GITHUB_SHA" --jq .content | base64 -d > notes.md
-          test -s notes.md
-          gh release create v0.3.4 --target "$GITHUB_SHA" --draft \
-            --title 'Windows v0.3.4 · 小黑猫桌宠与连续语音控制' --notes-file notes.md \
+          latest=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[].name' |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
+          if [[ -n "$latest" && "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -1)" == "$latest" ]]; then
+            echo "::error::Version already published or stale. Start a new build."
+            exit 1
+          fi
+          notes=(--generate-notes)
+          if gh api "repos/$GH_REPO/contents/docs/releases/$tag.md?ref=$GITHUB_SHA" --jq .content | base64 -d > notes.md && test -s notes.md; then
+            notes=(--notes-file notes.md)
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --draft \
+            --title "Windows $tag" "${notes[@]}" \
             MiniSkydive-Windows-x64-Setup.exe MiniSkydive-Windows-x64.zip SHA256SUMS.txt
-          gh release edit v0.3.4 --draft=false --latest
+          gh release edit "$tag" --draft=false --latest

@@ -107,7 +107,7 @@ def _digest(folder: Path) -> str:
         if not path.is_file() or "__pycache__" in path.parts:
             continue
         total += path.stat().st_size
-        if total > 64 * 1024 * 1024:
+        if total > (256 if (folder / "tools.json").is_file() else 64) * 1024 * 1024:
             raise ValueError("Skill too large")
         h.update(path.relative_to(folder).as_posix().encode() + b"\0")
         with path.open("rb") as f:
@@ -205,6 +205,18 @@ async def _rpc(proc, number, method, params):
     raise ValueError
 
 
+def managed_tools(skill):
+    if skill.manifest.tool != "managed_dispatch":
+        return {}
+    path = skill.folder / "tools.json"
+    try:
+        if path.stat().st_size <= 1024 * 1024:
+            return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 async def _check_approval(skill: Skill):
     spec = skill.manifest
     if (not skill.enabled or approvals().get(skill.key) != skill.digest
@@ -214,8 +226,25 @@ async def _check_approval(skill: Skill):
 
 
 async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
-    spec = skill.manifest
     await _check_approval(skill)
+    if skill.manifest.tool == "managed_dispatch" and not confirmed:
+        raise SkillError("本次调用需要单独授权。")
+    return await _exchange(skill, arguments, confirmed=confirmed)
+
+
+async def _exchange(skill, arguments, *, confirmed=False):
+    """None is installation-time discovery only, never a tool invocation."""
+    spec = skill.manifest
+    tool = spec.tool
+    if arguments is not None and tool == "managed_dispatch":
+        try:
+            request = json.loads(arguments["request"])
+            tool = request["name"]
+            arguments = request["arguments"]
+            if not isinstance(arguments, dict) or tool not in managed_tools(skill):
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            raise SkillError("MCP 参数无效，请用标准或深度模式描述具体需求。")
     entry = str(skill.folder / spec.command)
     cmd = [sys.executable, "-I", "-B", entry] if entry.endswith(".py") else [entry]
     env = {k: v for k, v in os.environ.items() if k.upper() in {
@@ -246,16 +275,21 @@ async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
             raise SkillError("不支持该 MCP 协议版本。")
         await _rpc(proc, None, "notifications/initialized", {})
         params = {}
+        discovered = []
         for page in range(8):
             listing = await _rpc(proc, 2 + page, "tools/list", params)
-            if any(t.get("name") == spec.tool for t in listing["tools"]):
+            if arguments is None:
+                discovered.extend(listing["tools"])
+                if not listing.get("nextCursor"):
+                    return discovered
+            elif any(t.get("name") == tool for t in listing["tools"]):
                 break
             if not listing.get("nextCursor"):
                 raise SkillError("MCP 服务没有提供清单中指定的工具。")
             params = {"cursor": listing["nextCursor"]}
         else:
             raise SkillError("工具列表过长。")
-        result = await _rpc(proc, 10, "tools/call", {"name": spec.tool, "arguments": arguments})
+        result = await _rpc(proc, 10, "tools/call", {"name": tool, "arguments": arguments})
         if result.get("isError"):
             if skill.folder.parent == bundled() and result.get("content"):
                 raise SkillError(str(result["content"][0].get("text", "技能执行失败。"))[:160])

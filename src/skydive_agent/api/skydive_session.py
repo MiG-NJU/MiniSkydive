@@ -603,6 +603,7 @@ class SkydiveAppSession:
         self.latest_app_seq: int = 0
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
+        self.reasoning_mode = None
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
         self._local_watch_seq: int = 0
@@ -779,6 +780,9 @@ class SkydiveAppSession:
             except Exception as exc:
                 print(f"[SCREEN] Windows fresh capture failed: {exc}", flush=True)
                 return None
+            if getattr(self.runtime, "policy", None):
+                from ..context.layers import desktop_snapshot
+                self.runtime.layers.see(frame, desktop_snapshot())
             await self.emit("frame.confirmed", request_id="windows_pull",
                             seq=frame.seq, ok=True,
                             confirm_frame_ms=round((time.perf_counter() - t_cf0) * 1000.0, 1))
@@ -1027,7 +1031,7 @@ class SkydiveAppSession:
                 await self._close_active_tasks(
                     "done" if status == "completed" else "stopped",
                     outcome=mapped_outcome,
-                    reason=status,
+                    reason=ev.data.get("detail") or status,
                 )
                 await self.set_label("Listening" if self.live_on else "Idle")
             elif ev.type == "task.stopped":
@@ -1073,11 +1077,21 @@ class SkydiveAppSession:
         local = self.runtime.local_command(goal, source)
         skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
         from ..agent.planner import Plan, complex_request
-        planned = (not local and source in ("text", "voice") and self._skills_allowed()
-                   and "task_plan_v1" in self.client_capabilities and
-                   (complex_request(goal) if not skill else bool(re.search(r"然后|接着|再把|并将|再用", goal))))
-        if planned:
+        from ..agent.policy import TaskPolicy
+        eligible = source in ("text", "voice") and self._skills_allowed()
+        from ..skill_install import Package, requested
+        setup = requested(goal) if eligible and "task_plan_v1" in self.client_capabilities else None
+        if isinstance(skill, tuple) and skill[0].manifest.tool == "managed_dispatch":
             skill = None
+            goal = "调用技能 " + goal
+        complex_task = complex_request(goal) if not skill else bool(re.search(r"然后|接着|再把|并将|再用", goal))
+        policy = TaskPolicy(self.reasoning_mode, goal, complex_task) if self.reasoning_mode and eligible else None
+        planned = (not local and eligible and "task_plan_v1" in self.client_capabilities
+                   and (policy.plan if policy else complex_task) and (not skill or complex_task))
+        if planned or (policy and skill and complex_task):
+            skill = None
+        if setup:
+            skill = setup
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1128,13 +1142,19 @@ class SkydiveAppSession:
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
+        await self.runtime.begin_policy(policy, goal)
         self.runtime.plan = Plan(goal) if planned else None
+        if isinstance(skill, Package):
+            self.runtime.plan = Plan(goal)
+            self.runtime.plan.direct = True
         if isinstance(skill, tuple) and "task_plan_v1" in self.client_capabilities:
             from ..windows_skills import bundled
             if skill[0].folder.parent != bundled() or (skill[0].folder == bundled() / "hands" and skill[1] != "停止"):
                 self.runtime.plan = Plan(goal)
                 self.runtime.plan.direct = True
         rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        if policy:
+            rec["reasoning_mode"] = policy.key
         if skill is not None:
             rec["skill"] = True
         self._tasks[tid] = rec
@@ -1500,6 +1520,13 @@ class SkydiveAppSession:
         if not isinstance(d, dict):
             return
 
+        if etype in ("session.create", "task.mode"):
+            from ..agent.policy import MODES as profiles
+            mode = d.get("reasoning_mode")
+            if isinstance(mode, str) and mode in profiles:
+                self.reasoning_mode = mode
+            if etype == "task.mode":
+                return
         if etype == "session.create":
             modes = d.get("modes") or []
             displays = d.get("displays") or []

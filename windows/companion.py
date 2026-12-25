@@ -28,6 +28,11 @@ WHITE, MUTED, AQUA, LILAC, RED = "#F3F6FF", "#A3B1C9", "#62E1C6", "#A6B4FF", "#F
 KEY = "#010203"
 FAILURE = "不好意思，我没听清。"
 TASK_ERRORS = {
+    "startup": "无法初始化任务，请检查截图权限和模型连接。",
+    "rate_limit": "模型服务限流或额度不足，请稍后再试。",
+    "context_length": "输入超出模型上下文，请缩小任务范围。",
+    "timeout": "模型请求超时，请稍后重试。",
+    "network": "模型服务连接失败，请检查网络和接口地址。",
     "tab_target": "未能确认目标标签已关闭，已停止。请检查浏览器，确保目标标签处于选中状态。",
     "model_auth": "模型认证失败（HTTP 401），请在设置中检查接口地址和 API 密钥。",
     "local": "本地指令执行失败，请检查应用是否已安装或操作权限。",
@@ -114,9 +119,9 @@ class Turn:
     @property
     def latest(self):
         if self.result == "已停止":
-            return "已停止，可以再次提交。"
+            return self.detail or "已停止，可以再次提交。"
         if self.result == "未完成":
-            return self.detail if self.detail in TASK_ERRORS.values() else FAILURE
+            return self.detail if self.detail in TASK_ERRORS.values() or self.detail.startswith("已达到 ") else FAILURE
         if self.replies:
             return self.replies[-1]
         return "操作已完成。" if self.result else self.prompt
@@ -154,6 +159,8 @@ class Conversation:
         self.active = None
         if outcome in ("cancelled", "superseded", "paused", "stopped"):
             turn.result = "已停止"
+            if outcome == "paused" and detail != outcome:
+                turn.detail = detail
         elif outcome == "completed":
             turn.result = "已完成"
         else:
@@ -166,7 +173,7 @@ class Conversation:
         if kind == "task.updated" and value.get("state") == "active":
             self.begin(value.get("title") or "屏幕任务", str(value["task_id"]))
         elif kind == "task.outcome":
-            self.finish(value.get("outcome"), str(value["task_id"]))
+            self.finish(value.get("outcome"), str(value["task_id"]), value.get("reason", ""))
         elif kind == "status":
             self.phase = PHASES.get(value.lower(), value)
             if value == "Offline":
@@ -223,6 +230,7 @@ class Companion:
         mirror=None,
         version="",
         save_appearance=None,
+        save_reasoning=None,
         task_control=None,
         check_updates=None,
         download_update=None,
@@ -253,6 +261,8 @@ class Companion:
         self.appearance = "orb"
         self.appearance_page = 0
         self.save_appearance = save_appearance
+        self.save_reasoning = save_reasoning
+        self.reasoning_mode = (initial or {}).get("reasoning_mode", "standard")
         self.pet = PetMotion()
         self.task_paused = False
         self.pet_timer = None
@@ -366,6 +376,7 @@ class Companion:
         else:
             from pet_bubbles import Bubbles
         self.bubbles = Bubbles(root, self.scale)
+        root.after(100, self._orb_subtitles)
         root.bind("<Destroy>", self._close_native, add="+")
         preferred = (initial or {}).get("appearance")
         if isinstance(preferred, str) and preferred in PET_MODELS:
@@ -424,6 +435,21 @@ class Companion:
     def _close_native(self, event):
         if event.widget is self.root and self.native:
             self.native.close()
+
+    def _orb_subtitles(self):
+        if not self.native and not self.preview and (self.bubbles.items or self.bubbles.last):
+            window = self.wave.win if self.live else self.root
+            if window.winfo_ismapped():
+                x, y = window.winfo_rootx(), window.winfo_rooty()
+                w, h = window.winfo_width(), window.winfo_height()
+                if not self.live and not self.tab:
+                    if self.side == "right":
+                        x += w - self.p(58)
+                    w = self.p(58)
+                self.bubbles.tick((x, y, x+w, y+h), time.monotonic())
+            else:
+                self.bubbles.hide()
+        self.root.after(60 if self.bubbles.items else 200, self._orb_subtitles)
 
     def _native_tick(self):
         self.pet_timer = None
@@ -708,8 +734,11 @@ class Companion:
                 self.draw()
 
     def receive(self, kind, value):
-        if self.native:
-            self.bubbles.update("offline" if kind == "status" and value == "Offline" else kind, value, time.monotonic())
+        if not self.preview and not (kind == "error" and value == "audio"):
+            event = "offline" if kind == "status" and value == "Offline" else kind
+            self.bubbles.update(event, TASK_ERRORS.get(value, "") if kind == "error" else value, time.monotonic())
+        if kind == "error" and value != "audio" and self.plan and self.chat.active:
+            self.plan["status"] = TASK_ERRORS.get(value, "执行异常，任务已停止")
         if kind == "say.preview":
             return
         if kind == "task.plan":
@@ -726,7 +755,10 @@ class Companion:
         if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             self.plan.pop("code", None)
             if value.get("outcome") not in ("completed", "paused"):
-                self.plan["status"] = "已停止"
+                if value.get("outcome") == "max_steps":
+                    self.plan["status"] = value.get("reason") or "已达到步数上限"
+                elif value.get("outcome") != "error":
+                    self.plan["status"] = "已停止"
         if kind == "pet_action":
             self.pet.start(value)
             return
@@ -1271,16 +1303,42 @@ class Companion:
         status = f"正在安装 · {self.skill_installing}，请保持客户端开启" if self.skill_installing else self.tip
         self.text(19, 399, status or "按触发词调用，开关即时生效", MUTED, 12, limit=324)
 
+    def choose_reasoning(self, key):
+        if self.save_reasoning and self.save_reasoning(key):
+            self.reasoning_mode = key
+            self.tip = ""
+        else:
+            self.tip = "保存失败"
+        self.draw()
+
+    def draw_reasoning(self):
+        self.text(19, 158, self.tip or "下个任务生效 · 思考总开关优先", MUTED, 12)
+        for i, (key, name, detail) in enumerate((
+            ("speed", "极速", "16K · 最多 10 步 · 关闭推理和检索"),
+            ("standard", "标准", "64K · 最多 50 步 · 低强度，按需规划"),
+            ("deep", "深度", "128K · 最多 150 步 · 高强度，始终规划"),
+            ("autonomous", "自主", "256K+ · 不限步数 · 动态调整，注意费用"),
+        )):
+            y = 176 + 52*i
+            active = key == self.reasoning_mode
+            self.box(18, y, 332, 46, "#203F49" if active else CARD, 10)
+            self.button(25, y+7, 61, 32, name, lambda k=key: self.choose_reasoning(k),
+                        AQUA if active else LILAC, BG)
+            self.text(94, y+23, detail, WHITE if active else MUTED, 12, limit=248)
+
     def draw_settings(self):
         if self.preview:
             self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
         else:
             x = 18
-            for name, width in (("模型", 46), ("语音与控制", 82), ("画面", 46), ("技能", 46), ("外观", 46), ("通用", 46)):
+            for name, width in (("模型", 40), ("语音与控制", 68), ("推理", 40), ("画面", 40), ("技能", 40), ("外观", 40), ("通用", 40)):
                 active = self.page == name
                 self.button(x, 105, width, 30, name, lambda n=name: self.choose("page", n),
                             AQUA if active else MUTED, "#203F49" if active else CARD)
                 x += width + 4
+        if self.page == "推理":
+            self.draw_reasoning()
+            return
         if self.page == "外观":
             self.draw_appearance()
             return

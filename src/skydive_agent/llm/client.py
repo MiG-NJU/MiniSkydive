@@ -209,19 +209,21 @@ class UnifiedDualModeLLM:
         return True
 
     def _apply_thinking(self, payload: dict[str, Any], *, enabled: bool) -> None:
+        effort = getattr(self, "task_effort", None) or self.cfg.reflect_reasoning_effort
+        enabled = enabled and effort != "off"
         if self._is_deepseek_api():
             payload["thinking"] = {"type": "enabled" if enabled else "disabled"}
             if enabled:
-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+                payload["reasoning_effort"] = effort
                 payload.pop("temperature", None)
         elif self._supports_template_kwargs():
             template: dict[str, Any] = {"enable_thinking": enabled}
             if enabled:
-                template["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+                template["reasoning_effort"] = effort
             if self.cfg.dialect.lower() == "deepseek":
                 template["thinking_mode"] = "thinking" if enabled else "chat"
             elif enabled:
-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+                payload["reasoning_effort"] = effort
             payload["chat_template_kwargs"] = template
 
     def build_fast_action_payload(

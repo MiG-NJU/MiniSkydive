@@ -282,6 +282,8 @@ MiniSkydive for Windows 10/11 & Android Phone
 4. Optional: Run "build_exe.bat" on Windows to compile a single-file native MiniSkydive.exe via PyInstaller.
 TXT
 
+"$ROOT/.venv/bin/python" "$SCRIPT_DIR/release_version.py" --stage "$PKG" --previous "$ZIP_PATH"
+
 # Convert .bat/.vbs/.ps1/.txt to Windows CRLF line endings
 "$ROOT/.venv/bin/python" - "$PKG" <<'PY'
 import sys

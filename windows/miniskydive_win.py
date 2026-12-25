@@ -366,6 +366,7 @@ class MiniSkydiveWindowsClient:
         self.owns_backend = bool(owns_backend)
         self.backend_id = backend_id
         saved_init = _load_saved_win_settings()
+        self.reasoning_mode = saved_init.get("reasoning_mode", "standard")
         self.wake_word = (saved_init.get("wake_word", True) and saved_init.get("asr_mode", "local") == "local"
                           and saved_init.get("dialect") not in ("openai_realtime", "gemini_live"))
         self.auto_update_check = saved_init.get("auto_update_check", True)
@@ -403,6 +404,7 @@ class MiniSkydiveWindowsClient:
                 from companion import Companion
             self.panel = Companion(
                 self.root, send=self._send_text,
+                save_reasoning=self._save_reasoning,
                 save_appearance=lambda key: _save_win_settings({"appearance": key}),
                 task_control=lambda kind, data: self._post_net("json", {"type": kind, "data": data}),
                 stop=self._on_stop_clicked,
@@ -674,6 +676,13 @@ class MiniSkydiveWindowsClient:
         if status_hint and not self.task_active:
             self._apply_status_badge(status_hint)
         self._wake_live_event()
+
+    def _save_reasoning(self, key):
+        if not _save_win_settings({"reasoning_mode": key}):
+            return False
+        self.reasoning_mode = key
+        self._post_net("json", {"type": "task.mode", "data": {"reasoning_mode": key}})
+        return True
 
     def _toggle_mic(self) -> None:
         if self.live_on:
@@ -1596,6 +1605,7 @@ class MiniSkydiveWindowsClient:
                         "ts": 0.0,
                         "data": {
                             "client": "MiniSkydive-Windows/0.1",
+                            "reasoning_mode": self.reasoning_mode,
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,

@@ -44,14 +44,35 @@ class Stack:
                 self.current = key
             return
         if kind in ("task.outcome", "error", "offline"):
-            if kind != "task.outcome" or str(data["task_id"]) == self.current:
-                self.finish(now)
+            if not self.current or (kind == "task.outcome" and str(data["task_id"]) != self.current):
+                return
+            reason = ""
+            if kind == "offline":
+                reason = "本机服务连接已断开"
+            elif kind == "error":
+                reason = data or "执行异常，请检查模型设置和网络连接"
+            else:
+                outcome = data.get("outcome")
+                reason = {"paused": "等待补充信息或授权", "max_steps": "已达到步数上限",
+                          "cancelled": "用户取消", "superseded": "新任务已接替本次任务",
+                          "error": "执行失败"}.get(outcome, "")
+                if outcome in ("paused", "max_steps") and data.get("reason") not in (None, outcome):
+                    reason = data["reason"]
+            if reason:
+                self.update("task.plan", {"status": "已停止 · " + reason, "steps": []}, now)
+            elif self.items and self.items[-1].key == self.current:
+                item = self.items[-1]
+                item.progress = "" if item.text else "已完成"
+            self.finish(now)
             return
         if kind == "task.plan":
-            if not self.current or data.get("code") or data.get("completed") == len(data["steps"]):
+            if not self.current or str(data.get("task_id", self.current)) != self.current:
                 return
-            label = data["steps"][data["completed"]]
-            progress = f"{data['completed']+1}/{len(data['steps'])}  {label}"
+            steps = data.get("steps", [])
+            n = max(0, data.get("completed", 0))
+            progress = data.get("status") or "正在规划"
+            if n < len(steps):
+                progress += f" · {n+1}/{len(steps)}  {steps[n]}"
         elif kind in ("say", "say.preview"):
             if not data.strip() or data.startswith("Opening "):
                 return
@@ -78,8 +99,6 @@ class Stack:
         if self.items and self.items[-1].finished is None:
             item = self.items[-1]
             item.finished = now
-            if item.text:
-                item.progress = ""
             if self.parts:
                 item.text = "\n".join(self.parts)
         self.parts = []
@@ -206,8 +225,14 @@ class Bubbles(Stack):
         width = min(right-left-2*gap, round((620 if any(len(i.text)>140 for i in self.items) else 432)*self.scale))
         layers = []
         offset = 0
+        visible = []
         for i, item in enumerate(reversed(self.items)):
-            content = "\n".join(filter(None, (item.text, item.progress)))
+            heading = item.progress
+            if heading and item.finished is None:
+                elapsed = max(0, int(now - item.born))
+                heading = f"{elapsed//60:02d}:{elapsed%60:02d}  {heading}"
+            content = "\n".join(filter(None, (heading, item.text)))
+            visible.append(content)
             reserve = (len(self.items)-i-1)*(size*3 + gap)
             frame = card(content, width, max(size*3, space-offset-reserve), size)
             item.distance += (offset-item.distance)*(1-math.exp(-dt*17))
@@ -220,7 +245,7 @@ class Bubbles(Stack):
         x = max(left+gap, min(right-gap-w, center-w//2))
         y = rect[3]+gap if under else rect[1]-gap-h
         y = max(top, min(bottom-h, y))
-        state = (x, y, under, tuple((id(f), d, a) for f,d,a in layers))
+        state = (x, y, under, tuple(visible), tuple((d, a) for _,d,a in layers))
         if state == self.last:
             return
         image = Image.new("RGBA", (w, h))

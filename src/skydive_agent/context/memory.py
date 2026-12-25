@@ -330,6 +330,19 @@ class SharedKVCacheMemory32K:
         self._needs_prefill = True
         return True
 
+    def expire_visuals(self, cutoff: float):
+        """Keep action history but release stale desktop observations."""
+        changed = False
+        for turn in self._turns:
+            if turn.frame and turn.frame.ts < cutoff:
+                turn.frame = None
+                changed = True
+            if any(f.ts < cutoff for f in turn.extra_frames):
+                turn.extra_frames = [f for f in turn.extra_frames if f.ts >= cutoff]
+                changed = True
+        if changed:
+            self._prefix_epoch += 1
+
     def messages(self) -> list[dict[str, Any]]:
         """Return the exact OpenAI/vLLM multimodal message list (100% prefix-cache aligned)."""
         out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
