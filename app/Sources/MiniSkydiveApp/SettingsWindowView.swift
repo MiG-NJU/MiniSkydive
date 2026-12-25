@@ -246,7 +246,7 @@ struct SettingsWindowView: View {
     private var shortcutsTab: some View {
         Form {
             Section("Global Shortcuts") {
-                shortcutRow("⌃Space", "Mute / resume 7×24 live voice listening")
+                shortcutRow("⌃Space", "Turn the microphone off or on. Tasks keep running")
                 shortcutRow("⌥Space", "Show or hide the Floating Companion Bar")
                 shortcutRow("⌥D", "Toggle interactive Metal screen drawing mode")
                 shortcutRow("Esc", "Clear screen ink / stop the current task")
