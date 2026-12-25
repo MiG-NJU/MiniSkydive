@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "ocr",
+  "name": "高精度中英 OCR",
+  "prefixes": [
+    "识别屏幕文字",
+    "高精度识别",
+    "/ocr"
+  ],
+  "command": "server.py",
+  "tool": "ocr",
+  "arguments": {
+    "query": "$input",
+    "jpeg": "$screen"
+  },
+  "max_edge": 4096,
+  "jpeg_quality": 95,
+  "output": "text",
+  "timeout": 90,
+  "description": "主屏文字识别。query 留空表示全屏，或给出左上右下四个百分比数字。"
+}

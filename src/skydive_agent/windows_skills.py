@@ -29,6 +29,7 @@ class Manifest(BaseModel):
     version: Literal[1]
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,39}$")
     name: str = Field(min_length=1, max_length=32)
+    description: str = Field(default="", max_length=360)
     prefixes: list[str] = Field(min_length=1, max_length=12)
     command: str
     args: list[str] = Field(default_factory=list, max_length=32)
@@ -111,6 +112,12 @@ def _digest(folder: Path) -> str:
         h.update(path.relative_to(folder).as_posix().encode() + b"\0")
         with path.open("rb") as f:
             h.update(hashlib.file_digest(f, "sha256").digest())
+    if folder.parent == bundled() and folder.name in {"ocr", "annotate", "reader", "hands", "clipboard", "multiclick"}:
+        # These thin entry scripts also run code from the application's Python package.
+        module = "vision" if folder.name in {"ocr", "annotate", "reader"} else folder.name
+        for name in ("__init__", module):
+            path = Path(__file__).parent / "desktop_skills" / f"{name}.py"
+            h.update(path.read_bytes())
     return h.hexdigest()
 
 
@@ -163,6 +170,8 @@ def match(text: str, *, partial=False):
     length, folder, spec, query = matches[0]
     if any(m[0] == length and m[1] != folder for m in matches[1:]):
         return "多个技能使用相同的触发词，请在设置中只启用一个。"
+    if folder == bundled() / "hands" and text.startswith("关闭手势"):
+        query = "停止"
     return Skill(folder, spec, state[str(folder)], True), query
 
 
@@ -204,7 +213,7 @@ async def _check_approval(skill: Skill):
         raise SkillError("技能文件已更改或停用，请在设置中重新确认。")
 
 
-async def call_tool(skill: Skill, arguments: dict):
+async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
     spec = skill.manifest
     await _check_approval(skill)
     entry = str(skill.folder / spec.command)
@@ -212,6 +221,17 @@ async def call_tool(skill: Skill, arguments: dict):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "SYSTEMDRIVE",
     }}
+    if confirmed and skill.folder == bundled() / "hands":
+        env["MINISKYDIVE_CAMERA_APPROVED"] = "1"
+    if skill.folder == bundled() / "reader":
+        ocr = bundled() / "ocr"
+        accepted = approvals().get(str(ocr.resolve()))
+        if accepted and accepted == await asyncio.to_thread(_digest, ocr):
+            env["MINISKYDIVE_PRECISION_OCR"] = "1"
+    # Spawn the real interpreter, so cancelling the MCP child also stops camera polling.
+    if sys.platform == "win32" and entry.endswith(".py") and sys.prefix != sys.base_prefix:
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+        cmd[0] = sys._base_executable
     proc = await asyncio.create_subprocess_exec(
         *cmd, *spec.args, cwd=skill.folder, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1024 * 1024,
@@ -237,6 +257,8 @@ async def call_tool(skill: Skill, arguments: dict):
             raise SkillError("工具列表过长。")
         result = await _rpc(proc, 10, "tools/call", {"name": spec.tool, "arguments": arguments})
         if result.get("isError"):
+            if skill.folder.parent == bundled() and result.get("content"):
+                raise SkillError(str(result["content"][0].get("text", "技能执行失败。"))[:160])
             raise SkillError("技能执行失败，请检查依赖和输入内容。")
         return result
     finally:
@@ -298,7 +320,7 @@ async def translate(items, query, llm):
     return [{"box": items[index]["box"], "text": text.strip()}]
 
 
-async def run_skill(match_result, llm):
+async def run_skill(match_result, llm, *, confirmed=False):
     if isinstance(match_result, str):
         raise SkillError(match_result)
     skill, query = match_result
@@ -312,7 +334,7 @@ async def run_skill(match_result, llm):
                                             jpeg_quality=spec.jpeg_quality)
             values["$screen"] = base64.b64encode(frame.jpeg_bytes).decode("ascii")
         args = {k: values.get(v, v) if isinstance(v, str) else v for k, v in spec.arguments.items()}
-        result = await call_tool(skill, args)
+        result = await call_tool(skill, args, confirmed=confirmed)
         if spec.output == "text":
             text = "\n".join(x["text"] for x in result["content"] if x.get("type") == "text")
             if not text.strip():

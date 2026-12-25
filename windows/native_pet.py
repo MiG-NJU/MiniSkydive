@@ -19,8 +19,14 @@ else:
 RENDERER = Path(__file__).resolve().parent / "kurocat" / "out" / "MiniSkydiveKuro.exe"
 
 
+# Only ship trusted renderers. Settings contain a stable ID, never an executable path.
+# Each child must identify itself with the same ID in its ready handshake.
+PET_MODELS = {"black": ("小黑猫", RENDERER)}
+
+
 class NativePet:
-    def __init__(self, executable):
+    def __init__(self, executable, skin="black"):
+        self.skin = skin
         self.events = queue.SimpleQueue()
         self.commands = queue.Queue()
         self.lock = threading.Lock()
@@ -50,11 +56,14 @@ class NativePet:
         threading.Thread(target=self._write, daemon=True, name="pet-writer").start()
 
     @classmethod
-    def launch(cls):
-        if os.name != "nt" or not RENDERER.is_file():
+    def launch(cls, skin="black"):
+        if os.name != "nt" or skin not in PET_MODELS:
+            return None
+        executable = PET_MODELS[skin][1]
+        if not executable.is_file():
             return None
         try:
-            return cls(RENDERER)
+            return cls(executable, skin)
         except OSError:
             return None
 
@@ -153,7 +162,7 @@ class NativePet:
             if isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, int) for v in rect):
                 self.rect = tuple(rect)
             if kind == "ready":
-                if event.get("version") != self.mapper.VERSION or event.get("skin") != "black" or not self.rect:
+                if event.get("version") != self.mapper.VERSION or event.get("skin") != self.skin or not self.rect:
                     self.close()
                     continue
                 with self.lock:

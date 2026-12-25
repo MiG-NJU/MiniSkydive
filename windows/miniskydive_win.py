@@ -402,7 +402,10 @@ class MiniSkydiveWindowsClient:
             else:
                 from companion import Companion
             self.panel = Companion(
-                self.root, send=self._send_text, stop=self._on_stop_clicked,
+                self.root, send=self._send_text,
+                save_appearance=lambda key: _save_win_settings({"appearance": key}),
+                task_control=lambda kind, data: self._post_net("json", {"type": kind, "data": data}),
+                stop=self._on_stop_clicked,
                 close=self._quit_app, settings=self._save_panel_settings,
                 microphone=self._toggle_mic, live=self.live_on, initial=saved_init,
                 mute=self._mute_mic,
@@ -1286,6 +1289,8 @@ class MiniSkydiveWindowsClient:
                     lo = mid
             c.itemconfigure(body, text=note["text"][:lo] + "…")
         h = height()
+        bounds = c.bbox(body)
+        width = min(width, max(p(62), bounds[2] - bounds[0] + 2 * pad))
         if side:
             left = r + gap if sw - r >= x else x - gap - width
             top = max(gap, min(y, sh - gap - h))
@@ -1293,6 +1298,20 @@ class MiniSkydiveWindowsClient:
             left = max(gap, min(x, sw - gap - width))
             top = b + gap if sh - b >= y else y - gap - h
             top = max(gap, min(top, sh - gap - h))
+        # Repeated keyword matches can share a line. Stack nearby labels in
+        # free space, keeping the short labels close to their highlights.
+        for distance in range(0, sh, h + p(5)):
+            for candidate in (top + distance, top - distance):
+                if candidate < gap or candidate + h > sh - gap:
+                    continue
+                if not side and candidate < b and candidate + h > y:
+                    continue
+                if not any(i != body for i in c.find_overlapping(left, candidate, left + width, candidate + h)):
+                    top = candidate
+                    break
+            else:
+                continue
+            break
         ids.append(c.create_rectangle(left, top, left + width, top + h, fill=bg, outline="#37556B"))
         ids.append(c.create_rectangle(left, top, left + p(3), top + h, fill=aqua, outline=""))
         c.coords(body, left + pad, top + pad)
@@ -1375,7 +1394,17 @@ class MiniSkydiveWindowsClient:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
-            if kind == "mic_failed":
+            if kind == "tray":
+                if payload == "退出":
+                    self._quit_app()
+                    return
+                if payload == "更新":
+                    self.panel.show_updates()
+                else:
+                    self.panel.layout(payload)
+                    self.root.deiconify()
+                    self.root.lift()
+            elif kind == "mic_failed":
                 self._mute_mic()
                 self._show_caption("麦克风不可用，请检查设备和 Windows 麦克风权限。")
             elif kind == "wake_setting":
@@ -1383,10 +1412,15 @@ class MiniSkydiveWindowsClient:
                 self.wake_word = bool(payload)
                 if changed and not self.live_on:
                     self._mute_mic(standby=self.wake_word)
-            elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing",
+            elif self.panel and kind in ("connected", "say.preview", "task.plan", "task.updated", "task.outcome", "error", "action", "hearing",
                                          "pet_action", "pet_action_end",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
+                previous = self.panel.new_version
                 self.panel.receive(kind, payload)
+                if kind == "update_result" and self.panel.new_version and previous != self.panel.new_version:
+                    self._show_caption(f"发现新版 {self.panel.new_version}，可从托盘检查更新", 7000)
+                if kind == "update_download" and self.panel.downloaded and self.panel.install_update:
+                    self.root.after(100, self._resume_update)
             elif kind == "status":
                 label, detail = payload if isinstance(payload, tuple) else (str(payload), None)
                 self._apply_status_badge(detail or label, label)
@@ -1566,7 +1600,7 @@ class MiniSkydiveWindowsClient:
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "pet_subtitles"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1729,8 +1763,10 @@ class MiniSkydiveWindowsClient:
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
                                     threading.Thread(target=self._read_panel_settings, daemon=True).start()
+                            elif etype == "task.plan":
+                                self.ui_queue.put((etype, d))
                             elif etype in ("task.updated", "task.outcome"):
-                                task_running = etype == "task.updated" and d.get("state") == "active"
+                                task_running = etype == "task.updated" and d.get("state") == "active" and not d.get("skill")
                                 self.ui_queue.put((etype, d))
                             elif etype == "live.state":
                                 self._receive_live_state(d)
@@ -1746,8 +1782,8 @@ class MiniSkydiveWindowsClient:
                                 self._voice_event(etype, d)
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
-                            elif etype == "say":
-                                self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype in ("say", "say.preview"):
+                                self.ui_queue.put((etype, d.get("text", "")))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")
@@ -1860,14 +1896,50 @@ class MiniSkydiveWindowsClient:
                 self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 
+    def _poll_release(self):
+        self.root.after(30 * 60 * 1000, self._poll_release)
+        if self.auto_update_check and not self.panel.downloaded:
+            self.panel.check_updates()
+
+    def _resume_update(self):
+        if self.stop_flag.is_set() or not self.panel.downloaded:
+            return
+        if self.panel.chat.active or self.panel.saving:
+            self.panel.receive("update_progress", "等待任务完成后更新")
+            self.root.after(2000, self._resume_update)
+            return
+        self.panel.install_update(self.panel.downloaded)
+
+    def _start_tray(self):
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+            image = Image.new("RGBA", (64, 64))
+            draw = ImageDraw.Draw(image)
+            draw.ellipse((2, 2, 61, 61), fill="#112337", outline="#5eead4", width=4)
+            draw.line([(16,42),(16,21),(32,36),(48,21),(48,42)], fill="#5eead4", width=5)
+            def item(label, action, default=False):
+                return pystray.MenuItem(label, lambda: self.ui_queue.put(("tray", action)), default=default)
+            menu = pystray.Menu(item("打开对话", "对话", True), item("任务进度", "任务"),
+                                item("检查更新", "更新"), pystray.Menu.SEPARATOR, item("退出", "退出"))
+            self.tray = pystray.Icon("MiniSkydive", image, "MiniSkydive", menu)
+            threading.Thread(target=self.tray.run, daemon=True).start()
+        except Exception as exc:
+            print("[tray]", exc)
+
     def run(self) -> None:
-        if self.panel and self.auto_update_check:
-            self.root.after(2000, self.panel.check_updates)
+        if self.panel:
+            self.root.after(2000, self._poll_release)
+            self._start_tray()
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self.root.after(40, self._ui_tick)
-        self.root.mainloop()
-        self.stop_flag.set()
+        try:
+            self.root.mainloop()
+        finally:
+            self.stop_flag.set()
+            if getattr(self, "tray", None):
+                self.tray.stop()
 
 
 class _HeadlessTkStub:

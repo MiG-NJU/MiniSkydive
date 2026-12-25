@@ -14,12 +14,12 @@ from typing import Callable
 
 if __package__:
     from .light_art import orb_image
-    from .native_pet import NativePet
+    from .native_pet import NativePet, PET_MODELS
     from .pet_motion import PetMotion
     from .voice_wave import VoiceWave
 else:
     from light_art import orb_image
-    from native_pet import NativePet
+    from native_pet import NativePet, PET_MODELS
     from pet_motion import PetMotion
     from voice_wave import VoiceWave
 
@@ -222,6 +222,8 @@ class Companion:
         restart=None,
         mirror=None,
         version="",
+        save_appearance=None,
+        task_control=None,
         check_updates=None,
         download_update=None,
         install_update=None,
@@ -234,6 +236,7 @@ class Companion:
         self.mute = mute
         self.standby = False
         self.restart, self.mirror = restart, mirror
+        self.plan, self.task_control = {}, task_control
         self.version, self.update_callback = version, check_updates
         self.download_update, self.install_update = download_update, install_update
         self.downloaded = None
@@ -241,11 +244,15 @@ class Companion:
         self.update_status, self.new_version = "", None
         self.page = "模型"
         self.skills, self.skill_errors, self.skill_page = [], [], 0
+        self.skill_installing = None
         self.tip, self.saving = "", False
         self.show_reply = False
         self.hide_timer = None
         self.orb_timer = None
         self.native = None
+        self.appearance = "orb"
+        self.appearance_page = 0
+        self.save_appearance = save_appearance
         self.pet = PetMotion()
         self.task_paused = False
         self.pet_timer = None
@@ -354,22 +361,80 @@ class Companion:
         )
         self.drag_from = None
         self.layout()
-        self.native = NativePet.launch()
+        if __package__:
+            from .pet_bubbles import Bubbles
+        else:
+            from pet_bubbles import Bubbles
+        self.bubbles = Bubbles(root, self.scale)
+        root.bind("<Destroy>", self._close_native, add="+")
+        preferred = (initial or {}).get("appearance")
+        if isinstance(preferred, str) and preferred in PET_MODELS:
+            self.switch_appearance(preferred, remember=False)
+
+    def switch_appearance(self, key, remember=True):
+        if self.saving or key == self.appearance or (key != "orb" and key not in PET_MODELS):
+            return
+        if self.pet_timer is not None:
+            self.root.after_cancel(self.pet_timer)
+            self.pet_timer = None
         if self.native:
-            root.bind("<Destroy>", self._close_native, add="+")
-            self.pet_timer = root.after(25, self._native_tick)
+            self.native.close()
+            self.native = None
+        self.bubbles.hide()
+        self.bubbles.items.clear()
+        self.bubbles.finish(time.monotonic())
+        self.appearance = "orb"
+        self.tip = ""
+        if key != "orb":
+            self.native = NativePet.launch(key)
+            if self.native:
+                self.appearance = key
+                self.tip = "正在加载桌宠…"
+                self.pet_timer = self.root.after(25, self._native_tick)
+            else:
+                self.tip = "缺少桌宠组件，已使用悬浮球"
+        if remember and self.save_appearance and not self.save_appearance(self.appearance):
+            self.tip = "已切换，本次选择未能保存"
+        if not self.tab and not self.live and not self.wave.moving:
+            self.restore_orb()
+        self.draw()
+
+    def draw_appearance(self):
+        models = [("orb", "悬浮球"), *((k, v[0]) for k, v in PET_MODELS.items())]
+        start = 3 * self.appearance_page
+        self.text(19, 161, "桌面外观", WHITE, 15, True)
+        self.text(349, 161, "选择后立即生效", MUTED, 12, False, "e")
+        for idx, (key, label) in enumerate(models[start:start+3]):
+            y = 184 + idx*57
+            chosen = self.appearance == key
+            self.box(18, y, 332, 50, "#203F49" if chosen else CARD, 12)
+            self.text(32, y+25, label + ("  ·  默认" if key == "orb" else ""), WHITE, 14, True, limit=195)
+            self.button(244, y+10, 94, 30, "使用中" if chosen else "切换",
+                        lambda k=key: self.switch_appearance(k), AQUA if chosen else LILAC, BG)
+        if start:
+            self.button(18, 354, 76, 27, "上页", lambda: self.move_appearance(-1))
+        if start+3 < len(models):
+            self.button(274, 354, 76, 27, "下页", lambda: self.move_appearance(1))
+        self.text(19, 399, self.tip or "切换外观不影响语音、模型配置和当前任务", MUTED, 12, limit=330)
+
+    def move_appearance(self, delta):
+        self.appearance_page += delta
+        self.draw()
 
     def _close_native(self, event):
         if event.widget is self.root and self.native:
             self.native.close()
 
     def _native_tick(self):
+        self.pet_timer = None
         native = self.native
         if not native:
             return
         for event in native.poll():
             kind = event.get("kind")
             if kind in ("ready", "position"):
+                if kind == "ready" and self.tip == "正在加载桌宠…":
+                    self.tip = ""
                 self.draw()
             elif kind == "click":
                 if self.live:
@@ -381,7 +446,13 @@ class Companion:
             elif kind == "exit":
                 native.close()
         if native.closed:
+            self.bubbles.hide()
             self.native = None
+            self.appearance = "orb"
+            self.tip = "桌宠启动失败或退出，已恢复悬浮球"
+            if self.save_appearance:
+                self.save_appearance("orb")
+            self.draw()
             if not self.tab and not self.live and not self.wave.moving:
                 self.restore_orb()
             return
@@ -396,6 +467,13 @@ class Companion:
             state = "paused"
         elif state == "idle" and self.live and not self.chat.active:
             state = "listening"
+        if native.ready:
+            try:
+                self.bubbles.tick(native.rect, time.monotonic())
+            except OSError as exc:
+                self.bubbles.hide()
+                self.bubbles.items.clear()
+                print("[subtitles]", exc)
         native.pose(state, self.pet.target, pose)
         self.pet_timer = self.root.after(25, self._native_tick)
 
@@ -430,7 +508,9 @@ class Companion:
     def show_updates(self):
         self.page = "通用"
         self.layout("设置")
-        if not self.new_version:
+        self.root.deiconify()
+        self.root.lift()
+        if not self.downloaded:
             self.check_updates()
 
     def start_update(self):
@@ -520,7 +600,7 @@ class Companion:
         self.selected = None
         self.resize()
         self.draw()
-        if tab == "对话":
+        if tab in ("对话", "任务"):
             self.entry.focus_set()
 
     def orb_location(self):
@@ -600,6 +680,10 @@ class Companion:
 
     def submit(self, _event=None):
         text = self.entry.get().strip()
+        if self.tab == "任务" and self.chat.active and self.plan and text:
+            if self.task_control and self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]}):
+                self.entry.delete(0, "end")
+            return
         if not text or self.chat.active:
             return
         if not self.ready:
@@ -616,7 +700,33 @@ class Companion:
                 self.send(text)
         self.draw()
 
+    def reply_permission(self, allow):
+        if self.task_control and self.plan.get("code"):
+            answer = "授权" + self.plan["code"] if allow else "拒绝"
+            if self.task_control("task.permission", {"text": answer, "task_id": self.plan["task_id"]}):
+                self.plan.pop("code", None)
+                self.draw()
+
     def receive(self, kind, value):
+        if self.native:
+            self.bubbles.update("offline" if kind == "status" and value == "Offline" else kind, value, time.monotonic())
+        if kind == "say.preview":
+            return
+        if kind == "task.plan":
+            self.plan = value
+            if value.get("code"):
+                self.layout("任务")
+                self.root.deiconify()
+                self.root.lift()
+            else:
+                self.draw()
+            return
+        if kind == "task.updated" and value.get("state") == "active" and value.get("task_id") != self.plan.get("task_id"):
+            self.plan = {}
+        if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
+            self.plan.pop("code", None)
+            if value.get("outcome") not in ("completed", "paused"):
+                self.plan["status"] = "已停止"
         if kind == "pet_action":
             self.pet.start(value)
             return
@@ -826,11 +936,11 @@ class Companion:
         busy = bool(self.chat.active)
         if self.live:
             notice = (stage if busy else latest) if not self.tab and (busy or self.show_reply) else ""
-            self.wave.message(notice, busy)
+            self.wave.message("" if self.native and self.native.ready and not busy else notice, busy)
         if not self.live and not self.wave.moving:
             rect = self.native.rect if self.native and self.native.ready and not self.tab else None
             message = stage if busy else (latest if self.show_reply else "")
-            self.wave.pet_notice(rect, message, busy)
+            self.wave.pet_notice(rect, message if busy and not self.bubbles.items else "", busy)
         if not self.tab and self.native and self.native.ready:
             self.root.withdraw()
             return
@@ -871,8 +981,8 @@ class Companion:
         else:
             self.text(304, 27, status, AQUA if self.preview or self.live else MUTED, 12, False, "e")
         self.button(319, 12, 34, 30, "—", self.layout, MUTED)
-        for i, name in enumerate(("对话", "历史", "设置")):
-            x = 17 + i * 68
+        for i, name in enumerate(("对话", "历史", "设置", "任务")):
+            x = 14 + i * 56
             self.text(x + 22, 72, name, WHITE if self.tab == name else MUTED, 14, True, "center")
             self.targets.append((x - 6, 52, 60, 38, lambda n=name: self.layout(n)))
             if name == self.tab:
@@ -882,6 +992,22 @@ class Companion:
         elif self.update_callback and not self.preview:
             self.button(244, 56, 108, 29, "发现新版本" if self.new_version else "检查更新",
                         self.show_updates, AQUA if self.new_version else LILAC)
+        if self.tab == "任务":
+            self.body.place(x=p(20), y=p(108), width=p(328), height=p(232))
+            self.fill_body()
+            self.entry.place_forget()
+            if busy and self.plan.get("code"):
+                self.text(19, 357, "语音说「授权 " + " ".join(self.plan["code"]) + "」或「拒绝」", AQUA, 13)
+                self.button(18, 378, 155, 34, "拒绝", lambda: self.reply_permission(False), RED)
+                self.button(184, 378, 166, 34, "仅允许本次", lambda: self.reply_permission(True), BG, AQUA)
+            elif busy and self.plan.get("steps"):
+                self.text(19, 354, "补充要求后将重新核对已有结果", MUTED, 12)
+                self.box(15, 374, 338, 42, CARD, 13, EDGE)
+                self.entry.place(x=p(25), y=p(381), width=p(218), height=p(28))
+                self.button(250, 379, 96, 32, "补充要求", self.submit, BG, AQUA)
+            else:
+                self.button(18, 378, 332, 34, "返回对话", lambda: self.layout("对话"), AQUA)
+            return
         if self.tab == "设置":
             self.body.place_forget()
             self.entry.place_forget()
@@ -1028,9 +1154,17 @@ class Companion:
 
     def toggle_skill(self, skill):
         from tkinter import messagebox
-        from skydive_agent.windows_skills import toggle
+        from skydive_agent.windows_skills import bundled
+        from skydive_agent.desktop_skills import installed
         spec = skill.manifest
         if not skill.enabled:
+            if self.skill_installing:
+                self.tip = "请等待当前组件下载完成"
+                self.draw()
+                return
+            key = skill.folder.name if skill.folder.parent == bundled() else None
+            feature = {"ocr": "ocr", "annotate": "ocr", "hands": "hands"}.get(key)
+            download = feature and not installed(feature)
             inputs = []
             if "$input" in spec.arguments.values():
                 inputs.append("指令文本")
@@ -1038,6 +1172,17 @@ class Companion:
                 inputs.append("主屏幕截图")
             notice = "、".join(inputs) or "固定参数"
             extra = "会将候选段落和请求发送给已配置的模型，可能产生费用。\n" if spec.output == "translate" else ""
+            extra += {
+                "hands": "每次调用需确认打开默认摄像头，仅本地识别，最长 60 秒。单指下滚，双指上滚，Esc 退出。\n",
+                "multiclick": "在主屏标记 2–8 个位置。确认后向对应窗口发送点击，操作可能无法撤销。\n",
+                "clipboard": "读取本机剪贴板。确认后写回纯文本，原有格式会丢失。\n",
+                "ocr": "在本机识别主屏或选区，也将替换英文段落翻译的 Windows OCR。\n",
+                "annotate": "在主屏拖动框选、指定百分比或用本地 OCR 查找文字。\n",
+            }.get(key, "")
+            extra += "复杂任务可以自动选择已启用的技能，并把执行结果交给当前模型。第三方调用需逐次授权。\n"
+            if download:
+                component = "MediaPipe 手势" if feature == "hands" else "RapidOCR 识别"
+                extra += f"首次使用将联网下载并安装 {component} 组件，可能需要几分钟。\n"
             if not messagebox.askyesno(
                 "启用本地 MCP 技能", f"{spec.name} · {spec.tool}\n{skill.folder / spec.command}\n"
                 f"触发词：{'、'.join(spec.prefixes)}\n传入：{notice}\n{extra}\n"
@@ -1045,6 +1190,46 @@ class Companion:
                 parent=self.root, default="no",
             ):
                 return
+            if download:
+                self.install_skill(skill, feature)
+                return
+        self.apply_skill_toggle(skill)
+
+    def install_skill(self, skill, feature):
+        from queue import SimpleQueue
+        from skydive_agent.desktop_skills import install
+        from skydive_agent.windows_skills import discover
+        done = SimpleQueue()
+        self.skill_installing = skill.manifest.name
+        self.draw()
+
+        def worker():
+            try:
+                install(feature)
+            except Exception:
+                done.put(False)
+            else:
+                done.put(True)
+
+        def poll():
+            if done.empty():
+                self.root.after(150, poll)
+                return
+            self.skill_installing = None
+            if not done.get():
+                self.tip = "组件安装失败，请检查网络和磁盘空间后重试"
+            elif skill in discover()[0]:
+                self.apply_skill_toggle(skill)
+                return
+            else:
+                self.tip = "技能已变化，请重新确认"
+            self.reload_skills()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(150, poll)
+
+    def apply_skill_toggle(self, skill):
+        from skydive_agent.windows_skills import toggle
         try:
             toggle(skill)
             self.tip = "已停用" if skill.enabled else "已启用，可在对话中使用"
@@ -1053,6 +1238,7 @@ class Companion:
         self.reload_skills()
 
     def draw_skills(self):
+        from skydive_agent.windows_skills import bundled
         def move(delta):
             self.skill_page += delta
             self.draw()
@@ -1069,6 +1255,8 @@ class Companion:
             self.text(29, y + 15, spec.name, WHITE, 13, True, limit=226)
             mode = "截图 + 模型" if spec.output == "translate" and spec.screen else (
                 "含截图" if spec.screen else "文本")
+            if item.folder.parent == bundled():
+                mode = {"hands": "摄像头", "clipboard": "剪贴板", "multiclick": "窗口点击"}.get(item.folder.name, mode)
             self.text(29, y + 35, f"{spec.prefixes[0]}  ·  {mode}", MUTED, 12, limit=223)
             self.button(264, y + 11, 77, 29, "停用" if item.enabled else "启用",
                         lambda s=item: self.toggle_skill(s), BG, LILAC if item.enabled else AQUA)
@@ -1080,18 +1268,22 @@ class Companion:
             self.button(240, 353, 51, 28, "上页", lambda: move(-1))
         if first + 3 < len(self.skills):
             self.button(299, 353, 51, 28, "下页", lambda: move(1))
-        self.text(19, 399, self.tip or "按触发词调用，开关即时生效", MUTED, 12, limit=324)
+        status = f"正在安装 · {self.skill_installing}，请保持客户端开启" if self.skill_installing else self.tip
+        self.text(19, 399, status or "按触发词调用，开关即时生效", MUTED, 12, limit=324)
 
     def draw_settings(self):
         if self.preview:
             self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
         else:
             x = 18
-            for name, width in (("模型", 56), ("语音与控制", 92), ("画面", 56), ("技能", 56), ("通用", 56)):
+            for name, width in (("模型", 46), ("语音与控制", 82), ("画面", 46), ("技能", 46), ("外观", 46), ("通用", 46)):
                 active = self.page == name
                 self.button(x, 105, width, 30, name, lambda n=name: self.choose("page", n),
                             AQUA if active else MUTED, "#203F49" if active else CARD)
                 x += width + 4
+        if self.page == "外观":
+            self.draw_appearance()
+            return
         if self.page == "技能":
             self.draw_skills()
             return
@@ -1150,7 +1342,7 @@ class Companion:
                 self.text(20, 220, "离线预览不会操作电脑或保存密钥。", MUTED, 13)
                 self.text(20, 247, "发送「失败」可查看失败提示。", MUTED, 13)
             else:
-                self.text(20, 206, "启动时检查更新", WHITE, 13)
+                self.text(20, 206, "定时检查更新", WHITE, 13)
                 self.options(191, "auto_update_check", [("1", "开启"), ("0", "关闭")], 150, 200)
                 status = self.update_status if self.new_version else f"v{self.version}  {self.update_status}"
                 self.text(20, 244, status, MUTED, 12, limit=208)
@@ -1159,7 +1351,7 @@ class Companion:
                     if self.checking:
                         self.text(291, 244, self.new_version, AQUA, 13, True, "center")
                     else:
-                        self.button(232, 229, 118, 30, title if self.downloaded else "下载更新",
+                        self.button(232, 229, 118, 30, title if self.downloaded else ("下载并重启" if self.install_update else "下载更新"),
                                     self.start_update, BG, AQUA)
                 else:
                     self.button(232, 229, 118, 30, "检查更新", self.check_updates, AQUA)
@@ -1199,7 +1391,25 @@ class Companion:
         def line(msg, *tags):
             b.insert("end", msg + "\n", tags)
 
-        if self.tab == "历史" and not self.selected:
+        if self.tab == "任务":
+            data = self.plan
+            steps = data.get("steps", [])
+            count = data.get("completed", 0)
+            line(data.get("status", "暂无复杂任务") + (f"   {count} / {len(steps)}" if steps else ""), "ai", "gap")
+            if data.get("code"):
+                line(data["permission"], "heading", "space")
+                line("仅授权本次调用，60 秒未确认将停止。", "detail", "gap")
+            if data:
+                line(data["goal"], "heading", "space")
+                for change in data.get("updates", []):
+                    line("补充 · " + change, "usertext", "space")
+                for i, step in enumerate(steps):
+                    mark = "✓" if i < count else ("▶" if i == count else "○")
+                    line(f"{mark}  {step}", "ai" if i == count else "detail", "space")
+            else:
+                line("请在对话中描述多个步骤，或用“规划”开头。", "detail")
+            b.yview_moveto(0)
+        elif self.tab == "历史" and not self.selected:
             if not self.chat.turns:
                 line("暂无历史记录", "heading", "space")
                 line("提交第一条指令后，可以在这里回看。", "detail")

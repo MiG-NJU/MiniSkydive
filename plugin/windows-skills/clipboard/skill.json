@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "clipboard",
+  "name": "剪贴板助手",
+  "prefixes": [
+    "剪贴板助手",
+    "整理剪贴板",
+    "/clip"
+  ],
+  "command": "server.py",
+  "tool": "clipboard",
+  "arguments": {
+    "query": "$input"
+  },
+  "output": "text",
+  "timeout": 90,
+  "description": "本地剪贴板文本转换。query 仅填写整理、去重、合并、大写、小写、格式化 JSON、压缩 JSON 或表格。不会返回原文。"
+}

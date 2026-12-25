@@ -789,6 +789,30 @@ class _ToggleLLM:
         return None
 
 
+def test_windows_first_step_requests_new_frame_even_with_idle_desktop_cache(tmp_path):
+    old = _fresh_jpeg((20, 30, 40))
+    page = _fresh_jpeg((230, 180, 40))
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.device_target = "windows"
+    cfg.agent.dry_run = False
+    cfg.agent.post_action_settle_ms = 0
+
+    async def execute(cmd, frame):
+        return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+    async def fresh(seq):
+        return ScreenFrame(page, 320, 180, seq)
+
+    llm = _ToggleLLM()
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=CallbackExecutor(execute),
+                        history=HistoryStore(tmp_path, session_id="windows-idle"),
+                        frame_provider=lambda seq: ScreenFrame(old, 320, 180, seq, ts=time.time()-30),
+                        fresh_frame_provider=fresh)
+    rt._latest_frame = ScreenFrame(old, 320, 180, ts=time.time()-30)
+    asyncio.run(rt.submit_text("查看浏览器页面"))
+    assert _last_image_b64(llm.fast_messages[0]) == base64.b64encode(page).decode("ascii")
+
+
 def test_post_action_capture_waits_for_fresh_frame_instead_of_reusing_stale_cache(tmp_path):
     old_jpg = _fresh_jpeg((20, 30, 40))
     new_jpg = _fresh_jpeg((230, 180, 40))

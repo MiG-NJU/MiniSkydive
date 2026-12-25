@@ -22,7 +22,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from ..actions.parser import match_instant_clear, parse_action_line
+from ..actions.parser import match_instant_clear, parse_action_line, preview_speech
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
 
@@ -515,6 +515,11 @@ class RealtimeSessionBridge:
         )
         return True
 
+    async def _stream_delta(self, chunk: str) -> None:
+        self._enqueue_text_delta(chunk)
+        if not self._turn_cancelled and (preview := preview_speech(self._line_buf)):
+            await self._emit("say.preview", text=preview)
+
     def _enqueue_text_delta(self, chunk: str) -> None:
         if self._turn_cancelled or not chunk:
             return
@@ -726,7 +731,7 @@ class RealtimeSessionBridge:
                         await self._open_task(tr)
             elif etype in ("response.text.delta", "response.output_text.delta", "response.audio_transcript.delta"):
                 delta = str(ev.get("delta") or "")
-                self._enqueue_text_delta(delta)
+                await self._stream_delta(delta)
             elif etype == "response.done":
                 self._enqueue_turn_complete()
             elif etype == "error":
@@ -792,7 +797,7 @@ class RealtimeSessionBridge:
                     self._turn_t0 = time.perf_counter()
                 for part in mt.get("parts") or []:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        self._enqueue_text_delta(part["text"])
+                        await self._stream_delta(part["text"])
 
             if sc.get("turnComplete") is True:
                 if self._gemini_transcript_buf.strip():

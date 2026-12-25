@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "hands",
+  "name": "摄像头手势滚动",
+  "prefixes": [
+    "开启手势",
+    "手势滚动",
+    "关闭手势",
+    "/hands"
+  ],
+  "command": "server.py",
+  "tool": "hands",
+  "arguments": {
+    "query": "$input"
+  },
+  "output": "text",
+  "timeout": 90,
+  "description": "通过摄像头手势控制滚动，query 必须为空。"
+}

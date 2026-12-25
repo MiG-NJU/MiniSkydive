@@ -67,7 +67,14 @@ def build(uv: Path, models: Path) -> None:
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
                      "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
-                     "windows/install_windows.bat"):
+                     "windows/install_windows.bat", "windows/uninstall.ps1", "windows/pet_bubbles.py", "src/skydive_agent/agent/planner.py"):
+            copy(ROOT / name, pkg / name)
+        for feature in ("ocr", "annotate", "clipboard", "hands", "multiclick"):
+            for entry in ("server.py", "skill.json"):
+                name = f"plugin/windows-skills/{feature}/{entry}"
+                copy(ROOT / name, pkg / name)
+        for module in ("__init__", "vision", "clipboard", "hands", "multiclick"):
+            name = f"src/skydive_agent/desktop_skills/{module}.py"
             copy(ROOT / name, pkg / name)
         for required in ("src/skydive_agent/actions/tab_target.py", "src/skydive_agent/actions/voice_interaction.py",
                          "src/skydive_agent/windows_updates.py", "src/skydive_agent/windows_skills.py",
@@ -92,7 +99,7 @@ def build(uv: Path, models: Path) -> None:
             "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
             "点击桌宠或悬浮球展开语音条，可连续说指令。开启本地唤醒后也可说“你好，奶龙”。\n"
             "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
-            "右键打开中文面板，点击设置配置模型和唤醒词。点击检查更新、下载更新，再点安装并重启。\n"
+            "右键打开中文面板，点击设置配置模型和唤醒词。检查更新后点下载并重启，等待任务结束后自动安装。\n"
             "语音识别模型已内置。复杂任务可能向所选模型服务发送屏幕内容，可能产生费用。\n"
             "API 密钥保存在当前用户的本机设置中。更多说明请查看 docs/windows.zh-CN.md。",
             encoding="utf-8-sig",

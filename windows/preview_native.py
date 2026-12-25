@@ -14,6 +14,7 @@ def main():
     root.withdraw()
     preview = Preview(root)
     view = preview.view
+    view.switch_appearance("black", remember=False)
     view.chat.sound = False
     started = False
     failed = False

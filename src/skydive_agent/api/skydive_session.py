@@ -953,6 +953,11 @@ class SkydiveAppSession:
                     self._tasks[tid] = rec
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
+            elif ev.type == "say.preview":
+                if "pet_subtitles" in self.client_capabilities:
+                    await self.emit("say.preview", text=ev.data["text"])
+            elif ev.type == "task.plan":
+                await self.emit("task.plan", task_id=self._active_task_id, **ev.data)
             elif ev.type == "skill.result":
                 await self.emit("say", text=ev.data["text"])
                 self.append_task_note(ev.data["text"])
@@ -1046,12 +1051,17 @@ class SkydiveAppSession:
         except Exception:
             pass
 
-    def _match_skill(self, text, *, partial=False):
+    def _skills_allowed(self):
         if ("windows_skills_v1" not in self.client_capabilities or self.mode != "drive"
                 or not self.drive_consent or self.runtime.cfg.agent.dry_run
                 or self._resolved_target() != "windows" or self._realtime_active()
                 or getattr(self.ws.client, "host", "") not in ("127.0.0.1", "::1")
                 or self.ws.headers.get("origin")):
+            return False
+        return True
+
+    def _match_skill(self, text, *, partial=False):
+        if not self._skills_allowed():
             return None
         from ..windows_skills import match
         return match(text, partial=partial)
@@ -1062,6 +1072,12 @@ class SkydiveAppSession:
             return
         local = self.runtime.local_command(goal, source)
         skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
+        from ..agent.planner import Plan, complex_request
+        planned = (not local and source in ("text", "voice") and self._skills_allowed()
+                   and "task_plan_v1" in self.client_capabilities and
+                   (complex_request(goal) if not skill else bool(re.search(r"然后|接着|再把|并将|再用", goal))))
+        if planned:
+            skill = None
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1112,7 +1128,15 @@ class SkydiveAppSession:
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
+        self.runtime.plan = Plan(goal) if planned else None
+        if isinstance(skill, tuple) and "task_plan_v1" in self.client_capabilities:
+            from ..windows_skills import bundled
+            if skill[0].folder.parent != bundled() or (skill[0].folder == bundled() / "hands" and skill[1] != "停止"):
+                self.runtime.plan = Plan(goal)
+                self.runtime.plan.direct = True
         rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        if skill is not None:
+            rec["skill"] = True
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
@@ -1133,6 +1157,15 @@ class SkydiveAppSession:
         return self.runtime.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows" and not self._realtime_active()
 
     async def _route_final_voice(self, transcript: str, *, prep: asyncio.Task[Any] | None = None, prepared_voice: dict[str, ActionResult] | None = None) -> None:
+        plan = self.runtime.plan
+        if plan and plan.pending and self._skills_allowed():
+            if plan.respond(transcript):
+                self.runtime.set_soft_pause(False)
+                return
+            if voice_control(transcript) != "cancel" and not transcript.startswith("补充要求"):
+                self.runtime.set_soft_pause(False)
+                await self.emit("say", text="请说出任务面板的授权码，或说拒绝。")
+                return
         if not self._windows_duplex():
             await self._start_task(transcript, source="voice")
             return
@@ -1163,6 +1196,10 @@ class SkydiveAppSession:
             self.runtime.set_voice_pause(False)
             await self.set_label("Listening" if self.runtime.is_idle else "Working")
             return
+        if plan and plan.direct and not self.runtime.is_idle:
+            await self.runtime.stop_current(reason="user_stop")
+            if transcript.strip("。！ ") == "关闭手势":
+                return
         if await self.runtime.revise_voice_task(transcript):
             self.append_task_note(f"Voice update: {transcript}")
             await self.set_label("Working", detail="Action")
@@ -1537,6 +1574,17 @@ class SkydiveAppSession:
                     await self.runtime.stop_current(reason="drive_consent_revoked")
                     self.mode = "dry-run"
                     self.runtime.cfg.agent.dry_run = True
+            return
+
+        if etype in ("task.amend", "task.permission"):
+            plan = self.runtime.plan
+            if (plan and self._skills_allowed() and self._active_task_id
+                    and d.get("task_id") == self._active_task_id):
+                text = str(d.get("text", "")).strip()
+                if etype == "task.permission":
+                    plan.respond(text)
+                elif text and not plan.direct:
+                    await self.runtime.revise_voice_task(text)
             return
 
         if etype == "input.text.append":

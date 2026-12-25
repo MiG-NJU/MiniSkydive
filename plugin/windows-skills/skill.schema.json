@@ -17,6 +17,12 @@
       "title": "Name",
       "type": "string"
     },
+    "description": {
+      "default": "",
+      "maxLength": 360,
+      "title": "Description",
+      "type": "string"
+    },
     "prefixes": {
       "items": {
         "type": "string"

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "annotate",
+  "name": "屏幕区域标注",
+  "prefixes": [
+    "标注区域",
+    "框选文字",
+    "/mark"
+  ],
+  "command": "server.py",
+  "tool": "annotate",
+  "arguments": {
+    "query": "$input",
+    "jpeg": "$screen"
+  },
+  "max_edge": 4096,
+  "jpeg_quality": 95,
+  "output": "annotations",
+  "timeout": 90,
+  "description": "标注主屏关键词。query 为关键词|旁注，或左上右下四个百分比数字和标签。"
+}

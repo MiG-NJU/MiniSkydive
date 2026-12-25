@@ -4,7 +4,7 @@ Set-Location -LiteralPath $Root
 $Uv = Join-Path $PSScriptRoot "uv.exe"
 $Venv = Join-Path $Root ".venv"
 $Python = Join-Path $Venv "Scripts\python.exe"
-$Stamp = Join-Path $Venv ".miniskydive_win_ready_v3"
+$Stamp = Join-Path $Venv ".miniskydive_win_ready_v4"
 $env:PYTHONPATH = Join-Path $Root "src"
 if (!(Test-Path -LiteralPath $Python)) {
     # A machine-wide Conda interpreter can load conflicting native DLLs.

@@ -4,6 +4,10 @@ import base64
 import io
 import re
 import subprocess
+import os
+if os.environ.get("MINISKYDIVE_PRECISION_OCR") == "1":
+    from skydive_agent.desktop_skills import use_packages
+    use_packages("ocr")
 import numpy as np
 from PIL import Image
 import json
@@ -105,7 +109,12 @@ def group(data, gray):
 
 
 def paragraphs(jpeg):
-    import os
+    if os.environ.get("MINISKYDIVE_PRECISION_OCR") == "1":
+        from skydive_agent.desktop_skills.vision import decode, recognize
+        img = decode(jpeg)
+        lines = [{"words": [item]} for item in recognize(img)]
+        data = {"width": img.width, "height": img.height, "lines": lines}
+        return group(data, np.asarray(img.convert("L")))
     exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     with Image.open(io.BytesIO(base64.b64decode(jpeg))) as src:
         scale = min(1.5, 3000 / max(src.size))

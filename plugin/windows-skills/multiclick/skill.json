@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "multiclick",
+  "name": "多虚拟鼠标",
+  "prefixes": [
+    "多点点击",
+    "多虚拟鼠标",
+    "/multi"
+  ],
+  "command": "server.py",
+  "tool": "multiclick",
+  "arguments": {
+    "query": "$input"
+  },
+  "output": "text",
+  "timeout": 90,
+  "description": "向多个位置发送点击。留空由用户手选，或输入像素点 x,y;x,y。"
+}

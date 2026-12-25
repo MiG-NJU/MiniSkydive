@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -139,6 +140,26 @@ func install(root string, port int, launch func() error) error {
 	if _, err := launcher.ExtractZipSafely(embeddedPayload, stage, "MiniSkydive-Windows/"); err != nil {
 		return err
 	}
+	if registerInstall {
+		var files []string
+		if err := filepath.WalkDir(stage, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, err := filepath.Rel(stage, path)
+			files = append(files, rel)
+			return err
+		}); err != nil {
+			return err
+		}
+		data, err := json.Marshal(files)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(stage, ".installed-files.json"), data, 0600); err != nil {
+			return err
+		}
+	}
 	for busy(root, port) {
 		deadline := time.Now().Add(6 * time.Second)
 		for busy(root, port) && time.Now().Before(deadline) {
@@ -169,6 +190,8 @@ func hasFiles(dir string) bool {
 	}) != nil
 }
 
+var registerInstall bool
+
 func main() {
 	extractOnly := flag.String("extract-to", "", "Extract payload to directory without launching (for testing/CI)")
 	noShortcut := flag.Bool("no-shortcut", false, "Skip Desktop/Start Menu shortcut creation")
@@ -184,6 +207,7 @@ func main() {
 		}
 		return
 	}
+	registerInstall = true
 	root, err := launcher.ResolveInstallDir()
 	if *updateDir != "" {
 		line, _ := bufio.NewReader(io.LimitReader(os.Stdin, 9)).ReadString('\n')
@@ -216,6 +240,10 @@ func main() {
 	if err != nil {
 		launcher.InstallDialog("安装未完成。请检查目录权限和磁盘空间，或退出其他实例后重试。\n"+err.Error(), false)
 		os.Exit(1)
+	}
+	script := filepath.Join(root, "windows", "uninstall.ps1")
+	if err := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Register").Run(); err != nil {
+		launcher.InstallDialog("已安装，但未能注册卸载入口。", false)
 	}
 	if *updateDir == "" && !*noShortcut {
 		createShortcuts(root)

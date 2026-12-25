@@ -37,6 +37,8 @@ for file in MiniSkydiveKuro.exe KUROCAT_LICENSE.txt THREE_LICENSE.txt THIRD_PART
 done
 cp "$ROOT/windows/layered.py" "$PKG/windows/layered.py"
 cp "$ROOT/windows/preview.bat" "$PKG/windows/preview.bat"
+cp "$ROOT/windows/pet_bubbles.py" "$PKG/windows/pet_bubbles.py"
+cp "$ROOT/windows/uninstall.ps1" "$PKG/windows/uninstall.ps1"
 cp "$ROOT/windows/install_windows.bat" "$PKG/windows/install_windows.bat"
 cp "$ROOT/windows/start_windows.bat" "$PKG/windows/start_windows.bat"
 cp "$ROOT/windows/launch_windows.py" "$PKG/windows/launch_windows.py"
@@ -113,7 +115,7 @@ Set-Location $Root
 $RunsDir = Join-Path $Root "runs"
 New-Item -ItemType Directory -Force -Path $RunsDir | Out-Null
 $VenvPy = Join-Path $Root ".venv\Scripts\python.exe"
-$ReadyStamp = Join-Path $Root ".venv\.miniskydive_win_ready_v2"
+$ReadyStamp = Join-Path $Root ".venv\.miniskydive_win_ready_v4"
 $AppSupport = Join-Path $env:LOCALAPPDATA "MiniSkydive\models"
 New-Item -ItemType Directory -Force -Path $AppSupport | Out-Null
 $BundledVad = Join-Path $Root "models\silero_vad.onnx"
@@ -213,7 +215,7 @@ If fso.FileExists(root & "\MiniSkydive.exe") Then
     WScript.Quit 0
 End If
 
-readyStamp = root & "\.venv\.miniskydive_win_ready_v2"
+readyStamp = root & "\.venv\.miniskydive_win_ready_v4"
 py = root & "\.venv\Scripts\python.exe"
 
 If Not fso.FileExists(readyStamp) Or Not fso.FileExists(py) Then

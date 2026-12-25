@@ -381,7 +381,19 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     return None
 
 
+def preview_speech(line: str) -> str:
+    """Expose only an unfinished quoted speech command, never reasoning or typed input."""
+    match = re.match(r'^\s*(?:say|reply|answer|popup|speak)\s+"((?:[^"\\]|\\.)*)\\?$', line, re.I)
+    if not match:
+        return ""
+    return re.sub(r'\\(["\\n])', lambda m: "\n" if m[1] == "n" else m[1], match[1])
+
+
 class LineActionParser:
+    @property
+    def speech_preview(self):
+        return "" if self._dsml_buf else preview_speech(self._buf)
+
     def __init__(self) -> None:
         self._buf = ""
         self._dsml_buf = ""

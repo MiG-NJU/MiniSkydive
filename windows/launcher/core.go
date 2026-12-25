@@ -18,7 +18,7 @@ import (
 const (
 	DefaultPort           = 8790
 	DefaultStartupTimeout = 90 * time.Second
-	ReadyStampFileName    = ".miniskydive_win_ready_v3"
+	ReadyStampFileName    = ".miniskydive_win_ready_v4"
 )
 
 // ExtractZipSafely extracts zipBytes into destDir, stripping an optional single top-level prefix

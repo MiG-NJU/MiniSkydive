@@ -10,12 +10,6 @@ import pytest
 from windows.companion import Conversation, FAILURE, Preview, chime_wav, preview_root
 
 
-@pytest.fixture(autouse=True)
-def fallback_renderer(monkeypatch):
-    # Keep orb tests independent of locally compiled native binaries.
-    monkeypatch.setattr("windows.companion.NativePet.launch", lambda: None)
-
-
 def test_panel_save_keeps_blank_secrets_and_updates_runtime(tmp_path, monkeypatch):
     from windows import miniskydive_win as win
 
@@ -213,15 +207,39 @@ def test_skill_page_and_annotation(tk_host, monkeypatch, tmp_path):
         view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy)
         view.layout("设置")
         view.choose("page", "技能")
-        assert len(view.skills) == 2 and not view.skill_errors
+        assert {s.manifest.id for s in view.skills} == {
+            "reader", "word-count", "ocr", "hands", "annotate", "clipboard", "multiclick"
+        } and not view.skill_errors
+        def get(name):
+            return next(s for s in view.skills if s.manifest.id == name)
+
         monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: False)
-        view.toggle_skill(view.skills[0])
-        assert not view.skills[0].enabled
+        view.toggle_skill(get("word-count"))
+        assert not get("word-count").enabled
         monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
-        view.toggle_skill(view.skills[0])
-        assert view.skills[0].enabled
-        view.toggle_skill(view.skills[0])
-        assert not view.skills[0].enabled
+        view.toggle_skill(get("word-count"))
+        assert get("word-count").enabled
+        view.toggle_skill(get("word-count"))
+        assert not get("word-count").enabled
+        import time
+        downloads = []
+        monkeypatch.setattr("skydive_agent.desktop_skills.installed", lambda _: False)
+        monkeypatch.setattr("skydive_agent.desktop_skills.install", downloads.append)
+        def download(name):
+            view.toggle_skill(get(name))
+            end = time.monotonic() + 2
+            while view.skill_installing and time.monotonic() < end:
+                root.update()
+                time.sleep(.01)
+            assert view.skill_installing is None
+
+        download("annotate")
+        assert downloads == ["ocr"] and get("annotate").enabled
+        def offline(_):
+            raise OSError
+        monkeypatch.setattr("skydive_agent.desktop_skills.install", offline)
+        download("hands")
+        assert "失败" in view.tip and not get("hands").enabled
         client = object.__new__(MiniSkydiveWindowsClient)
         client.screen_w, client.screen_h = 1440, 840
         client.dpi_scale = 1.5
@@ -235,6 +253,14 @@ def test_skill_page_and_annotation(tk_host, monkeypatch, tmp_path):
             assert 0 <= l < right <= 1440 and 0 <= t < bottom <= 840
             assert r < l or x > right or y > bottom or b < t
             assert c.bbox(ids[-1])[3] <= bottom
+        c.delete("all")
+        cards = []
+        for y in (.20, .24, .28):
+            client._annotation({"box": [.10, y, .18, y+.03], "text": "能源"}, 10)
+            ids, _ = client._ink_items[-1]
+            l, t, r, b = c.coords(ids[2])
+            assert r-l < 200 and all(b < prev_t or prev_b < t for prev_t, prev_b in cards)
+            cards.append((t, b))
     finally:
         root.destroy()
 
@@ -428,5 +454,121 @@ def test_pet_notice_pause_resume_and_stop(tk_host):
         view.hide_reply()
         root.update()
         assert not view.wave.summary.winfo_ismapped()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows layered windows")
+def test_task_panel_permission_and_subtitle_surface(tk_host, monkeypatch):
+    import tkinter as tk
+    import ctypes
+    from windows.companion import Companion
+    from windows.pet_bubbles import Bubbles
+    from windows.native_pet import NativePet
+
+    root = tk.Toplevel(tk_host)
+    monkeypatch.setattr(NativePet, "launch", lambda: None)
+    received = []
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy,
+                         task_control=lambda k, d: received.append((k, d)) or True)
+        view.receive("task.updated", {"state": "active", "task_id": "t", "title": "对比"})
+        data = dict(task_id="t", goal="对比", status="执行中", steps=["收集", "核价"], completed=1)
+        view.receive("task.plan", data)
+        view.layout("任务")
+        view.entry.insert(0, "预算 6000")
+        view.submit()
+        assert received[-1] == ("task.amend", {"task_id":"t", "text":"预算 6000"})
+        view.receive("task.plan", dict(data, code="321", permission="本次授权"))
+        view.reply_permission(True)
+        assert received[-1] == ("task.permission", {"task_id":"t", "text":"授权321"})
+        bubbles = Bubbles(root, 1)
+        bubbles.update("say", "轻量测试 123", 0)
+        bubbles.tick((440, 500, 620, 720), 1)
+        root.update()
+        assert ctypes.windll.user32.IsWindowVisible(bubbles.surface.hwnd)
+        bubbles.tick((400, 390, 580, 600), 2)
+        bubbles.tick((400, 390, 580, 600), 31)
+        assert not ctypes.windll.user32.IsWindowVisible(bubbles.surface.hwnd)
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop")
+def test_appearance_selection_persists_and_falls_back(tk_host, monkeypatch):
+    import tkinter as tk
+    from unittest.mock import Mock
+    from windows.companion import Companion, NativePet, PET_MODELS
+    root = tk.Toplevel(tk_host)
+    save = Mock(return_value=True)
+    launch = Mock()
+    monkeypatch.setattr(NativePet, "launch", launch)
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy, save_appearance=save)
+        assert view.appearance == "orb" and not view.native
+        launch.assert_not_called()
+        view.layout("设置")
+        view.choose("page", "外观")
+        view.switch_appearance("black")
+        launch.assert_called_once_with("black")
+        save.assert_called_with("black")
+        view.switch_appearance("orb")
+        launch.return_value.close.assert_called_once()
+        assert view.pet_timer is None and not view.native
+        save.assert_called_with("orb")
+        launch.return_value = None
+        monkeypatch.setitem(PET_MODELS, "extra", ("测试外观", None))
+        view.switch_appearance("extra")
+        launch.assert_called_with("extra")
+        assert view.appearance == "orb"
+        view.switch_appearance("not-registered.exe")
+        assert launch.call_count == 2
+    finally:
+        root.destroy()
+    root = tk.Toplevel(tk_host)
+    try:
+        launch.return_value = Mock(ready=False, rect=None)
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy,
+                         initial={"appearance": "black"})
+        launch.assert_called_with("black")
+        assert view.appearance == "black"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop")
+def test_real_pet_switch_and_reply(tk_host):
+    import tkinter as tk
+    import time
+    from windows.companion import Companion
+    from windows.native_pet import RENDERER
+    if not RENDERER.exists():
+        pytest.skip("requires compiled renderer")
+    root = tk.Toplevel(tk_host)
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy)
+        view.chat.sound = False
+        view.layout("设置")
+        view.choose("page", "外观")
+        view.switch_appearance("black")
+        child = view.native
+        end = time.monotonic() + 15
+        while not child.ready and not child.closed and time.monotonic() < end:
+            root.update()
+            time.sleep(.025)
+        assert child.ready
+        view.layout()
+        view.receive("task.updated", {"state":"active", "task_id":"9", "title":"测试"})
+        view.receive("say.preview", "即时")
+        root.after(150, root.quit)
+        root.mainloop()
+        assert view.bubbles.surface and view.bubbles.items[0].text == "即时"
+        view.receive("say", "即时回复")
+        view.receive("task.outcome", {"task_id":"9","outcome":"completed"})
+        assert view.bubbles.items[0].finished and view.chat.turns[-1].replies == ["即时回复"]
+        view.open_panel()
+        view.switch_appearance("orb")
+        assert child.closed and not view.native and not view.bubbles.items
+        child.process.wait(timeout=5)
     finally:
         root.destroy()
