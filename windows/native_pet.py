@@ -25,6 +25,8 @@ PET_MODELS = {"black": ("小黑猫", RENDERER)}
 
 
 class NativePet:
+    STARTUP_TIMEOUT = 15
+
     def __init__(self, executable, skin="black"):
         self.skin = skin
         self.events = queue.SimpleQueue()
@@ -172,7 +174,7 @@ class NativePet:
             elif kind == "exit":
                 self.ready = False
             events.append(event)
-        if not self.ready and time.monotonic() - self.started > 15:
+        if not self.ready and time.monotonic() - self.started > self.STARTUP_TIMEOUT:
             self.close()
         return events
 
