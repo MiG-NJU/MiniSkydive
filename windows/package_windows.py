@@ -39,7 +39,7 @@ def copy(src: Path, dst: Path) -> None:
 def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
     ensure_sensevoice_model(models)
     output = ROOT / "dist" / ("private" if include_pet else "public")
-    output.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
         pkg = stage / "MiniSkydive-Windows"
@@ -47,7 +47,6 @@ def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
         tracked = subprocess.check_output(
             ["git", "ls-files", "-z", "--", "src", "plugin", "windows/launcher"], cwd=ROOT
         ).decode().split("\0")
-        # Include only known new modules before their first commit.
         tracked = sorted(set(tracked) | {
             "src/skydive_agent/actions/voice_interaction.py",
             "src/skydive_agent/actions/tab_target.py",
@@ -55,6 +54,8 @@ def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
         if include_pet:
             for filename in ("MiniSkydivePet.exe", "KEYCAT_LICENSE.local.txt", "KEYCAT_NOTICE.local.txt"):
                 asset = Path("windows/keycat") / filename
+                if not (ROOT / asset).is_file():
+                    raise RuntimeError(f"Build the KeyCat Slim renderer before packaging: {asset}")
                 copy(ROOT / asset, pkg / asset)
         for name in filter(None, tracked):
             if name.startswith("windows/launcher/"):
@@ -129,7 +130,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", type=Path, default=shutil.which("uv"))
     parser.add_argument("--models", type=Path, default=resolve_sensevoice_dir())
-    parser.add_argument("--include-pet", action="store_true", help="Include a locally built renderer and notices for private use")
+    parser.add_argument("--include-pet", action="store_true", help="Include a locally built renderer and notices for personal use")
     args = parser.parse_args()
     if not args.uv or not shutil.which("go"):
         parser.error("Go and uv are required")
