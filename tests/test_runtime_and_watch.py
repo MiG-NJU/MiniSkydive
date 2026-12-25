@@ -1430,3 +1430,42 @@ def test_task_summary_includes_total_steps(tmp_path):
     assert res["status"] == "completed"
     assert res["total_steps"] == 1
     assert len(res["steps"]) == 1
+
+
+def test_consecutive_click_rechecks_changed_target_before_dispatch(tmp_path):
+    class RepeatLLM(_ToggleLLM):
+        async def stream_fast_action(self, messages):
+            self.fast_messages.append(list(messages))
+            if len(self.fast_messages) <= 2:
+                yield "click 500 500\n"
+            else:
+                yield 'done "checked"\n'
+
+    for changed in (True, False):
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.agent.dry_run = False
+        cfg.agent.coord_space = "normalized"
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.post_action_settle_ms = 0
+        clicks = []
+        dialog = _fresh_jpeg((230, 230, 230))
+        page = _fresh_jpeg((10, 30, 80)) if changed else dialog
+        captures = []
+
+        def fresh(seq):
+            captures.append(seq)
+            return ScreenFrame(dialog if len(captures) == 1 else page, 320, 180, seq, ts=time.time() + .01)
+
+        async def execute(cmd, frame):
+            if cmd.verb == "click":
+                clicks.append(cmd)
+            return ActionResult(cmd)
+
+        rt = SkyDiveRuntime(
+            cfg, llm=RepeatLLM(), asr=MockASR(), executor=CallbackExecutor(execute),
+            history=HistoryStore(tmp_path, session_id=f"repeat-{changed}"),
+            fresh_frame_provider=fresh,
+        )
+        rt.update_frame(dialog, 320, 180)
+        asyncio.run(rt.submit_text("close dialog", wait=True))
+        assert len(clicks) == (1 if changed else 2)
