@@ -1830,14 +1830,15 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await self._emit("error", message=str(exc), goal=goal, step=step)
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
+            await self._emit("error", message=err_msg, goal=goal, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
             return {
                 "status": "error",
                 "goal": goal,
                 "total_steps": step,
-                "error": str(exc),
+                "error": err_msg,
                 "history_file": str(self.history.history_path),
                 "steps": all_steps,
                 "context": self.memory.stats(),
