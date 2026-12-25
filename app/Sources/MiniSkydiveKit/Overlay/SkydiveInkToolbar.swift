@@ -13,6 +13,7 @@ final class SkydiveInkToolbar: NSPanel {
     private let swatch = InkButton()
     weak var controller: OverlayController?
     private let display: NSScreen
+    private var hasPositionedOnce = false
 
     init(screen: NSScreen) {
         display = screen
@@ -27,6 +28,7 @@ final class SkydiveInkToolbar: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         ignoresMouseEvents = false
+        isMovableByWindowBackground = true
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         appearance = NSAppearance(named: .darkAqua)
@@ -78,16 +80,19 @@ final class SkydiveInkToolbar: NSPanel {
         swatch.toolTip = "\(color.capitalized) · Next color"
         swatch.setAccessibilityLabel("Ink color: \(color.capitalized). Select next color")
         if visible {
-            // The floating controls also default to the upper right.
-            let area = display.visibleFrame
-            var rect = NSRect(x: area.maxX - frame.width - 24, y: area.maxY - frame.height - 20,
-                              width: frame.width, height: frame.height)
-            if let controls = NSApp.windows.first(where: {
-                $0 !== self && $0.isVisible && $0.styleMask.contains(.titled) && $0.frame.intersects(rect)
-            }) {
-                rect.origin.x = max(area.minX + 8, controls.frame.minX - rect.width - 12)
+            if !hasPositionedOnce {
+                hasPositionedOnce = true
+                // The floating controls also default to the upper right.
+                let area = display.visibleFrame
+                var rect = NSRect(x: area.maxX - frame.width - 24, y: area.maxY - frame.height - 20,
+                                  width: frame.width, height: frame.height)
+                if let controls = NSApp.windows.first(where: {
+                    $0 !== self && $0.isVisible && $0.styleMask.contains(.titled) && $0.frame.intersects(rect)
+                }) {
+                    rect.origin.x = max(area.minX + 8, controls.frame.minX - rect.width - 12)
+                }
+                if rect != frame { setFrame(rect, display: true) }
             }
-            if rect != frame { setFrame(rect, display: true) }
             if !isVisible { orderFrontRegardless() }
         }
         if !visible && isVisible { orderOut(nil) }
