@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Skydive Arena · 点击精度</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f5;color:#172e44;font:16px "Segoe UI","Microsoft YaHei",sans-serif;overflow:hidden;user-select:none}
+header,footer,nav{display:flex;align-items:center;gap:16px}
+header{height:72px;padding:0 4vw;background:#142b40;color:white}
+strong{letter-spacing:2px}small{font:600 13px Consolas;color:#67e2c7;letter-spacing:1px}
+header span{margin-left:auto;color:#c2d1de}
+main{height:calc(100vh - 142px);display:grid;place-items:center;padding:1vh 3vw}
+section{position:relative;width:100%;height:100%;background:white;border:1px solid #d6dfe6;border-radius:14px;box-shadow:0 12px 34px #213c5410;overflow:hidden}
+section.art{background:radial-gradient(#d9e1ea 1px,transparent 1px) white;background-size:22px 22px}
+button{font:inherit;color:inherit;background:white;border:1px solid #cad5de;border-radius:6px;height:40px;cursor:pointer;padding:0 15px}
+button:hover{box-shadow:0 0 0 3px #42b9ff55}button[aria-pressed=true]{outline:3px solid #008264;outline-offset:3px;filter:brightness(.86)}
+footer{height:70px;padding:0 4vw;color:#40596d}footer b{margin-right:auto}footer button{background:#183750;color:white}
+.shape{position:absolute;transform:translate(-50%,-50%);padding:0;border:0}
+.window{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(700px,92%);border:1px solid #cad5de;border-radius:10px;overflow:hidden;box-shadow:0 18px 48px #18446020;background:#fff}
+h3{background:#eef4fa;margin:0;padding:13px 20px;font-size:15px}
+p{margin:22px}nav{padding:18px;justify-content:flex-end;background:#f6f8fa;gap:10px}
+.row{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #edf0f4;padding:9px 22px}
+.row button{width:48px;border-radius:20px;background:#738697;color:white;height:27px;text-align:left;padding:0 6px}
+.row button[aria-pressed=true]{background:#008264;text-align:right}
+.tools{display:flex;gap:5px;padding:12px;background:#f3f6f9;justify-content:center}
+.tools button{width:38px;padding:0;font:22px "Segoe UI Symbol"}
+.files button{display:block;width:100%;text-align:left;border:none;border-radius:0;border-bottom:1px solid #eee;height:36px}
+.files button:before{content:'▣';color:#337bd5;margin-right:14px}
+.files button[aria-pressed=true],td button[aria-pressed=true]{background:#b8e7ff;outline:none}
+table{width:100%;border-collapse:collapse;text-align:center;font-size:14px}th,td{border:1px solid #dde5ec;padding:0}th{background:#f2f7fa;height:28px}td button{width:100%;border:none;border-radius:0;height:28px;font-size:14px;padding:0}
+#marks{position:fixed;inset:0;background:#fff;z-index:3}i{position:absolute;width:17px;height:17px;background:#fb03cf;transform:translate(-50%,-50%)}
+</style>
+<style>
+[hidden]{display:none!important}
+.practice{height:100dvh;display:grid;grid-template-rows:68px auto 1fr 82px;background:#fff;color:#161616;padding:0 4vw;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif}
+.practice header{height:auto;background:white;margin:0 -4vw;padding:0 4vw;border-bottom:1px solid #eee;color:#161616;gap:10px}
+.practice header strong{letter-spacing:-.7px;font-size:20px}
+.practice header strong em{font-style:normal;font-weight:400;color:#646e69}
+.practice header span{border-radius:7px;background:transparent;color:#666;font-size:13px;padding:6px 10px}
+#brief{display:flex;align-items:center;justify-content:space-between;margin:28px 0 22px;gap:20px}
+#brief h1{font-size:26px;letter-spacing:-.8px;margin:5px 0 0}
+#brief small{color:#68736d;font:600 13px 'Segoe UI'}
+#brief>div:last-child{display:flex;gap:22px;align-items:center}
+#brief output{font-weight:600;color:#222}
+.practice #next{color:white;background:#171717;border:0;min-width:106px;border-radius:24px;font-weight:500}
+.practice button:hover{box-shadow:0 0 0 3px #26785525}
+.practice main{padding:0;min-height:0;height:auto;display:block}
+.practice section{box-shadow:none;border:1px solid #e8e8e8;border-radius:17px}
+.practice section.art{background:radial-gradient(#dfdfdf .9px,transparent 1.1px) center/21px 21px,#fff}
+.practice .shape{box-shadow:inset 0 -3px 0 #0001,0 4px 9px #1a263415;border-radius:5px}
+.practice .shape:hover{outline:2px solid #222;outline-offset:3px}
+.practice footer{height:auto;padding:0;color:#525d56;gap:22px}
+#steps{display:flex;flex:1;gap:6px;max-width:550px;margin:auto}
+.practice footer button{font:600 13px 'Segoe UI';flex:1;padding:0;border:none;background:#f5f5f5;color:#505050;min-width:0;border-radius:30px;height:36px}
+#steps .done{background:#e1efff;color:#145695;border-color:#e1efff}
+#steps [aria-current=true]{background:#171717;color:white;border-color:#171717}
+.practice #reset{flex:none;border:none;background:transparent;padding:0 3px}
+.practice #reset:hover{text-decoration:underline;box-shadow:none}
+.practice .window{border-radius:13px;color:#202b2a}
+.practice .window h3{background:#f3f6f4;font-size:15px}
+.practice .window nav{background:#f6f8f6}
+.practice .window button:focus-visible{outline:2px solid #317942}
+.practice .window nav button:first-child{background:#171717;color:white}
+.practice .window p{padding:12px}
+@media(max-width:720px){
+.practice{grid-template-rows:54px auto 1fr auto}
+#brief{margin:17px 0;gap:8px;flex-wrap:wrap}#brief h1{font-size:20px}
+#brief>div:last-child{gap:12px;margin-left:auto}
+.practice #next{font-size:13px;min-width:98px;height:36px}
+.practice footer{padding:14px 0;flex-wrap:wrap;gap:10px}
+#steps{order:3;flex-basis:100%;gap:3px}
+.practice #reset{margin-left:auto}
+.practice .window{width:96%}.practice .window button{font-size:13px}
+.practice .tools{gap:2px}.practice .tools button{width:10%}
+.practice .tools,.practice .row,.practice .window nav{padding:6px}
+.practice .window td button{font-size:12px}
+}
+</style>
+<body class="practice">
+<header><svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 15a14 13 0 0 1 28 0l-7-2-7 3-7-3-7 2Zm0 0 14 14 14-14M9 13l7 16 7-16M9 13c0-4 2-8 7-11 5 3 7 7 7 11"/></svg><strong>Skydive <em>Arena</em></strong><span></span></header>
+<div id="brief"><div><small>自动评测</small><h1>点击精度</h1></div>
+<div><output aria-live="polite"></output><button id="next" hidden>下一题 →</button></div></div>
+<main><section></section></main>
+<footer><b></b><div id="steps"></div><button id="reset" hidden>重新开始</button></footer>
+<div id="marks" hidden></div>
+<script src="arena.js"></script>
+</body></html>

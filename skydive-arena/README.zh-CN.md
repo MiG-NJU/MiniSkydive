@@ -92,3 +92,7 @@ python3 skydive-arena/check.py          # 运行全部 13 项任务的中英文�
 - `desk/`：离线打包的 Univer Sheets 表格引擎（许可证见 `desk/notices.txt`）。
 - `robot/`：离线打包的 Three.js + MuJoCo WebAssembly 三维机械臂物理引擎（许可证见 `robot/THREE-LICENSE.txt`、`robot/MUJOCO-LICENSE.txt`）。
 - `voice/`：预合成 Kokoro 中英文语音数据包（`zh.js`、`en.js`、`manifest.json`）。
+
+## Windows 点击准确率评测
+
+[独立练习页](click-accuracy/index.html) · [自动运行三层评测与查看报告](../benchmarks/windows_click/README.md)。该工具独立于原有 13 项排行榜。
