@@ -2,7 +2,7 @@
 
 ## Windows v0.3.3
 
-从 [本仓库的最新正式版](https://github.com/yin-lf/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
+从 [本仓库的最新正式版](https://github.com/luckily268/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
 
 ### MCP 技能
 
@@ -24,7 +24,7 @@
 
 文字输入始终无需唤醒。远程语音识别、实时语音协议及远程后端不支持本地唤醒待机。更新前请退出所有旧客户端及旧后端，防止新客户端复用旧后端。
 
-### 连续语音与桌面协作（源码开发版）
+### 连续语音与桌面协作（v0.3.4）
 
 使用本地识别与视觉 HTTP 协议时，可在声波展开后边说边操作。`config.toml` 的 `windows_duplex_voice = true` 默认开启该逻辑。
 
@@ -86,7 +86,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 ## 方式二 · 从源码在 Windows 上运行
 
 ```bat
-git clone https://github.com/yin-lf/MiniSkydive.git
+git clone https://github.com/luckily268/MiniSkydive.git
 cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
