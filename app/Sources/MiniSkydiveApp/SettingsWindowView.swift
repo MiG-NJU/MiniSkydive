@@ -55,7 +55,10 @@ struct SettingsWindowView: View {
         .frame(width: 680, height: 500)
         .onAppear {
             vm.refreshPermissions()
-            Task { await vm.syncConfigFromBackend() }
+            Task {
+                await vm.syncConfigFromBackend()
+                await vm.refreshPlan()
+            }
         }
     }
 
@@ -63,23 +66,28 @@ struct SettingsWindowView: View {
         Form {
             Section("Vision Reasoning LLM & Realtime API") {
                 Picker("Protocol", selection: $vm.llmDialect) {
+                    Text("ChatGPT Plan").tag(MiniSkydiveViewModel.chatGPTDialect)
                     Text("HTTP VLM").tag("deepseek")
                     Text("OpenAI Realtime").tag("openai_realtime")
                     Text("Gemini Live").tag("gemini_live")
                 }
                 .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
-                    .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
-                    .font(.system(.body, design: .monospaced))
-                HStack {
-                    SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
-                        text: $vm.llmTokenInput
-                    )
-                    .font(.system(.body, design: .monospaced))
-                    if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                if vm.llmDialect == MiniSkydiveViewModel.chatGPTDialect {
+                    planRows
+                } else {
+                    TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                        .font(.system(.body, design: .monospaced))
+                    TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                        .font(.system(.body, design: .monospaced))
+                    HStack {
+                        SecureField(
+                            vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                            text: $vm.llmTokenInput
+                        )
+                        .font(.system(.body, design: .monospaced))
+                        if vm.hasSavedLLMToken {
+                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        }
                     }
                 }
             }
@@ -127,6 +135,60 @@ struct SettingsWindowView: View {
                     .disabled(vm.isSavingConfig)
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var planRows: some View {
+        if vm.plan.connected {
+            HStack {
+                Label(vm.plan.email.isEmpty ? "ChatGPT connected" : vm.plan.email, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Spacer()
+                Link("Manage usage", destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                Button("Sign out") { vm.signOutOfPlan() }
+            }
+            Picker("Model", selection: $vm.llmModel) {
+                if !vm.planModels.contains(where: { $0.slug == vm.llmModel }) {
+                    Text(vm.llmModel).tag(vm.llmModel)
+                }
+                ForEach(vm.planModels) { Text($0.name).tag($0.slug) }
+            }
+            Toggle(isOn: Binding(get: { vm.planSaver }, set: { vm.setPlanSaver($0) })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Save plan usage")
+                    Text("Only ask the model when you finish a request. Turn off to let it react to screen changes and start while you're still talking.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            HStack {
+                Text("Use your ChatGPT plan. No API key needed.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !vm.plan.email.isEmpty {
+                    Menu("Other account") {
+                        ForEach(vm.plan.otherAccounts) { account in
+                            Button(account.label) { vm.signInToPlan(account: account.id) }
+                        }
+                        Button("Add another account…") { vm.signInToPlan(newAccount: true) }
+                    }
+                    .fixedSize()
+                }
+                Button(vm.plan.pending ? "Open browser again" : "Continue with ChatGPT") { vm.signInToPlan() }
+                    .buttonStyle(.borderedProminent)
+            }
+            if vm.plan.pending {
+                Text("Approve MiniSkydive in your browser, then come back here.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if !vm.plan.error.isEmpty {
+            Text(vm.plan.error).font(.callout).foregroundStyle(.red)
+        }
+        if let notice = vm.planNotice {
+            Text(notice).font(.callout).foregroundStyle(.secondary)
         }
     }
 

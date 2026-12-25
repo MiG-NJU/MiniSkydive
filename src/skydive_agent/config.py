@@ -70,6 +70,15 @@ class LLMConfig:
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    # With a ChatGPT plan, only call the model for finished requests: skip the calls made on idle
+    # screen changes and on half-spoken sentences.
+    plan_saver: bool = True
+
+    def uses_chatgpt_plan(self) -> bool:
+        return (self.dialect or "").strip().lower() == "chatgpt_oauth"
+
+    def saving_plan(self) -> bool:
+        return self.plan_saver and self.uses_chatgpt_plan()
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -254,8 +263,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.host = v
     if v := os.environ.get("SKYDIVE_DS_PORT"):
         cfg.server.port = int(v)
-    if v := os.environ.get("SKYDIVE_DS_DIALECT"):
+    # The macOS app passes its saved choice as SKYDIVE_DS_LLM_DIALECT.
+    if v := (os.environ.get("SKYDIVE_DS_DIALECT") or os.environ.get("SKYDIVE_DS_LLM_DIALECT")):
         cfg.llm.dialect = v
+    if v := os.environ.get("SKYDIVE_PLAN_SAVER"):
+        cfg.llm.plan_saver = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):

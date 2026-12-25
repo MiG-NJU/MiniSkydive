@@ -33,6 +33,7 @@ from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import resolve_realtime_provider
+from ..llm.chatgpt_oauth import PREFERRED_MODELS, RESOURCE as CHATGPT_API_BASE, get_chatgpt_oauth_store
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -157,6 +158,9 @@ def _extract_session_id(conn: Request | WebSocket, body: dict[str, Any] | None =
     return None
 
 
+PLACEHOLDER_MODEL = "your-vision-model"
+
+
 def _is_loopback_request(req: Request) -> bool:
     host = (req.client.host if req.client else "") or ""
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
@@ -165,9 +169,42 @@ def _is_loopback_request(req: Request) -> bool:
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
+    oauth_store = get_chatgpt_oauth_store()
+
+    def _all_runtimes() -> list[SkyDiveRuntime]:
+        return [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+
+    def _use_chatgpt_plan(model: str) -> None:
+        for item in _all_runtimes():
+            item.cfg.llm.dialect = "chatgpt_oauth"
+            item.cfg.llm.base_url = CHATGPT_API_BASE
+            item.cfg.llm.model = model
+
+    # Finishing a sign-in is an explicit choice, so it switches the app over. Merely being signed in
+    # does not: the user can still pick another provider without it being overridden.
+    oauth_store.on_connected = _use_chatgpt_plan
+    if rt.cfg.llm.uses_chatgpt_plan() or (
+        oauth_store.connected() and rt.cfg.llm.model == PLACEHOLDER_MODEL and not rt.cfg.llm.api_key()
+    ):
+        configured = rt.cfg.llm.model if rt.cfg.llm.model != PLACEHOLDER_MODEL else ""
+        _use_chatgpt_plan(configured or oauth_store.status()["model"] or PREFERRED_MODELS[0])
+
+    async def _replace_unavailable_model() -> None:
+        """If the saved model is not one this ChatGPT account offers, move to one that is."""
+        before = rt.cfg.llm.model
+        try:
+            oauth_store.set_model(before)
+            model = await asyncio.to_thread(oauth_store.choose_model)
+        except Exception as exc:
+            print(f"[OAuth] could not check the model: {type(exc).__name__}", flush=True)
+            return
+        if rt.cfg.llm.uses_chatgpt_plan() and rt.cfg.llm.model == before and model != before:
+            _use_chatgpt_plan(model)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        if rt.cfg.llm.uses_chatgpt_plan() and oauth_store.connected():
+            asyncio.create_task(_replace_unavailable_model())
         if hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         try:
@@ -188,11 +225,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return JSONResponse(data)
 
     async def get_config(_req: Request) -> JSONResponse:
+        oauth = {**oauth_store.status(), "plan_saver": rt.cfg.llm.plan_saver}
+        has_llm_login = oauth["connected"] if rt.cfg.llm.uses_chatgpt_plan() else bool(rt.cfg.llm.api_key())
         return JSONResponse(
             {
                 "url": rt.cfg.llm.base_url,
                 "model": rt.cfg.llm.model,
-                "has_token": bool(rt.cfg.llm.api_key()),
+                "has_token": has_llm_login,
+                "oauth": oauth,
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
@@ -200,7 +240,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
-                    "has_api_key": bool(rt.cfg.llm.api_key()),
+                    "has_api_key": has_llm_login,
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 },
                 "asr": {
@@ -215,6 +255,54 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 },
             }
         )
+
+    async def oauth_status(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"connected": False, "error": "loopback_only"}, status_code=403)
+        return JSONResponse(oauth_store.status())
+
+    async def oauth_models(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"models": [], "error": "loopback_only"}, status_code=403)
+        try:
+            return JSONResponse({"models": await asyncio.to_thread(oauth_store.models)})
+        except Exception as exc:
+            print(f"[OAuth] could not list models: {type(exc).__name__}", flush=True)
+            return JSONResponse({"models": [], "error": "Could not load the model list."}, status_code=502)
+
+    async def oauth_start(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        try:
+            body = await req.json()
+        except ValueError:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        account = body.get("account") if isinstance(body.get("account"), str) else ""
+        try:
+            await asyncio.to_thread(oauth_store.start, account=account, new_account=body.get("new_account") is True)
+        except KeyError:
+            return JSONResponse({"ok": False, "error": "unknown_account"}, status_code=400)
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": f"oauth_start_failed:{type(exc).__name__}"}, status_code=500)
+        # The approval URL can contain an ID token, so it goes to the browser only and is not returned.
+        return JSONResponse({"ok": True, "status": oauth_store.status()})
+
+    async def oauth_logout(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        # Close an open sign-in and switch away so nothing new starts, end what is running, then revoke.
+        oauth_store.cancel_sign_in()
+        signed_in = [item for item in _all_runtimes() if item.cfg.llm.uses_chatgpt_plan()]
+        for item in signed_in:
+            # Back to the unconfigured default. Never fall through to a paid API key.
+            item.cfg.llm.dialect = "deepseek"
+            item.cfg.llm.base_url = "http://127.0.0.1:8000/v1"
+            item.cfg.llm.model = PLACEHOLDER_MODEL
+        for item in signed_in:
+            await item.stop_current(reason="signed_out")
+        revoked = await asyncio.to_thread(oauth_store.sign_out)
+        return JSONResponse({"ok": True, "revoked": revoked, "status": oauth_store.status()})
 
     async def update_config(req: Request) -> JSONResponse:
         body = await req.json()
@@ -300,6 +388,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+        if isinstance(body.get("plan_saver"), bool):
+            for r in all_rts:
+                r.cfg.llm.plan_saver = body["plan_saver"]
+        if rt.cfg.llm.uses_chatgpt_plan():
+            model = rt.cfg.llm.model
+            if not model or model == PLACEHOLDER_MODEL:
+                model = oauth_store.status()["model"] or PREFERRED_MODELS[0]
+            _use_chatgpt_plan(model)
+            oauth_store.set_model(model)
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
@@ -602,6 +699,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/auth/oauth/status", oauth_status, methods=["GET"]),
+            Route("/v1/auth/oauth/models", oauth_models, methods=["GET"]),
+            Route("/v1/auth/oauth/start", oauth_start, methods=["POST"]),
+            Route("/v1/auth/oauth/logout", oauth_logout, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),

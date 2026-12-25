@@ -679,6 +679,10 @@ class SkyDiveRuntime:
             print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {instant_cmd.raw}", flush=True)
             return {"status": "early_acted", "partial": text, "instant": True, "actions": [res.to_dict()]}
 
+        # Opening an app or site above is free; anything past this point is a model call.
+        if self.cfg.llm.saving_plan():
+            return {"status": "skipped", "reason": "plan_saver"}
+
         # 2. If an earlier LLM partial is still in-flight, queue the newest partial so it fires right after
         if self._state == "early_acting" and self._active_task is not None and not self._active_task.done():
             self._pending_partial_text = text
