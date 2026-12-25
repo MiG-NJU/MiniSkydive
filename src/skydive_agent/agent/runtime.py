@@ -1,12 +1,13 @@
 """7x24 always-on streaming runtime with:
 a) No-CoT fast streaming model -> actions execute IMMEDIATELY line-by-line while tokens are still streaming.
 b) Post-action low-thinking model -> strict JSON deciding `task_completed`, `should_continue`, and `next_action_plan`.
-c) Shared 32K KV-cache memory (immutable system prompt + append-only timestamped screenshots/actions)
+c) Shared rolling context (immutable system prompt + append-only timestamped screenshots/actions)
    + persistent `history.txt` & `frames/` archive.
 """
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import inspect
 import io
 import math
@@ -1127,7 +1128,9 @@ class SkyDiveRuntime:
 
         step = 0
         burst_steps = 0
-        all_steps: list[dict[str, Any]] = []
+        limit = self.cfg.agent.max_steps_per_task
+        # Full traces live in events.jsonl. Avoid an unbounded duplicate for long tasks.
+        all_steps: deque[dict[str, Any]] = deque(maxlen=None if limit > 0 else 256)
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
         any_overlay_executed_in_task = False
@@ -1151,11 +1154,12 @@ class SkyDiveRuntime:
             return 0
 
         try:
-            while step < self.cfg.agent.max_steps_per_task:
+            while limit <= 0 or step < limit:
                 if self._cancel_event.is_set():
                     final_status = "stopped"
                     break
                 step += 1
+                step_label = f"{step}/{limit}" if limit > 0 else str(step)
                 burst_steps += 1
                 if step > 1:
                     step_started = time.perf_counter()
@@ -1233,7 +1237,7 @@ class SkyDiveRuntime:
                         f"User request ({source}): {goal}\n"
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step_label}\n"
                         + _FAST_OUTPUT
                     )
                 elif step == 1:
@@ -1243,7 +1247,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"New user request ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step_label}\n"
                         + _FAST_OUTPUT
                     )
                 elif not from_reflect:
@@ -1284,7 +1288,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                        f"Step: {step_label} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
                         f"{post_action_stale_note}{stream_notes}"
@@ -1331,7 +1335,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step_label}\n"
                         f"{think_update_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
@@ -1626,7 +1630,7 @@ class SkyDiveRuntime:
                     or (not had_gui_action)
                     or repeated_same_action
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
-                    or (step >= self.cfg.agent.max_steps_per_task)
+                    or (limit > 0 and step >= limit)
                 )
 
                 if not fast_stopped:
@@ -2005,7 +2009,7 @@ class SkyDiveRuntime:
                 "goal": goal,
                 "total_steps": step,
                 "history_file": str(self.history.history_path),
-                "steps": all_steps,
+                "steps": list(all_steps),
                 "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
                 "context": self.memory.stats(),
             }
@@ -2024,7 +2028,7 @@ class SkyDiveRuntime:
                 "total_steps": step,
                 "error": str(exc),
                 "history_file": str(self.history.history_path),
-                "steps": all_steps,
+                "steps": list(all_steps),
                 "context": self.memory.stats(),
             }
         finally:

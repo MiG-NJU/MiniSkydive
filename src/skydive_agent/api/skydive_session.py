@@ -902,7 +902,10 @@ class SkydiveAppSession:
 
     def append_task_note(self, note: str) -> None:
         if self._active_task_id and self._active_task_id in self._tasks:
-            self._tasks[self._active_task_id]["notes"].append(note)
+            notes = self._tasks[self._active_task_id]["notes"]
+            notes.append(note)
+            # Keep task.updated messages bounded. Full events are logged separately.
+            del notes[:-128]
 
     async def _close_active_tasks(
         self,
@@ -1575,6 +1578,10 @@ class SkydiveAppSession:
             self.live_on = False
             self._reset_voice_input()
             self.wake_standby = etype == "live.standby" and self._can_listen_for_wake()
+            if etype == "live.stop" and d.get("reason") == "idle_timeout":
+                # Input expiry must not cancel a realtime turn or stop an active watch.
+                await self.emit("live.state", on=False, standby=False)
+                return
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason="live_stop")
             if self.runtime._state == "watching":

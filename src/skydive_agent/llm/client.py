@@ -10,6 +10,7 @@ The default auto setting uses different thinking policies for two stages:
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -271,7 +272,7 @@ class UnifiedDualModeLLM:
                         self._uploaded_img_keys.difference_update(missing)
                         force_keys = missing or set(self._uploaded_img_keys)
                         continue
-                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                    if attempt < 2 and resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                         force_keys = None
                         continue
                     if resp.status_code >= 400:
@@ -304,8 +305,12 @@ class UnifiedDualModeLLM:
                             yield content
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if not yielded_any and self._activate_fallback(type(exc).__name__):
+                if not yielded_any and attempt < 2 and self._activate_fallback(type(exc).__name__):
                     force_keys = None
+                    continue
+                # Only retry connection setup. Never replay a streamed desktop action.
+                if not yielded_any and attempt < 2 and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
                 raise
 
@@ -320,8 +325,11 @@ class UnifiedDualModeLLM:
             try:
                 resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if self._activate_fallback(type(exc).__name__):
+                if attempt < 2 and self._activate_fallback(type(exc).__name__):
                     force_keys = None
+                    continue
+                if attempt < 2 and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
                 raise
             if resp.status_code == 409 and attempt == 0:
@@ -332,7 +340,7 @@ class UnifiedDualModeLLM:
                 self._uploaded_img_keys.difference_update(missing)
                 force_keys = missing or set(self._uploaded_img_keys)
                 continue
-            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+            if attempt < 2 and resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                 force_keys = None
                 continue
             if resp.status_code < 400:

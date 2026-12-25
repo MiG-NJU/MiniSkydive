@@ -1,6 +1,7 @@
 """Typed configuration for skydive-agent (defaults -> TOML -> SKYDIVE_DS_* env overrides)."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -154,7 +155,7 @@ class ASRConfig:
 
 @dataclass
 class AgentConfig:
-    max_steps_per_task: int = 36
+    max_steps_per_task: int = 0  # 0 disables the task-wide cap. Positive values are opt-in.
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
@@ -228,6 +229,15 @@ def _load_local_env(env_path: Path) -> None:
         pass
 
 
+# In-place installs preserve config.toml. Only migrate unmodified templates
+# (UTF-8, normalized line endings), never overwrite a customized step budget.
+_LEGACY_CONFIGS = {
+    "35998ccba39236edddf0a8fbb30bb21e517e993b1d4e5caa3343cc2f694dcb1b",  # v0.3.2
+    "b51d03e710fb06560e4fd3718d5a314eb6331d81473774a0df03cf4016f9304c",  # v0.3.3
+    "4d3d42f3bb3adbeda85b004919ab121f1b933cdbe782d4344b0dd06639f2439d",  # desktop cat preview
+}
+
+
 def load_config(path: str | Path | None = None) -> AppConfig:
     cfg = AppConfig()
     if path is not None:
@@ -236,8 +246,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         if in_app_bundle:
             _load_local_env(_default_user_data_dir() / ".env.local")
         _load_local_env(p.parent / ".env.local")
-        with p.open("rb") as fh:
-            raw = tomllib.load(fh)
+        source = p.read_text(encoding="utf-8-sig")
+        raw = tomllib.loads(source)
+        if hashlib.sha256(source.strip().encode()).hexdigest() in _LEGACY_CONFIGS:
+            raw["agent"]["max_steps_per_task"] = 0
         for sec in ("server", "llm", "context", "vad", "asr", "agent"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])
