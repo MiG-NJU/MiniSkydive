@@ -329,16 +329,24 @@ class UnifiedDualModeLLM:
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
         if not content:
             # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
-            rescue_msgs = list(wire_msgs) + [
-                {
-                    "role": "user",
-                    "content": (
-                        f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
-                        "Output ONLY the final valid JSON object with exact keys: "
-                        "task_completed, should_continue, next_action_plan."
-                    ),
-                }
-            ]
+            rescue_note = (
+                f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
+                "Output ONLY the final valid JSON object with exact keys: "
+                "task_completed, should_continue, next_action_plan."
+            )
+            rescue_msgs = list(wire_msgs)
+            if rescue_msgs and rescue_msgs[-1].get("role") == "user":
+                last = dict(rescue_msgs[-1])
+                last_content = last.get("content")
+                if isinstance(last_content, list):
+                    last["content"] = list(last_content) + [{"type": "text", "text": rescue_note}]
+                elif isinstance(last_content, str):
+                    last["content"] = f"{last_content}\n\n{rescue_note}" if last_content else rescue_note
+                else:
+                    last["content"] = rescue_note
+                rescue_msgs[-1] = last
+            else:
+                rescue_msgs.append({"role": "user", "content": rescue_note})
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)

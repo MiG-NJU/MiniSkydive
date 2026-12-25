@@ -807,3 +807,108 @@ def test_stop_cancels_queued_partial_before_it_is_resubmitted(tmp_path: Path) ->
         await rt.aclose()
 
     asyncio.run(_run())
+
+
+def test_reflect_rescue_preserves_role_alternation_and_does_not_mutate_input() -> None:
+    import httpx
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+
+    async def _run_case(tail_msg: dict[str, Any], first_content: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        payloads: list[dict[str, Any]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            payloads.append(body)
+            if len(payloads) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": first_content,
+                                    "reasoning_content": "checking state",
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": '{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+                },
+            )
+
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "open calc"},
+            {"role": "assistant", "content": "click 100 100"},
+            tail_msg,
+        ]
+        before = json.dumps(messages)
+        from skydive_agent.config import LLMConfig
+
+        cfg = LLMConfig(base_url="http://mock/v1", api_key_value="k", model="qwen-test")
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        llm = UnifiedDualModeLLM(cfg, http_client=client)
+        llm._dedup_checked = True
+        try:
+            res = await llm.reflect_low_thinking(messages)
+        finally:
+            await client.aclose()
+        assert json.dumps(messages) == before
+        return payloads, {"content": res.content, "usage": res.usage}
+
+    async def _run() -> None:
+        # 1. Trailing string user message merges into last user message (no consecutive user).
+        payloads, result = await _run_case({"role": "user", "content": "reflect now"}, "")
+        assert len(payloads) == 2
+        roles = [m["role"] for m in payloads[1]["messages"]]
+        assert roles == ["system", "user", "assistant", "user"]
+        assert "reflect now" in payloads[1]["messages"][-1]["content"]
+        assert "[Completed reasoning excerpt]" in payloads[1]["messages"][-1]["content"]
+        assert result["usage"]["completion_tokens"] == 5
+
+        # 2. Trailing multimodal list user message appends a text part.
+        mm_tail = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "reflect multimodal"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}},
+            ],
+        }
+        payloads, _ = await _run_case(mm_tail, "")
+        assert len(payloads) == 2
+        roles = [m["role"] for m in payloads[1]["messages"]]
+        assert roles == ["system", "user", "assistant", "user"]
+        parts = payloads[1]["messages"][-1]["content"]
+        assert isinstance(parts, list) and len(parts) == 3
+        assert parts[-1]["type"] == "text"
+        assert "[Completed reasoning excerpt]" in parts[-1]["text"]
+
+        # 3. Trailing assistant message appends a new user message normally.
+        payloads, _ = await _run_case({"role": "assistant", "content": "previous step"}, "")
+        assert len(payloads) == 2
+        roles = [m["role"] for m in payloads[1]["messages"]]
+        assert roles == ["system", "user", "assistant", "assistant", "user"]
+
+        # 4. Non-empty first content skips rescue entirely.
+        payloads, _ = await _run_case(
+            {"role": "user", "content": "reflect now"},
+            '{"task_completed": false, "should_continue": true, "next_action_plan": "next"}',
+        )
+        assert len(payloads) == 1
+
+    asyncio.run(_run())
+
