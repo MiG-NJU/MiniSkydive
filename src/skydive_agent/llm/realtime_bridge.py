@@ -5,10 +5,8 @@ Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VL
   - `openai_realtime`: OpenAI `/v1/realtime` WebSocket (`input_audio_buffer.append` 24kHz PCM16,
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
   - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
-    `clientContent` multi-step GUI continuation, `contextWindowCompression` + `sessionResumption` for 7x24 uptime)
-  - Normalizes model coordinates on a `0..1000` grid (`X` horizontal, `Y` vertical) so server-side image
-    resizing inside cloud Realtime APIs never causes pixel drift, then maps directly to the session's
-    configured `coord_space` and dispatches line-by-line through `_SkydiveWireExecutor`!
+    serialized desktop tools, post-action screenshots, audio transcription and session resumption)
+  - Maps normalized 0..1000 coordinates to the session's configured coordinate space.
 """
 from __future__ import annotations
 
@@ -23,8 +21,16 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ..actions.parser import match_instant_clear, parse_action_line
-from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field, split_live_key
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from . import gemini_live
+
+# Realtime video and text are processed independently. Allow a newly written
+# frame to reach the model before the prompt, including on the first turn.
+_GEMINI_FRAME_LEAD_S = 0.6
+_VIDEO_INTERVAL_S = 1.0
+_VIDEO_REFRESH_S = 3.0
+
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
@@ -90,31 +96,49 @@ _STALE_DEFAULT_URLS = {
 }
 
 
+def _gemini_url(raw_url: str) -> str:
+    cleaned = sanitize_ascii_field(raw_url).rstrip("/")
+    if cleaned.startswith(("ws://", "wss://")) and "/v1/realtime" not in cleaned.lower():
+        return cleaned
+    return gemini_live.DEFAULT_LIVE_URL
+
+
+def _is_official_gemini_url(ws_url: str) -> bool:
+    url = urlparse(ws_url)
+    return url.scheme in ("ws", "wss") and url.netloc.lower().removesuffix(":443") == "generativelanguage.googleapis.com"
+
+
+def gemini_origin(cfg: LLMConfig) -> tuple[str, str] | None:
+    """Identify the destination of a retained Live key, including model-based routing."""
+    if resolve_realtime_provider(cfg) != "gemini_live":
+        return None
+    ws_url = _gemini_url(cfg.base_url)
+    url = urlparse(ws_url)
+    scheme = "wss" if _is_official_gemini_url(ws_url) else url.scheme.lower()
+    netloc = url.netloc.lower()
+    if scheme == "wss":
+        netloc = netloc.removesuffix(":443")
+    elif scheme == "ws":
+        netloc = netloc.removesuffix(":80")
+    return scheme, netloc
+
+
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
     """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
-        model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-4o-realtime-preview"
-    token = sanitize_api_token(cfg.api_key())
+        model = "gpt-4o-realtime-preview"
 
     if provider == "gemini_live":
-        if raw_url.startswith(("ws://", "wss://")) and "/v1/realtime" not in raw_url.lower():
-            ws_url = raw_url
-        else:
-            ws_url = (
-                "wss://generativelanguage.googleapis.com/ws/"
-                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-            )
+        ws_url, legacy_key = split_live_key(_gemini_url(raw_url))
         parsed = urlparse(ws_url)
-        q = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        if token and "key" not in q:
-            q["key"] = token
-        final_url = urlunparse(parsed._replace(query=urlencode(q)))
-        headers: dict[str, str] = {}
-        if token:
-            headers["x-goog-api-key"] = token
-        return final_url, headers
+        if parsed.hostname == "generativelanguage.googleapis.com":
+            ws_url = parsed._replace(scheme="wss").geturl()
+        token = sanitize_api_token(cfg.api_key(endpoint=ws_url, gemini_live=True))
+        if not cfg.api_key_cleared:
+            token = token or legacy_key
+        return ws_url, {"x-goog-api-key": token} if token else {}
 
     # OpenAI Realtime (`/v1/realtime?model=...`)
     if raw_url.lower() in _STALE_DEFAULT_URLS or "generativelanguage.googleapis.com" in raw_url.lower():
@@ -138,6 +162,7 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
     if model and "model" not in q:
         q["model"] = model
     final_url = urlunparse(parsed._replace(query=urlencode(q)))
+    token = sanitize_api_token(cfg.api_key(endpoint=ws_url))
     headers = {"OpenAI-Beta": "realtime=v1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -240,12 +265,14 @@ class RealtimeSessionBridge:
         on_task_open: Callable[[str], Awaitable[None]],
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
+        post_action_settle_ms_getter: Callable[[], int] = lambda: 0,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
         self._get_max_steps = max_steps_getter
         self._get_latest_frame = latest_frame_getter
         self._capture_fresh = fresh_frame_capturer
+        self._get_post_action_settle_ms = post_action_settle_ms_getter
         self._execute_action = action_executor
         self._emit = event_emitter
         self._set_label = label_setter
@@ -261,10 +288,17 @@ class RealtimeSessionBridge:
         self._closed = False
 
         self._resume_handle: str | None = None
-        self._conn_sig: tuple[str, str, str, str] | None = None
+        self._retry_after = 0.0
+        self._conn_sig: tuple[str, str, str, str, bool] | None = None
         self._openai_supports_image: bool = True
         self._last_openai_goal: str = ""
         self._last_video_sent_at: float = 0.0
+        self._last_video_jpeg: bytes | None = None
+        self._video_ack: asyncio.Task[float | None] | None = None
+        self._turn_id = 0
+        self._preparing_prompt = False
+        self._gemini_text_turn = False
+        self._has_text_frame = False
         self._frame_dirty_for_openai: bool = True
         self._last_openai_frame_seq: int = -1
 
@@ -276,19 +310,33 @@ class RealtimeSessionBridge:
         self._step_count: int = 0
         self._turn_cancelled: bool = False
         self._active_turn_opened_task: bool = False
-        self._gemini_transcript_buf: str = ""
+        self._gemini_transcript_buf = ""
+        self._gemini_output = ""
+        self._video_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._mic_active = False
+        self._pending: dict[str, asyncio.Task[Any]] = {}
+        self._seen_calls: set[str] = set()
+        self._gemini_failure: str | None = None
+        self._gemini_deadline: asyncio.Timeout | None = None
         self._exec_queue: asyncio.Queue[str | None] = asyncio.Queue()
         self._exec_worker_task: asyncio.Task[Any] | None = None
         self._turn_t0: float = 0.0
         self.last_ttft_ms: float | None = None
 
+    @property
+    def busy(self) -> bool:
+        return self._active_turn_opened_task or bool(self._pending) or self._connect_lock.locked()
+
     def active_provider(self) -> str | None:
         return resolve_realtime_provider(self._get_cfg())
 
-    def _config_signature(self, prov: str) -> tuple[str, str, str, str]:
+    def _config_signature(self, prov: str) -> tuple[str, str, str, str, bool]:
         cfg = self._get_cfg()
-        ws_url, _ = build_realtime_endpoint(cfg, prov)
-        return (prov, ws_url, sanitize_ascii_field(cfg.model), sanitize_api_token(cfg.api_key()))
+        ws_url, headers = build_realtime_endpoint(cfg, prov)
+        auth = headers.get("x-goog-api-key") or headers.get("Authorization", "")
+        thinking = prov == "gemini_live" and cfg.gemini_live_thinking is True and self._supports_inline_prompt()
+        return (prov, ws_url, sanitize_ascii_field(cfg.model), auth, thinking)
 
     async def on_config_updated(self) -> None:
         prov = self.active_provider()
@@ -304,6 +352,8 @@ class RealtimeSessionBridge:
         prov = self.active_provider()
         if prov is None or self._closed:
             return False
+        if prov == "gemini_live":
+            return await self._connect_gemini(prov)
         sig = self._config_signature(prov)
         if (
             self._ws is not None
@@ -325,7 +375,39 @@ class RealtimeSessionBridge:
         except TimeoutError:
             return False
 
+    async def _connect_gemini(self, prov: str) -> bool:
+        async with self._connect_lock:
+            sig = self._config_signature(prov)
+            if self._conn_sig == sig and time.monotonic() < self._retry_after:
+                return False
+            if (
+                self._conn_sig != sig
+                or self._conn_task is None
+                or self._conn_task.done()
+                or (self._ws is None and self._ready.is_set())
+            ):
+                await self._teardown_socket()
+                self.provider = prov
+                self._conn_sig = sig
+                self._openai_supports_image = True
+                self._conn_task = asyncio.create_task(self._connection_loop(prov, sig))
+            try:
+                await asyncio.wait_for(self._ready.wait(), timeout=12.0)
+                return self._ws is not None and self._conn_sig == sig
+            except TimeoutError:
+                await self._teardown_socket()
+                return False
+
     async def _teardown_socket(self) -> None:
+        self._retry_after = 0.0
+        if self.provider == "gemini_live":
+            self._clear_text_view()
+            self._forget_video()
+            self._mic_active = False
+            self._turn_cancelled = True
+            await self._cancel_tools()
+            self._resume_handle = None
+            self._seen_calls.clear()
         ws = self._ws
         self._ws = None
         self._ready.clear()
@@ -338,6 +420,7 @@ class RealtimeSessionBridge:
             self._conn_task.cancel()
             await asyncio.gather(self._conn_task, return_exceptions=True)
         self._conn_task = None
+        self._ready.clear()
         if self._exec_worker_task is not None and not self._exec_worker_task.done():
             self._exec_worker_task.cancel()
             await asyncio.gather(self._exec_worker_task, return_exceptions=True)
@@ -360,6 +443,9 @@ class RealtimeSessionBridge:
                 return False
 
     def _reset_turn_state(self, *, reset_steps: bool = False) -> None:
+        self._clear_text_view()
+        self._turn_id += 1
+        self._preparing_prompt = False
         self._line_buf = ""
         self._turn_acted_gui = False
         self._turn_saw_terminal = False
@@ -372,6 +458,7 @@ class RealtimeSessionBridge:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
+        self._clear_text_view()
         self._line_buf = ""
         while not self._exec_queue.empty():
             try:
@@ -381,9 +468,17 @@ class RealtimeSessionBridge:
         if self.provider == "openai_realtime" and self._ws is not None:
             await self._ws_send({"type": "response.cancel"})
             await self._ws_send({"type": "input_audio_buffer.clear"})
+        if self.provider == "gemini_live":
+            await self._cancel_tools()
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
             await self._close_task("cancelled", reason)
+        if self.provider == "gemini_live":
+            self._gemini_output = self._gemini_transcript_buf = ""
+            self._gemini_failure = None
+            if reason != "barge_in":
+                # A stopped or superseded generation must never feed a later task.
+                await self._teardown_socket()
 
     async def push_audio_24k(self, pcm24k: bytes) -> None:
         if not pcm24k or not await self.ensure_connected():
@@ -391,7 +486,7 @@ class RealtimeSessionBridge:
         if self.provider == "gemini_live":
             pcm16k = self._pcm24_to_16k(pcm24k)
             b64 = base64.b64encode(pcm16k).decode("ascii")
-            await self._ws_send(
+            self._mic_active = await self._ws_send(
                 {
                     "realtimeInput": {
                         "audio": {
@@ -409,26 +504,144 @@ class RealtimeSessionBridge:
         self._frame_dirty_for_openai = True
         if self.active_provider() != "gemini_live":
             return
-        now = time.monotonic()
-        # Stream changed screen frames into Gemini Live at ~1.25 FPS (or 3s heartbeat)
-        if change_ratio < 0.015 and (now - self._last_video_sent_at) < 3.0:
+        elapsed = time.monotonic() - self._last_video_sent_at
+        interval = _VIDEO_REFRESH_S if change_ratio < 0.015 else _VIDEO_INTERVAL_S
+        if self._video_lock.locked() or elapsed < interval:
             return
-        if (now - self._last_video_sent_at) < 0.75:
+        if not await self.ensure_connected() or self.provider != "gemini_live":
             return
-        if not await self.ensure_connected():
+        # Warm the connection, not the model's visual history. For text
+        # requests, only the submitted frame and blocking tool results belong
+        # in the turn. Preserve streaming for microphone input and gateways.
+        if self._supports_inline_prompt() and (self._gemini_text_turn or not self._mic_active):
             return
-        self._last_video_sent_at = now
-        b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
-        await self._ws_send(
-            {
-                "realtimeInput": {
-                    "video": {
-                        "mimeType": "image/jpeg",
-                        "data": b64,
-                    }
-                }
-            }
+        await self._send_video(frame)
+
+    async def _send_video(self, frame: ScreenFrame, *, required: bool = False) -> bool:
+        async with self._video_lock:
+            delay = _VIDEO_INTERVAL_S - (time.monotonic() - self._last_video_sent_at)
+            if delay > 0:
+                if not required:
+                    return False
+                await asyncio.sleep(delay)
+            return await self._write_video(frame)
+
+    async def _write_video(self, frame: ScreenFrame) -> bool:
+        """Called under _video_lock. Only a successful write counts as a usable frame."""
+        video = {"mimeType": "image/jpeg", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii")}
+        ws = self._ws
+        if not await self._ws_send({"realtimeInput": {"video": video}}) or self._ws is not ws:
+            return False
+        self._last_video_sent_at = time.monotonic()
+        self._forget_video()
+        self._last_video_jpeg = frame.jpeg_bytes
+        # Begin the round trip during background streaming. Never block the
+        # desktop receiver (which also carries user input) waiting for a pong.
+        self._video_ack = asyncio.create_task(self._confirm_video(ws))
+        return True
+
+    def _refresh_gemini_deadline(self) -> None:
+        # Bound a silent active request without expiring idle connections or
+        # interrupting a long task which keeps producing useful progress.
+        deadline = self._gemini_deadline
+        if deadline is not None and not deadline.expired():
+            seconds = self._get_cfg().timeout_s
+            deadline.reschedule(asyncio.get_running_loop().time() + seconds if seconds > 0 else None)
+
+    def _clear_text_view(self) -> None:
+        if self._gemini_deadline is not None and not self._gemini_deadline.expired():
+            self._gemini_deadline.reschedule(None)
+        self._gemini_text_turn = False
+        self._has_text_frame = False
+
+    def _forget_video(self) -> None:
+        self._last_video_jpeg = None
+        if self._video_ack is not None:
+            self._video_ack.cancel()
+            self._video_ack = None
+
+    @staticmethod
+    async def _confirm_video(ws: Any) -> float | None:
+        try:
+            async with asyncio.timeout(3):
+                pong = await ws.ping()
+                await pong
+            return time.monotonic()
+        except Exception:
+            return None
+
+    def _is_current_turn(self, turn: int) -> bool:
+        return self._turn_id == turn and self._active_turn_opened_task and not self._turn_cancelled
+
+    async def _wait_for_frame(self, *, replacing: bool = False) -> bool:
+        ack = self._video_ack
+        if ack is None:
+            return False
+        try:
+            confirmed_at = await asyncio.shield(ack)
+        except asyncio.CancelledError:
+            if ack.cancelled() and not asyncio.current_task().cancelling():
+                return False
+            raise
+        if confirmed_at is None or self._video_ack is not ack:
+            return False
+        if replacing:
+            return True
+        # The pong only confirms transport. Credit time already spent
+        # processing this exact frame, never an older or superseded one.
+        remaining = confirmed_at + _GEMINI_FRAME_LEAD_S - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        return self._video_ack is ack
+
+    def _supports_inline_prompt(self) -> bool:
+        cfg = self._get_cfg()
+        return (
+            gemini_live.resolve_model(cfg.model) in (gemini_live.DEFAULT_LIVE_MODEL, "gemini-4-live")
+            and _is_official_gemini_url(_gemini_url(cfg.base_url))
         )
+
+    async def _send_gemini_prompt(self, goal: str, turn: int) -> bool:
+        # Keep background pushes out of the gap between the chosen frame and text.
+        async with self._video_lock:
+            if not self._is_current_turn(turn):
+                return False
+            frame = self._get_latest_frame()
+            if (frame is not None and self._supports_inline_prompt()
+                    and self._last_video_jpeg != frame.jpeg_bytes):
+                if self._last_video_jpeg is not None:
+                    # Drain the earlier upload before replacing it. The streams
+                    # are independent and the model can otherwise pick an old target.
+                    if not await self._wait_for_frame(replacing=True) or not self._is_current_turn(turn):
+                        return False
+                    frame = self._get_latest_frame()
+                    if frame is None:
+                        return False
+                    goal = "Use only the screenshot attached to this request. It replaces all earlier frames.\n" + goal
+                    self._forget_video()
+                self._has_text_frame = True
+                message = gemini_live.build_image_turn(frame.jpeg_bytes, goal)
+                self._preparing_prompt = False
+                return await self._ws_send(message)
+            if frame is not None:
+                age = time.monotonic() - self._last_video_sent_at
+                if age >= _VIDEO_REFRESH_S or self._last_video_jpeg != frame.jpeg_bytes:
+                    if self._last_video_sent_at and age < _VIDEO_INTERVAL_S:
+                        await asyncio.sleep(_VIDEO_INTERVAL_S - age)
+                        if not self._is_current_turn(turn):
+                            return False
+                        # The desktop may have changed while rate-limited.
+                        frame = self._get_latest_frame()
+                    if frame is None or not await self._write_video(frame) or not self._is_current_turn(turn):
+                        return False
+                if not await self._wait_for_frame():
+                    return False
+            if not self._is_current_turn(turn):
+                return False
+            if self._supports_inline_prompt():
+                self._has_text_frame = frame is not None
+            self._preparing_prompt = False
+            return await self._ws_send({"realtimeInput": {"text": goal}})
 
     async def _attach_openai_screen_item_if_needed(self, frame: ScreenFrame | None, *, force: bool = False) -> None:
         if frame is None or not self._openai_supports_image:
@@ -462,6 +675,8 @@ class RealtimeSessionBridge:
         goal = text.strip()
         if not goal:
             return False
+        if self.provider == "gemini_live" and (self._active_turn_opened_task or self._pending or self._gemini_output):
+            await self.cancel_current(reason="superseded_by_new_input")
         if match_instant_clear(goal):
             await self._emit("ink.draw", shape="clear", params={})
             return True
@@ -473,14 +688,18 @@ class RealtimeSessionBridge:
             )
             return False
 
-        await self.cancel_current(reason="superseded_by_new_input")
+        if self.provider == "openai_realtime":
+            await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)
+        turn = self._turn_id
+        self._preparing_prompt = self.provider == "gemini_live"
+        self._gemini_text_turn = self._preparing_prompt
         self._active_turn_opened_task = True
         await self._open_task(goal)
         await self._set_label("Working", "Action")
 
-        frame = self._get_latest_frame()
         if self.provider == "openai_realtime":
+            frame = self._get_latest_frame()
             self._last_openai_goal = goal
             content_parts: list[dict[str, Any]] = []
             if frame is not None and self._openai_supports_image:
@@ -498,22 +717,13 @@ class RealtimeSessionBridge:
             await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
             return True
 
-        # Gemini Live `clientContent`
-        parts: list[dict[str, Any]] = []
-        if frame is not None:
-            b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
-            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
-            self._last_video_sent_at = time.monotonic()
-        parts.append({"text": f"User request: {goal}\nEmit executable action line(s) now."})
-        await self._ws_send(
-            {
-                "clientContent": {
-                    "turns": [{"role": "user", "parts": parts}],
-                    "turnComplete": True,
-                }
-            }
-        )
-        return True
+        if await self._send_gemini_prompt(goal, turn):
+            if self._is_current_turn(turn):
+                self._refresh_gemini_deadline()
+            return True
+        if self._is_current_turn(turn):
+            await self.cancel_current("send_failed")
+        return False
 
     def _enqueue_text_delta(self, chunk: str) -> None:
         if self._turn_cancelled or not chunk:
@@ -606,21 +816,6 @@ class RealtimeSessionBridge:
                     }
                 )
                 await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
-            elif self.provider == "gemini_live":
-                parts: list[dict[str, Any]] = []
-                if next_frame is not None:
-                    b64 = base64.b64encode(next_frame.jpeg_bytes).decode("ascii")
-                    parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
-                    self._last_video_sent_at = time.monotonic()
-                parts.append({"text": cont_prompt})
-                await self._ws_send(
-                    {
-                        "clientContent": {
-                            "turns": [{"role": "user", "parts": parts}],
-                            "turnComplete": True,
-                        }
-                    }
-                )
             return
 
         if self._active_turn_opened_task:
@@ -628,12 +823,15 @@ class RealtimeSessionBridge:
             await self._close_task("completed", "completed")
         await self._set_label("Listening", None)
 
-    async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
+    async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str, bool]) -> None:
         import websockets
 
-        self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
+        if provider == "openai_realtime":
+            self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
         conn_params = inspect.signature(websockets.connect).parameters
         while not self._closed and self.active_provider() == provider and self._config_signature(provider) == expected_sig:
+            if provider == "gemini_live":
+                self._ready.clear()
             cfg = self._get_cfg()
             ws_url, headers = build_realtime_endpoint(cfg, provider)
             ws_kwargs: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
@@ -667,38 +865,54 @@ class RealtimeSessionBridge:
                         )
                         self._ready.set()
                         await self._consume_openai_realtime(ws)
+                        continue  # Preserve immediate reconnect after a clean OpenAI close.
                     else:
-                        raw_model = sanitize_ascii_field(cfg.model) or "gemini-2.0-flash-live-001"
-                        model_path = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
-                        setup_obj: dict[str, Any] = {
-                            "model": model_path,
-                            "generationConfig": {
-                                "responseModalities": ["TEXT"],
-                                "temperature": 0.2,
-                            },
-                            "systemInstruction": {
-                                "parts": [{"text": build_realtime_system_prompt()}],
-                            },
-                            "inputAudioTranscription": {},
-                            "contextWindowCompression": {"slidingWindow": {}},
-                        }
-                        if self._resume_handle:
-                            setup_obj["sessionResumption"] = {"handle": self._resume_handle}
-                        else:
-                            setup_obj["sessionResumption"] = {}
-                        await self._ws_send({"setup": setup_obj})
+                        self._last_video_sent_at = 0.0
+                        if not self._resume_handle:
+                            self._seen_calls.clear()
+                        setup = gemini_live.build_setup(
+                            cfg.model,
+                            self._resume_handle,
+                            thinking=cfg.gemini_live_thinking is True and self._supports_inline_prompt(),
+                        )
+                        await self._ws_send({"setup": setup})
                         await self._consume_gemini_live(ws)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f"[REALTIME:{provider}] Connection error: {exc}", flush=True)
-                self._ws = None
-                self._ready.set()  # unblock waiters cleanly on fatal auth/connect failure
-                if self._closed:
-                    break
-                await asyncio.sleep(1.5)
+                # A provider may echo the URL or key in the close reason.
+                code = getattr(getattr(exc, "rcvd", None), "code", None)
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                message = f"{provider}: {type(exc).__name__} ({code or status or 'connection failed'})"
+                if provider == "gemini_live" and not self._closed:
+                    await self._emit("error", code="realtime", message=message)
+                elif provider == "openai_realtime" and not self._closed:
+                    print(f"[REALTIME] {message}", flush=True)
+                if provider == "gemini_live" and (code in (1007, 1008) or status in (400, 401, 403, 429)):
+                    if self._resume_handle and not self._ready.is_set():
+                        self._resume_handle = None
+                    else:
+                        # Do not retry a rejected credential on every microphone packet.
+                        self._retry_after = time.monotonic() + 30
+                        return
             finally:
                 self._ws = None
+                if provider == "gemini_live":
+                    self._forget_video()
+                    self._clear_text_view()
+                    await self._cancel_tools()
+                    self._mic_active = False
+                    self._gemini_output = self._gemini_transcript_buf = ""
+                    self._gemini_failure = None
+                    if self._active_turn_opened_task:
+                        self._active_turn_opened_task = False
+                        self._resume_handle = None
+                        await self._close_task("stopped", "disconnected")
+                self._ready.set()
+            if self._retry_after > time.monotonic():
+                return
+            if not self._closed:
+                await asyncio.sleep(1.5)
 
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
@@ -750,52 +964,192 @@ class RealtimeSessionBridge:
                 if "cancel" not in msg.lower():
                     await self._emit("error", code="realtime", message=msg[:200])
 
-    async def _consume_gemini_live(self, ws: Any) -> None:
-        async for raw in ws:
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
-            ev = json.loads(raw)
+    async def _cancel_tools(self, ids: list[str] | None = None) -> None:
+        tasks = [t for key, t in self._pending.items() if ids is None or key in ids]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _run_gemini_tool(self, call: dict[str, Any]) -> None:
+        # Keep the reader available for interruption while awaiting a desktop ACK.
+        response: dict[str, Any] = {"ok": False}
+        reply = {"id": call["id"], "name": call["name"], "response": response}
+        action = gemini_live.parse_tool_action(call)
+        if self._turn_cancelled:
+            return
+        if not self._active_turn_opened_task or self._gemini_failure:
+            response["error"] = "No active request."
+        elif action is None:
+            response["error"] = "Invalid desktop action."
+        elif self._step_count >= max(1, self._get_max_steps()):
+            self._gemini_failure = "max_steps"
+            response["error"] = "Step limit reached. Stop now."
+        else:
+            try:
+                await self._set_label("Working", "Action")
+                frame = self._get_latest_frame()
+                if gemini_live.is_pointer_action(action) and (
+                    frame is None or (self._gemini_text_turn and self._supports_inline_prompt() and not self._has_text_frame)
+                ):
+                    raise RuntimeError("No screenshot was supplied for this action")
+                self._step_count += 1
+                mapped = _convert_norm1000_cmd_to_session_space(action, frame, self._get_coord_space())
+                result = await self._execute_action(mapped, frame)
+                if not result.ok:
+                    response["error"] = "Action failed. Do not retry automatically."
+                else:
+                    settle_ms = max(0, int(self._get_post_action_settle_ms()))
+                    if (
+                        settle_ms > 0
+                        and action.verb not in _NON_GUI_VERBS
+                        and action.verb != "wait"
+                        and not result.simulated
+                    ):
+                        await asyncio.sleep(settle_ms / 1000.0)
+                        if self._turn_cancelled or not self._active_turn_opened_task:
+                            return
+                    fresh = await self._capture_fresh(frame.seq + 1 if frame else self._step_count)
+                    response.update(ok=True, simulated=result.simulated, screenUpdated=fresh is not None)
+                    if fresh is None and not result.simulated:
+                        self._gemini_failure = "screen_unavailable"
+                        response.update(ok=False, error="Action executed but screenshot unavailable. Stop now.")
+                    elif fresh is not None:
+                        if gemini_live.resolve_model(self._get_cfg().model) in (gemini_live.DEFAULT_LIVE_MODEL, "gemini-4-live"):
+                            if self._gemini_text_turn and self._supports_inline_prompt():
+                                self._has_text_frame = True
+                            self._forget_video()
+                            data = base64.b64encode(fresh.jpeg_bytes).decode("ascii")
+                            reply["parts"] = [{"inlineData": {"mimeType": "image/jpeg", "data": data}}]
+                        else:
+                            response["screenUpdated"] = await self._send_video(fresh, required=True)
+            except Exception:
+                response.update(ok=False, error="Desktop or screen capture unavailable.")
+        if not response["ok"] and not self._gemini_failure:
+            self._gemini_failure = "action_failed"
+        if not await self._ws_send({"toolResponse": {"functionResponses": [reply]}}):
+            self._gemini_failure = "send_failed"
+            await self._finish_gemini_turn()
+        elif self._active_turn_opened_task:
+            self._refresh_gemini_deadline()
+
+    async def _finish_gemini_turn(self) -> None:
+        if self._turn_cancelled:
+            return
+        if self._gemini_transcript_buf.strip():
+            await self._emit("live.transcript", role="user", text=self._gemini_transcript_buf.strip(), final=True)
+        self._gemini_transcript_buf = ""
+        text = self._gemini_output.strip()
+        self._gemini_output = ""
+        if text:
+            # Deliver a caption directly. Never parse speech, thoughts or model text as actions.
+            await self._execute_action(ActionCommand(verb="say", args={"text": text}, raw="say"), None)
+        if self._active_turn_opened_task:
+            self._active_turn_opened_task = False
+            if not text and not self._step_count:
+                self._gemini_failure = self._gemini_failure or "empty_response"
+            outcome = self._gemini_failure or "completed"
+            await self._close_task(outcome, outcome)
+        self._gemini_failure = None
+        self._clear_text_view()
+        self._mic_active = False
+        self._step_count = 0
+        await self._set_label("Listening", None)
+
+    async def _consume_gemini_live(self, ws: Any) -> None:
+        async with asyncio.timeout(None) as deadline:
+            self._gemini_deadline = deadline
+            try:
+                await self._read_gemini_events(ws)
+            finally:
+                self._gemini_deadline = None
+
+    async def _read_gemini_events(self, ws: Any) -> None:
+        async for raw in ws:
+            ev = json.loads(raw)
             if "setupComplete" in ev:
+                self._reset_turn_state(reset_steps=True)
                 self._ready.set()
                 continue
-
-            if "sessionResumptionUpdate" in ev:
-                upd = ev["sessionResumptionUpdate"] or {}
-                if upd.get("resumable") and upd.get("newHandle"):
-                    self._resume_handle = str(upd["newHandle"])
-
-            sc = ev.get("serverContent")
-            if not isinstance(sc, dict):
+            if "error" in ev:
+                await self._emit("error", code="realtime", message="Gemini Live rejected the request. Check model, key and quota.")
+                self._retry_after = time.monotonic() + 30
+                return
+            if not self._ready.is_set():
                 continue
-
-            if sc.get("interrupted") is True:
+            upd = ev.get("sessionResumptionUpdate")
+            if isinstance(upd, dict):
+                self._resume_handle = upd.get("newHandle") if upd.get("resumable") else None
+            if "toolCallCancellation" in ev:
+                ids = ev["toolCallCancellation"].get("ids", [])
+                if any(cid in self._pending for cid in ids):
+                    self._gemini_failure = "cancelled"
+                await self._cancel_tools(ids)
+            sc = ev.get("serverContent") or {}
+            if sc.get("interrupted"):
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
                 continue
+            if self._turn_cancelled:
+                continue
+            user = sc.get("inputTranscription") or {}
+            speech = (user.get("text") or "").strip()
+            voice_start = (ev.get("voiceActivity") or {}).get("type") == "ACTIVITY_START"
+            # Background video alone must never authorize desktop input.
+            if self._mic_active and (speech or voice_start) and not self._active_turn_opened_task:
+                self._active_turn_opened_task = True
+                await self._open_task(speech or "Realtime voice command")
+            calls = (ev.get("toolCall") or {}).get("functionCalls") or []
+            if (calls or sc.get("modelTurn") or sc.get("outputTranscription")) and self.last_ttft_ms is None:
+                self.last_ttft_ms = round((time.perf_counter() - self._turn_t0) * 1000, 1)
+            if self._active_turn_opened_task and (calls or sc.get("modelTurn") or sc.get("outputTranscription")):
+                self._refresh_gemini_deadline()
+            # Never run two distinct actions against the same screenshot.
+            retry_after_failure = bool(calls and self._gemini_failure and not self._pending)
+            ids = {c["id"] for c in calls if isinstance(c, dict) and isinstance(c.get("id"), str)}
+            if len(ids - self._seen_calls) > 1 and self._active_turn_opened_task:
+                self._gemini_failure = "ambiguous_actions"
+            for call in calls:
+                cid = call.get("id") if isinstance(call, dict) else None
+                if not isinstance(cid, str) or not cid or cid in self._seen_calls:
+                    continue
+                self._seen_calls.add(cid)
+                if not isinstance(call.get("name"), str):
+                    continue
+                # Check the turn before scheduling. A buffered voice event can arrive
+                # before the task runs and must not authorize an earlier call.
+                if (self._preparing_prompt or self._gemini_failure or not self._active_turn_opened_task
+                        or any(not t.done() for t in self._pending.values())):
+                    reply = {"id": cid, "name": call["name"],
+                             "response": {"ok": False, "error": "Not authorized for this step. Stop now."}}
+                    await self._ws_send({"toolResponse": {"functionResponses": [reply]}})
+                    continue
+                task = asyncio.create_task(self._run_gemini_tool(call))
+                self._pending[cid] = task
+                task.add_done_callback(lambda _, key=cid: self._pending.pop(key, None))
 
-            in_tr = sc.get("inputTranscription")
-            if isinstance(in_tr, dict) and in_tr.get("text"):
-                piece = str(in_tr["text"])
-                self._gemini_transcript_buf += piece
-                clean_tr = self._gemini_transcript_buf.strip()
-                if clean_tr:
-                    is_fin = bool(in_tr.get("finished", False))
-                    await self._emit("live.transcript", role="user", text=clean_tr, final=is_fin)
-                    if is_fin:
-                        self._gemini_transcript_buf = ""
+            if retry_after_failure:
+                # Acknowledge the rejected retry, then end the loop without
+                # resuming a request whose last action may already have run.
+                await self._finish_gemini_turn()
+                self._resume_handle = None
+                return
 
-            mt = sc.get("modelTurn")
-            if isinstance(mt, dict):
-                if self._turn_t0 <= 0:
-                    self._turn_t0 = time.perf_counter()
-                for part in mt.get("parts") or []:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        self._enqueue_text_delta(part["text"])
-
-            if sc.get("turnComplete") is True:
+            if user:
+                self._gemini_transcript_buf += user.get("text") or ""
+                final = bool(user.get("finished"))
                 if self._gemini_transcript_buf.strip():
-                    tr_done = self._gemini_transcript_buf.strip()
+                    await self._emit("live.transcript", role="user", text=self._gemini_transcript_buf.strip(), final=final)
+                if final:
                     self._gemini_transcript_buf = ""
-                    await self._emit("live.transcript", role="user", text=tr_done, final=True)
-                self._enqueue_turn_complete()
+            out = sc.get("outputTranscription")
+            if isinstance(out, dict):
+                self._gemini_output += out.get("text") or ""
+            # A spoken segment can end while the service is still processing
+            # the request. Older endpoints omit interactionStatus.
+            if sc.get("turnComplete") and sc.get("interactionStatus") != "IN_PROGRESS":
+                # Blocking calls must have finished before another turn is accepted.
+                if any(not t.done() for t in self._pending.values()):
+                    await self._cancel_tools()
+                    self._gemini_failure = "cancelled"
+                await self._finish_gemini_turn()

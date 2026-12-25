@@ -30,9 +30,10 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig, sanitize_ascii_field
+from ..config import AppConfig, sanitize_ascii_field, split_live_key
 from ..context.history_store import HistoryStore
-from ..llm.realtime_bridge import resolve_realtime_provider
+from ..llm.gemini_live import DEFAULT_LIVE_URL
+from ..llm.realtime_bridge import build_realtime_endpoint, gemini_origin, resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -188,20 +189,28 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return JSONResponse(data)
 
     async def get_config(_req: Request) -> JSONResponse:
+        provider = resolve_realtime_provider(rt.cfg.llm)
+        base_url = rt.cfg.llm.base_url
+        if provider:
+            _, headers = build_realtime_endpoint(rt.cfg.llm, provider)
+            has_token = bool(headers.get("x-goog-api-key" if provider == "gemini_live" else "Authorization"))
+            base_url, _ = split_live_key(base_url)
+        else:
+            has_token = bool(rt.cfg.llm.api_key())
         return JSONResponse(
             {
-                "url": rt.cfg.llm.base_url,
+                "url": base_url,
                 "model": rt.cfg.llm.model,
-                "has_token": bool(rt.cfg.llm.api_key()),
+                "has_token": has_token,
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
-                "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
+                "realtime_provider": provider,
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
-                    "base_url": rt.cfg.llm.base_url,
+                    "base_url": base_url,
                     "model": rt.cfg.llm.model,
-                    "has_api_key": bool(rt.cfg.llm.api_key()),
-                    "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
+                    "has_api_key": has_token,
+                    "realtime_provider": provider,
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
@@ -264,6 +273,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            previous_origin = gemini_origin(r.cfg.llm)
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
             if cap_in.get("max_edge") is not None:
@@ -278,18 +288,35 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
-            if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
-                r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
+            if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
+                r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
+            incoming_url = llm_in.get("base_url")
+            url = _clean_ascii_field(incoming_url).rstrip("/") if isinstance(incoming_url, str) else ""
+            key = llm_in.get("api_key")
+            if isinstance(incoming_url, str) and (url or resolve_realtime_provider(r.cfg.llm) == "gemini_live"):
+                # An explicit blank Live URL means Google, never a previous custom gateway.
+                r.cfg.llm.base_url = url or DEFAULT_LIVE_URL
+                if resolve_realtime_provider(r.cfg.llm) == "gemini_live":
+                    r.cfg.llm.base_url, legacy = split_live_key(r.cfg.llm.base_url)
+                    if (
+                        legacy
+                        and key is None
+                        and r.cfg.llm.base_url.startswith(("ws://", "wss://"))
+                        and "/v1/realtime" not in r.cfg.llm.base_url.lower()
+                    ):
+                        key = legacy
                 if hasattr(r.llm, "_dedup_checked"):
                     r.llm._dedup_checked = False  # type: ignore[attr-defined]
                     r.llm._dedup_enabled = False  # type: ignore[attr-defined]
                     r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
-            if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
-                r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
-            if isinstance(llm_in.get("api_key"), str):
-                val = _clean_ascii_field(llm_in["api_key"])
+            if isinstance(key, str):
+                val = _clean_ascii_field(key)
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
+            elif previous_origin != gemini_origin(r.cfg.llm):
+                # An omitted token may keep an existing key only for the same Live provider.
+                r.cfg.llm.api_key_value = ""
+                r.cfg.llm.api_key_cleared = True
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
                 r.cfg.asr.mode = asr_in["mode"].strip()
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():

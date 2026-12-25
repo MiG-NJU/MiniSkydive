@@ -19,6 +19,8 @@ timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 6144
 reflect_reasoning_effort = "low"
+# Optional Google Live LOW reasoning for multi-step desktop tasks. Slower and may cost more.
+gemini_live_thinking = false
 
 [context]
 max_tokens = 131072  # 128K window (auto-clamps to server max_model_len if smaller)
