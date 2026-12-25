@@ -88,7 +88,7 @@ struct FloatingCompanionView: View {
 
     enum DrawerKind { case none, ink, api, activity }
 
-    private let barWidth: CGFloat = 560
+    private let barWidth: CGFloat = 580
 
     var body: some View {
         VStack(alignment: .center, spacing: 10) {
@@ -179,7 +179,12 @@ struct FloatingCompanionView: View {
         let info = phaseDisplay
         let hasText = !vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
+            // Drag grip handle for effortless window repositioning
+            WindowDragHandle()
+                .frame(width: 16, height: 32)
+                .help("Drag to move floating bar")
+
             // Left: Live Voice & Vision toggle pill with animated sine waveform
             Button {
                 if vm.liveEnabled {
@@ -795,4 +800,29 @@ private struct BarWaveform: View {
             }
         }
     }
+}
+
+/// Native drag grip so the borderless non-activating floating bar can be dragged smoothly on first mouse down.
+private struct WindowDragHandle: NSViewRepresentable {
+    final class GripView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            NSColor.secondaryLabelColor.withAlphaComponent(0.55).setFill()
+            let cols: [CGFloat] = [bounds.midX - 2.5, bounds.midX + 2.5]
+            let rows: [CGFloat] = [bounds.midY - 5, bounds.midY, bounds.midY + 5]
+            for x in cols {
+                for y in rows {
+                    NSBezierPath(ovalIn: NSRect(x: x - 1.1, y: y - 1.1, width: 2.2, height: 2.2)).fill()
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> GripView { GripView() }
+    func updateNSView(_ nsView: GripView, context: Context) {}
 }
