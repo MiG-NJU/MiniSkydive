@@ -1,12 +1,12 @@
 """Run the native cat and a simulated task without opening the microphone."""
 import sys
-from pathlib import Path
+from native_pet import RENDERER
 
 from companion import Preview, preview_root
 
 
 def main():
-    exe = Path(__file__).resolve().parent / "keycat" / "MiniSkydivePet.exe"
+    exe = RENDERER
     if not exe.is_file():
         print(f"Missing native renderer: {exe}", file=sys.stderr)
         return 1

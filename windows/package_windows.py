@@ -36,9 +36,9 @@ def copy(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
-def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
+def build(uv: Path, models: Path) -> None:
     ensure_sensevoice_model(models)
-    output = ROOT / "dist" / ("private" if include_pet else "public")
+    output = ROOT / "dist" / "public"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
@@ -51,12 +51,12 @@ def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
             "src/skydive_agent/actions/voice_interaction.py",
             "src/skydive_agent/actions/tab_target.py",
         })
-        if include_pet:
-            for filename in ("MiniSkydivePet.exe", "KEYCAT_LICENSE.local.txt", "KEYCAT_NOTICE.local.txt"):
-                asset = Path("windows/keycat") / filename
-                if not (ROOT / asset).is_file():
-                    raise RuntimeError(f"Build the KeyCat Slim renderer before packaging: {asset}")
-                copy(ROOT / asset, pkg / asset)
+        for filename in ("MiniSkydiveKuro.exe", "KUROCAT_LICENSE.txt", "THREE_LICENSE.txt",
+                         "THIRD_PARTY.txt", "WEB_INPUTS.txt"):
+            asset = Path("windows/kurocat/out") / filename
+            if not (ROOT / asset).is_file() or not (ROOT / asset).stat().st_size:
+                raise RuntimeError(f"Run windows/kurocat/build.ps1 first. Missing {asset}")
+            copy(ROOT / asset, pkg / asset)
         for name in filter(None, tracked):
             if name.startswith("windows/launcher/"):
                 if name.endswith((".go", "go.mod", "go.sum")):
@@ -66,7 +66,7 @@ def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
         for name in ("pyproject.toml", "config.toml", "LICENSE", "README.md", "docs/windows.zh-CN.md",
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
-                     "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py",
+                     "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
                      "windows/install_windows.bat"):
             copy(ROOT / name, pkg / name)
         for required in ("src/skydive_agent/actions/tab_target.py", "src/skydive_agent/actions/voice_interaction.py",
@@ -130,8 +130,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", type=Path, default=shutil.which("uv"))
     parser.add_argument("--models", type=Path, default=resolve_sensevoice_dir())
-    parser.add_argument("--include-pet", action="store_true", help="Include a locally built renderer and notices for personal use")
     args = parser.parse_args()
     if not args.uv or not shutil.which("go"):
         parser.error("Go and uv are required")
-    build(args.uv.resolve(), args.models.resolve(), include_pet=args.include_pet)
+    build(args.uv.resolve(), args.models.resolve())

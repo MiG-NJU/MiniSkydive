@@ -68,7 +68,7 @@ def test_private_pipe_transport(monkeypatch):
     real_popen = subprocess.Popen
     code = """
 import json,sys
-print(json.dumps({"kind":"ready","rect":[10,20,310,320]}),flush=True)
+print(json.dumps({"kind":"ready","version":1,"skin":"black","rect":[10,20,310,320]}),flush=True)
 for line in sys.stdin:
     msg=json.loads(line)
     if msg["kind"]=="passthrough":
@@ -90,7 +90,9 @@ for line in sys.stdin:
             return next((e for e in bridge.poll() if e["kind"]=="echo"), None)
         result = wait_for(receive)
         assert result["pose"]["left_key"] and result["pose"]["point"] == [300,400]
-        bridge.passthrough(True)
+        assert result["pose"]["gaze"] == [(290 / 300) * 2 - 1, 1]
+        assert result["pose"]["version"] == 1
+        assert bridge.passthrough(True)
         assert not bridge.closed
         bridge.passthrough(False)
     finally:
@@ -128,3 +130,24 @@ def test_move_burst_keeps_latest_target():
         motion.end(i)
     motion.pose((100, 100), (200, 200))
     assert motion.target == (39, 100) and not motion.queue
+
+
+def test_bad_handshake_or_missing_ack_fails_closed(monkeypatch):
+    real_popen = subprocess.Popen
+    for skin in ("other", "black"):
+        code = """
+import sys, json, time
+print(json.dumps({"kind":"ready","version":1,"skin":sys.argv[1],"rect":[0,0,400,320]}),flush=True)
+time.sleep(10)
+"""
+        monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: real_popen(
+            [sys.executable, "-u", "-c", code, skin], **kw))
+        bridge = NativePet("unused")
+        try:
+            wait_for(lambda: (bridge.poll(), bridge.ready or bridge.closed)[1])
+            if skin == "black":
+                assert bridge.passthrough(True) is False
+            assert bridge.closed and not bridge.ready
+        finally:
+            bridge.close()
+            bridge.process.wait(timeout=3)

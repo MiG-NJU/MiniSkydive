@@ -29,6 +29,12 @@ cp "$ROOT/windows/voice_wave.py" "$PKG/windows/voice_wave.py"
 cp "$ROOT/windows/light_art.py" "$PKG/windows/light_art.py"
 cp "$ROOT/windows/pet_motion.py" "$PKG/windows/pet_motion.py"
 cp "$ROOT/windows/native_pet.py" "$PKG/windows/native_pet.py"
+cp "$ROOT/windows/pet_protocol.py" "$PKG/windows/pet_protocol.py"
+mkdir -p "$PKG/windows/kurocat/out"
+for file in MiniSkydiveKuro.exe KUROCAT_LICENSE.txt THREE_LICENSE.txt THIRD_PARTY.txt WEB_INPUTS.txt; do
+  test -s "$ROOT/windows/kurocat/out/$file" || { echo "Missing Windows KuroCat build: $file" >&2; exit 1; }
+  cp "$ROOT/windows/kurocat/out/$file" "$PKG/windows/kurocat/out/$file"
+done
 cp "$ROOT/windows/layered.py" "$PKG/windows/layered.py"
 cp "$ROOT/windows/preview.bat" "$PKG/windows/preview.bat"
 cp "$ROOT/windows/install_windows.bat" "$PKG/windows/install_windows.bat"

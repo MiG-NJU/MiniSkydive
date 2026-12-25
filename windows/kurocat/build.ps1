@@ -13,7 +13,7 @@ try {
     git remote add origin https://github.com/qianyiai/KuroCat.git
     git fetch --quiet --filter=blob:none --depth=1 origin $revision
     git sparse-checkout init --no-cone
-    git sparse-checkout set --no-cone '/package.json' '/package-lock.json' '/LICENSE' '/src-tauri/Cargo.lock' '/src/**/*.ts' '/src/**/*.json' '!/src/assets/' '!/src/audio.ts'
+    git sparse-checkout set --no-cone '/package.json' '/package-lock.json' '/LICENSE' '/locales/en-US.json' '/src-tauri/Cargo.lock' '/src/**/*.ts' '/src/**/*.json' '!/src/assets/' '!/src/audio.ts'
     git checkout --quiet --detach FETCH_HEAD
     if ((git rev-parse HEAD) -ne $revision) { throw 'Unexpected KuroCat revision' }
     npm.cmd ci --ignore-scripts --no-audit --no-fund

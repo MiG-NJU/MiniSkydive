@@ -1797,16 +1797,20 @@ class MiniSkydiveWindowsClient:
                                         passthrough = getattr(getattr(self, "panel", None), "agent_mouse_passthrough", None)
                                         pointer_action = bool(pet_event and "point" in pet_event)
                                         try:
+                                            safe = True
                                             if passthrough and pointer_action:
-                                                await asyncio.to_thread(passthrough, True)
-                                            res = await self.executor.execute(parsed, f_ref)
-                                            pet_ok = res.ok
+                                                safe = await asyncio.to_thread(passthrough, True)
+                                            if safe is False:
+                                                ok, err = False, "Desktop companion did not confirm click-through"
+                                            else:
+                                                res = await self.executor.execute(parsed, f_ref)
+                                                ok, err = res.ok, res.error
+                                                pet_ok = ok
                                         finally:
                                             if passthrough and pointer_action:
                                                 passthrough(False)
                                             if pet_event:
                                                 self.ui_queue.put(("pet_action_end", {"id": pet_id, "ok": pet_ok}))
-                                        ok, err = res.ok, res.error
                                         if not ok and err and "Windows UIPI" in str(err):
                                             self.ui_queue.put(("say", "⚠ 目标窗口为管理员权限（Windows UIPI 拦截），请人工接管或在 ⚙ 设置中点击「Restart as Admin」。"))
                                     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)

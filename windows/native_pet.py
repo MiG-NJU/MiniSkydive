@@ -1,4 +1,4 @@
-"""Private child-process transport to KeyCat Slim. No OS input monitoring."""
+"""Private child-process transport to the embedded KuroCat renderer. No OS input monitoring."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,15 @@ import time
 from pathlib import Path
 
 
+if __package__:
+    from .pet_protocol import PetEventMapper, ScreenTarget, screen_target_to_gaze
+else:
+    from pet_protocol import PetEventMapper, ScreenTarget, screen_target_to_gaze
+
+
+RENDERER = Path(__file__).resolve().parent / "kurocat" / "out" / "MiniSkydiveKuro.exe"
+
+
 class NativePet:
     def __init__(self, executable):
         self.events = queue.SimpleQueue()
@@ -17,6 +26,8 @@ class NativePet:
         self.lock = threading.Lock()
         self.pending_pose = None
         self.last_pose = None
+        self.mapper = PetEventMapper()
+        self.pointer_active = False
         self.acks = {}
         self.ready = False
         self.closed = False
@@ -27,6 +38,12 @@ class NativePet:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            # Keep service tokens and provider keys out of the WebView2 process tree.
+            env={k: v for k, v in os.environ.items() if k.upper() in {
+                "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE",
+                "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "COMSPEC", "USERNAME",
+            }},
             bufsize=1,
         )
         threading.Thread(target=self._read, daemon=True, name="pet-reader").start()
@@ -34,12 +51,10 @@ class NativePet:
 
     @classmethod
     def launch(cls):
-        default = Path(__file__).resolve().parent / "keycat" / "MiniSkydivePet.exe"
-        executable = Path(os.environ.get("MINISKYDIVE_PET_EXE", str(default)))
-        if os.name != "nt" or not executable.is_file():
+        if os.name != "nt" or not RENDERER.is_file():
             return None
         try:
-            return cls(executable)
+            return cls(RENDERER)
         except OSError:
             return None
 
@@ -83,13 +98,23 @@ class NativePet:
             self.events.put({"kind": "exit"})
 
     def pose(self, state, point, pose):
+        if not self.ready or self.closed:
+            return
         down = pose.get("down", set())
-        message = {"kind": "pose", "state": state, "point": point,
-                   "left_key": ord("F") in down, "right_key": ord("J") in down,
-                   "on_mouse": pose.get("on_mouse", False),
-                   "mouse_down": pose.get("mouse_click", False),
-                   "mouse_x": round(pose.get("mouse_nx", 0), 3),
-                   "mouse_y": round(pose.get("mouse_ny", 0), 3)}
+        target = ScreenTarget(*map(round, point)) if point is not None else None
+        gaze = screen_target_to_gaze(target, self.rect) if target and self.rect else None
+        action = self.mapper.action(pose.get("mouse_action"))["action"]
+        message = {
+            "kind": "pose", "version": self.mapper.VERSION,
+            "state": self.mapper.status(state)["status"], "action": action,
+            "point": (target.x, target.y) if target else None, "gaze": gaze,
+            "left_key": ord("F") in down, "right_key": ord("J") in down,
+            "on_mouse": bool(pose.get("on_mouse")),
+            "mouse_down": bool(pose.get("mouse_click")) and action != "scroll",
+            "direction": 1 if pose.get("direction", 1) >= 0 else -1,
+            "mouse_x": round(pose.get("mouse_nx", 0), 3),
+            "mouse_y": round(pose.get("mouse_ny", 0), 3),
+        }
         with self.lock:
             if message != self.last_pose:
                 self.pending_pose = message
@@ -97,17 +122,21 @@ class NativePet:
 
     def passthrough(self, enabled):
         """Synchronise click-through before dispatching a real Agent mouse command."""
-        if not self.ready or self.closed:
-            return
         ident = time.monotonic_ns()
         ack = threading.Event()
         with self.lock:
-            self.acks[ident] = ack
-        try:
+            self.pointer_active = enabled
+            # The window is created click-through. Do not unlock it mid-command.
+            if not self.ready or self.closed:
+                return True
+            if enabled:
+                self.acks[ident] = ack
             self.commands.put({"kind": "passthrough", "enabled": enabled, "id": ident})
-            if enabled and not ack.wait(.18):
-                # A frozen renderer must not intercept the Agent's real click.
+        try:
+            if enabled and not ack.wait(.35):
                 self.close()
+                return False
+            return True
         finally:
             with self.lock:
                 self.acks.pop(ident, None)
@@ -124,11 +153,17 @@ class NativePet:
             if isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, int) for v in rect):
                 self.rect = tuple(rect)
             if kind == "ready":
-                self.ready = True
+                if event.get("version") != self.mapper.VERSION or event.get("skin") != "black" or not self.rect:
+                    self.close()
+                    continue
+                with self.lock:
+                    self.ready = True
+                    if not self.pointer_active:
+                        self.commands.put({"kind": "passthrough", "enabled": False, "id": 0})
             elif kind == "exit":
                 self.ready = False
             events.append(event)
-        if not self.ready and time.monotonic() - self.started > 8:
+        if not self.ready and time.monotonic() - self.started > 15:
             self.close()
         return events
 

@@ -183,7 +183,8 @@ class PetMotion:
             self.phase("idle")
         return dict(left=self.arms[0], right=self.arms[1], look_x=self.look[0],
                     look_y=self.look[1], on_mouse=on_mouse, mouse_click=clicking,
-                    mouse_action=action, mouse_nx=self.mouse[0], mouse_ny=my,
+                    mouse_action=action, direction=event.get("direction", 1) if event else 1,
+                    mouse_nx=self.mouse[0], mouse_ny=my,
                     heat=heat, tail=age*8 if done else (now*4 if event and heat else 0),
                     eye=.1 if age % 4.7 > 4.55 else 1.,
                     sleeping=self.state == "idle" and age > 15,

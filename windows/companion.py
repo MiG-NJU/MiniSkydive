@@ -391,7 +391,12 @@ class Companion:
         else:
             center = self.anchor
         pose = self.pet.pose(center, (self.sw, self.sh))
-        native.pose(self.pet.state, self.pet.target, pose)
+        state = self.pet.state
+        if self.task_paused:
+            state = "paused"
+        elif state == "idle" and self.live and not self.chat.active:
+            state = "listening"
+        native.pose(state, self.pet.target, pose)
         self.pet_timer = self.root.after(25, self._native_tick)
 
     def stop(self):
@@ -402,7 +407,8 @@ class Companion:
     def agent_mouse_passthrough(self, enabled):
         native = self.native
         if native:
-            native.passthrough(enabled)
+            return native.passthrough(enabled)
+        return True
 
     def p(self, n):
         return round(n * self.scale)
