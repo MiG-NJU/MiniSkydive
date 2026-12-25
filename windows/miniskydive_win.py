@@ -1780,9 +1780,9 @@ class MiniSkydiveWindowsClient:
                                             if parsed.verb in ("click", "double_click", "right_click", "drag"):
                                                 self.ui_queue.put(("ripple", (rx, ry)))
                                         if __package__:
-                                            from .pet_motion import action_event
+                                            from .pet_motion import MOUSE, action_event
                                         else:
-                                            from pet_motion import action_event
+                                            from pet_motion import MOUSE, action_event
                                         pet_id = time.monotonic_ns()
                                         pet_event = action_event(
                                             parsed, pet_id,
@@ -1795,7 +1795,7 @@ class MiniSkydiveWindowsClient:
                                             self.ui_queue.put(("pet_action", pet_event))
                                         pet_ok = False
                                         passthrough = getattr(getattr(self, "panel", None), "agent_mouse_passthrough", None)
-                                        pointer_action = bool(pet_event and "point" in pet_event)
+                                        pointer_action = parsed.verb in MOUSE
                                         try:
                                             safe = True
                                             if passthrough and pointer_action:

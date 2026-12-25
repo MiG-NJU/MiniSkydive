@@ -32,6 +32,8 @@ jobs:
         shell: pwsh
         run: ./windows/kurocat/build.ps1
       - run: python -m pytest -q tests/test_kurocat_runtime.py
+        env:
+          REQUIRE_KUROCAT: "1"
       - uses: actions/upload-artifact@v4
         with:
           name: MiniSkydive-KuroCat-renderer-${{ github.run_number }}
@@ -59,6 +61,7 @@ jobs:
           name: MiniSkydive-KuroCat-renderer-${{ github.run_number }}
           path: windows/kurocat/out
       - run: python windows/package_windows.py
+      - run: python windows/kurocat/check_package.py
       - uses: actions/upload-artifact@v4
         with:
           name: MiniSkydive-Windows-x64-${{ github.ref_name }}-${{ github.run_number }}

@@ -66,8 +66,10 @@ def test_drag_and_keyboard_pulses():
 
 def test_private_pipe_transport(monkeypatch):
     real_popen = subprocess.Popen
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak")
     code = """
-import json,sys
+import json,sys,os
+assert "OPENAI_API_KEY" not in os.environ
 print(json.dumps({"kind":"ready","version":1,"skin":"black","rect":[10,20,310,320]}),flush=True)
 for line in sys.stdin:
     msg=json.loads(line)
@@ -85,10 +87,12 @@ for line in sys.stdin:
             return bridge.ready
         wait_for(ready)
         assert bridge.rect == (10,20,310,320)
-        bridge.pose("working", (300,400), {"down":{ord("F")}})
+        bridge.pose("working", (300,400), {"down":{ord("F")}, "text":"must-not-leak",
+                                            "mouse_action":"must-not-leak"})
         def receive():
             return next((e for e in bridge.poll() if e["kind"]=="echo"), None)
         result = wait_for(receive)
+        assert "must-not-leak" not in json.dumps(result)
         assert result["pose"]["left_key"] and result["pose"]["point"] == [300,400]
         assert result["pose"]["gaze"] == [(290 / 300) * 2 - 1, 1]
         assert result["pose"]["version"] == 1

@@ -10,7 +10,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 - **普通用户** 在本分支 Releases 中下载 `MiniSkydive-Windows-x64-Setup.exe` 并双击。若尚未发布该文件，请使用下方源码流程。上游旧版不包含本分支的改动。
 - **源码用户** 可直接运行下方 CMD 命令。首次语音识别会自动下载缺少的 SenseVoice 权重。
-- **桌宠** 私人构建可包含本地渲染器，无需用户安装 Rust。未包含渲染器时自动使用悬浮球，语音与操作能力仍然可用。详见 [桌宠构建说明](windows/keycat/README.md)。
+- **Windows 桌宠** 本分支的安装包内置 KuroCat 经典小黑猫。只需启动 MiniSkydive，左键切换语音条，右键打开面板，按住拖动可调整位置。渲染器不可用时自动使用悬浮球。详见 [桌宠构建说明](windows/kurocat/README.md)。
 
 ## 新增交互
 
@@ -121,15 +121,16 @@ python -X utf8 windows\launch_windows.py --paused
 
 在 GitHub Actions 中选择 **Windows installer → Run workflow** 可以生成公开版构建产物。校验后将 EXE、ZIP 和 SHA256SUMS.txt 一起上传到本仓库 Release。此流程不会自动发布。
 
-也可以在 Windows x64 安装 Go 1.21+ 后，使用 Python 3.12 在仓库根目录运行。构建机需要联网获取依赖和缺失的模型文件。
+本地构建需要 Windows x64、Go 1.21+、Python 3.12 和[桌宠构建工具](windows/kurocat/README.md)。在仓库根目录运行以下命令。构建机需要联网获取依赖和缺失的模型文件。
 
 ```cmd
 python -m pip install -e . uv mss
 python -m pip install --no-deps silero-vad
+pwsh -File windows\kurocat\build.ps1
 python windows\package_windows.py
 ```
 
-`dist/public` 下生成安装程序、ZIP 和 SHA256SUMS.txt。构建时检查语音模型并解包校验。公开版默认不包含猫咪资源。私人版写到 `dist/private`，请勿上传至公开 Release。个人使用时先按桌宠说明构建，再运行 `python windows\package_windows.py --include-pet`。首次启动由安装包自动准备 Python 和依赖，需联网。用户无需单独安装权重或开发工具。
+`dist/public` 下生成安装程序、ZIP 和 SHA256SUMS.txt。构建时检查语音模型并解包校验。安装包包含黑猫渲染器和第三方许可。首次启动由安装包自动准备 Python 和依赖，需联网。用户无需单独安装权重或开发工具。
 
 | 开发入口 | 用途 |
 | --- | --- |

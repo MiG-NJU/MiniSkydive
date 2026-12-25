@@ -7,7 +7,7 @@ import pytest
 from windows.native_pet import NativePet, RENDERER
 
 
-@pytest.mark.skipif(os.name != "nt" or not RENDERER.exists(), reason="requires Windows renderer")
+@pytest.mark.skipif(os.name != "nt" or (not RENDERER.exists() and not os.getenv("REQUIRE_KUROCAT")), reason="requires Windows renderer")
 def test_real_black_cat_lifecycle():
     child = NativePet.launch()
     assert child is not None
