@@ -2,14 +2,15 @@
 
 Supports two execution modes against the SAME deployed model & shared KV-cache prefix:
 1. `stream_fast_action(messages)`:
-   - Disables CoT/thinking (`enable_thinking=False`) for sub-second token streaming.
+   - Requests no thinking where supported. Gateway members can impose a minimum effort.
    - Streams content deltas immediately so actions execute line-by-line without waiting for full generation.
 2. `reflect_low_thinking(messages)`:
-   - Enables thinking at `low` effort (`enable_thinking=True`, `reasoning_effort="low"`).
+   - Requests the configured reasoning effort (low by default).
    - Requests JSON output (`response_format={"type": "json_object"}`) to decide whether to continue and plan the next step.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -46,6 +47,18 @@ class LLMCallResult:
     usage: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class _GroupProfile:
+    """Share one catalog probe across sessions using the same LLM endpoint."""
+
+    base_url: str = ""
+    max_model_len: int | None = None
+    magpie: bool = False
+    retry_at: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    rejected: set[str] = field(default_factory=set)
+
+
 class DualModeLLM(Protocol):
     last_usage: dict[str, Any]
     last_ttft_ms: float | None
@@ -76,6 +89,7 @@ class UnifiedDualModeLLM:
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
+        self._group_profile = _GroupProfile()
 
     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
@@ -83,6 +97,7 @@ class UnifiedDualModeLLM:
         child._dedup_checked = self._dedup_checked
         child._dedup_enabled = self._dedup_enabled
         child._fallback_active = self._fallback_active
+        child._group_profile = self._group_profile
         return child
 
     def _can_fallback(self) -> bool:
@@ -189,6 +204,30 @@ class UnifiedDualModeLLM:
             return False
         return True
 
+    def _deepseek_group(self) -> bool:
+        return self.cfg.dialect.lower() == "deepseek" and self.cfg.model == "group/deepseek"
+
+    def _magpie_group(self) -> bool:
+        profile = self._group_profile
+        return (
+            profile.magpie and self._deepseek_group()
+            and profile.base_url == self.cfg.base_url.rstrip("/")
+        )
+
+    @property
+    def prefers_normalized_coordinates(self) -> bool:
+        """This group's vision models can return a 0..1000 grid even when asked for pixels."""
+        return self._magpie_group()
+
+    def _effort_rejected(self, response: httpx.Response, payload: dict[str, Any]) -> bool:
+        """Retry a rejected parameter once using the original template dialect."""
+        if response.status_code not in (400, 422) or "reasoning_effort" not in payload:
+            return False
+        if not self._magpie_group() or "reasoning_effort" not in response.text.lower():
+            return False
+        self._group_profile.rejected.add(payload["reasoning_effort"])
+        return True
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -198,7 +237,11 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
+        if self._magpie_group() and "none" not in self._group_profile.rejected:
+            # Magpie parses Chat effort at the top level. Its group members
+            # may map "none" to the lowest level each individual model offers.
+            payload["reasoning_effort"] = "none"
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
@@ -214,7 +257,9 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        if self._supports_template_kwargs():
+        if self._magpie_group() and self.cfg.reflect_reasoning_effort not in self._group_profile.rejected:
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,
@@ -234,6 +279,8 @@ class UnifiedDualModeLLM:
 
         force_keys: set[str] | None = None
         for attempt in range(3):
+            if self._deepseek_group():
+                await self.detect_max_model_len()
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
             yielded_any = False
@@ -253,6 +300,8 @@ class UnifiedDualModeLLM:
                         continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        if attempt < 2 and self._effort_rejected(resp, payload):
+                            continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
@@ -293,6 +342,8 @@ class UnifiedDualModeLLM:
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
         for attempt in range(3):
+            if self._deepseek_group():
+                await self.detect_max_model_len()
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_low_reflect_payload(wire_msgs)
             try:
@@ -312,6 +363,8 @@ class UnifiedDualModeLLM:
                 continue
             if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                 force_keys = None
+                continue
+            if attempt < 2 and self._effort_rejected(resp, payload):
                 continue
             if resp.status_code < 400:
                 self._uploaded_img_keys.update(newly_sent)
@@ -364,8 +417,12 @@ class UnifiedDualModeLLM:
         warms BOTH the fast (`chat`) and slow (`thinking/low`) prefix trees so the next fast AND
         slow calls both hit 100% of the rolled-over KV cache immediately.
         """
-        import asyncio
-
+        if self._deepseek_group():
+            await self.detect_max_model_len()
+            # A routed group does not guarantee the next request hits the
+            # same KV cache. Avoid two extra model calls for a single rollover.
+            if self._magpie_group():
+                return 0.0
         await self._ensure_dedup_probe()
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
@@ -395,23 +452,39 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        # Reuse the startup catalog request. Settings can switch the endpoint
+        # while an app session stays alive, so never key this on the port alone.
+        if not self._deepseek_group():
+            return await self._read_model_profile()
+        profile = self._group_profile
+        async with profile.lock:
+            if profile.base_url != self.cfg.base_url.rstrip("/") or time.monotonic() >= profile.retry_at:
+                return await self._read_model_profile(profile)
+            return profile.max_model_len
+
+    async def _read_model_profile(self, profile: _GroupProfile | None = None) -> int | None:
+        base_url, model = self.cfg.base_url.rstrip("/"), self.cfg.model
         try:
-            url = f"{self.cfg.base_url.rstrip('/')}/models"
-            resp = await self._client.get(url, headers=self._headers(), timeout=3.0)
-            if resp.status_code >= 400:
-                return None
-            items = resp.json().get("data") or []
-            for item in items:
-                if isinstance(item, dict) and item.get("id") == self.cfg.model:
-                    val = item.get("max_model_len")
-                    if isinstance(val, int) and val > 0:
-                        return val
-            for item in items:
-                if isinstance(item, dict) and isinstance(item.get("max_model_len"), int):
-                    return int(item["max_model_len"])
+            resp = await self._client.get(f"{base_url}/models", headers=self._headers(), timeout=1.0 if profile else 3.0)
+            resp.raise_for_status()
+            items = [m for m in resp.json()["data"] if isinstance(m, dict)]
+            selected = next((m for m in items if m.get("id") == model), {})
+            limit = selected.get("max_model_len")
+            if not isinstance(limit, int) or limit <= 0:
+                limit = next((n for m in items if isinstance(n := m.get("max_model_len"), int) and n > 0), None)
+            magpie = bool(selected.get("magpie_label")) and selected.get("reasoning") is True
+            retry_at = float("inf")
         except Exception:
-            return None
-        return None
+            # A temporarily unavailable model list must not block actions or
+            # turn a single startup probe into one failed GET per model call.
+            limit, magpie, retry_at = None, False, time.monotonic() + 60
+        if profile is not None:
+            profile.base_url = base_url
+            profile.max_model_len = limit
+            profile.magpie = magpie
+            profile.retry_at = retry_at
+            profile.rejected.clear()
+        return limit
 
     async def release_remote_session(self) -> None:
         """Best-effort cleanup of this session's image-dedup bucket on the remote proxy."""
