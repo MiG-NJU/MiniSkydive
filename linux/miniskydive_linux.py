@@ -18,12 +18,15 @@ import json
 import os
 import queue
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,13 @@ from skydive_agent.actions.linux_executor import (
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
+
+if __package__:
+    from .ui_components import RichLinuxUIMixin
+    from .ui_theme import is_rich_tk
+else:
+    from ui_components import RichLinuxUIMixin
+    from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -126,6 +136,224 @@ def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) 
 
 _X11_ERR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
 _NOOP_X11_ERR_HANDLER = _X11_ERR_HANDLER_TYPE(lambda _dpy, _ev: 0)
+
+INK_HELPER_PATH = Path(__file__).with_name("_ink_overlay_helper.py")
+INK_PALETTE: dict[str, str] = {
+    "coral": "#FF685C",
+    "amber": "#FFB547",
+    "gold": "#F5C451",
+    "sky": "#38BDF8",
+    "cyan": "#22D3EE",
+    "mint": "#34D399",
+    "emerald": "#10B981",
+    "green": "#22C55E",
+    "rose": "#F472B6",
+    "pink": "#EC4899",
+    "red": "#EF4444",
+    "violet": "#A78BFA",
+    "purple": "#9333EA",
+    "blue": "#3B82F6",
+    "orange": "#FB923C",
+    "yellow": "#FACC15",
+    "white": "#F8FAFC",
+    "ink": "#162235",
+    "black": "#111827",
+    "gray": "#94A3B8",
+    "grey": "#94A3B8",
+    "brown": "#92400E",
+}
+
+
+def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
+    if not name:
+        return default
+    s = name.strip()
+    if s.startswith("#") and len(s) == 7:
+        return s
+    return INK_PALETTE.get(s.lower(), default)
+
+
+def _parse_ink_command(data: dict[str, Any], screen_w: int, screen_h: int) -> dict[str, Any] | None:
+    """Normalize an `ink.draw` event into a screen-space overlay command."""
+    shape = str(data.get("shape", "")).lower()
+    if shape == "clear":
+        return {"op": "clear"}
+    params = data.get("params") or {}
+    raw_ttl = int(data.get("ttl_ms") or 10_000)
+    ttl_s = min(20.0, max(2.0, (raw_ttl if raw_ttl > 0 else 10_000) / 1000.0))
+
+    if shape == "caption":
+        txt = str(params.get("text", "")).strip()
+        return {"op": "caption", "text": txt, "ttl_ms": int(ttl_s * 1000)} if txt else None
+
+    color = _resolve_hex_color(data.get("color"), "#FFB547" if shape == "marker" else "#FF685C")
+    fw = max(1.0, float(params.get("frame_w") or screen_w or 1))
+    fh = max(1.0, float(params.get("frame_h") or screen_h or 1))
+
+    if shape == "label":
+        txt = str(params.get("text", "")).strip()
+        if not txt:
+            return None
+        nx = params.get("nx")
+        ny = params.get("ny")
+        if nx is not None and ny is not None:
+            lx = int(round(max(0.0, min(1.0, float(nx))) * screen_w))
+            ly = int(round(max(0.0, min(1.0, float(ny))) * screen_h))
+        else:
+            lx = int(round(max(0.0, min(1.0, float(params.get("x", 0)) / fw)) * screen_w))
+            ly = int(round(max(0.0, min(1.0, float(params.get("y", 0)) / fh)) * screen_h))
+        return {
+            "op": "label",
+            "x": lx,
+            "y": ly,
+            "text": txt,
+            "color": color,
+            "bg": bool(params.get("bg", True)),
+            "ttl_s": ttl_s,
+        }
+
+    pts: list[list[float]] = []
+    npts = params.get("norm_points") or []
+    if npts:
+        for pair in npts:
+            if len(pair) >= 2:
+                pts.append([round(float(pair[0]) * screen_w, 1), round(float(pair[1]) * screen_h, 1)])
+    else:
+        for pair in params.get("points") or []:
+            if len(pair) >= 2:
+                pts.append([round(float(pair[0]) / fw * screen_w, 1), round(float(pair[1]) / fh * screen_h, 1)])
+    if len(pts) < 2:
+        return None
+    is_marker = shape == "marker"
+    width = max(2.0, float(params.get("width") or (22.0 if is_marker else 5.0)))
+    return {
+        "op": "stroke",
+        "shape": shape or "pen",
+        "points": pts,
+        "color": color,
+        "width": width,
+        "alpha": 0.38 if is_marker else 0.92,
+        "ttl_s": ttl_s,
+    }
+
+
+class _LinuxInkOverlay:
+    """Lazy launcher for the GTK3+Cairo transparent click-through RGBA HUD overlay helper."""
+
+    def __init__(
+        self,
+        *,
+        origin_x: int,
+        origin_y: int,
+        width: int,
+        height: int,
+        enabled: bool = True,
+        helper: Path = INK_HELPER_PATH,
+    ) -> None:
+        self._ox = int(origin_x)
+        self._oy = int(origin_y)
+        self._w = max(1, int(width))
+        self._h = max(1, int(height))
+        self._enabled = bool(enabled)
+        self._helper = helper
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._failed = False
+
+    def _find_gtk_python(self) -> str | None:
+        probe = "import cairo, gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"
+        seen: set[str] = set()
+        for cand in (os.environ.get("MINISKYDIVE_PORTAL_PYTHON", "").strip(), "/usr/bin/python3", shutil.which("python3") or ""):
+            if not cand or cand in seen or not os.path.exists(cand):
+                continue
+            seen.add(cand)
+            try:
+                res = subprocess.run([cand, "-c", probe], capture_output=True, timeout=6)
+                if res.returncode == 0:
+                    return cand
+            except Exception:
+                continue
+        return None
+
+    def _ensure_started(self) -> bool:
+        if not self._enabled or self._failed:
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if not self._helper.is_file() or not os.environ.get("DISPLAY"):
+            self._failed = True
+            return False
+        py = self._find_gtk_python()
+        if py is None:
+            self._failed = True
+            return False
+        env = dict(os.environ)
+        env["GDK_BACKEND"] = "x11"
+        try:
+            proc = subprocess.Popen(
+                [
+                    py,
+                    str(self._helper),
+                    "--origin-x",
+                    str(self._ox),
+                    "--origin-y",
+                    str(self._oy),
+                    "--width",
+                    str(self._w),
+                    "--height",
+                    str(self._h),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            header = proc.stdout.readline().decode("utf-8", "replace").strip() if proc.stdout else ""
+            if header == "INK_OK" and proc.poll() is None:
+                self._proc = proc
+                return True
+            self._proc = proc
+            self.close()
+        except Exception:
+            pass
+        self._failed = True
+        return False
+
+    def send(self, cmd: dict[str, Any]) -> bool:
+        if cmd.get("op") == "clear" and (self._proc is None or self._proc.poll() is not None):
+            return True
+        if not self._ensure_started():
+            return False
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return False
+        try:
+            proc.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            return True
+        except OSError:
+            self.close()
+            self._failed = True
+            return False
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def _set_noop_x11_error_handler(x11: Any) -> Any:
@@ -268,7 +496,39 @@ def _try_make_x11_window_click_through(xid: int) -> None:
         pass
 
 
-class MiniSkydiveLinuxClient:
+class _FramePublisher:
+    """Assign frame IDs at publication, not across asynchronous capture."""
+
+    def __init__(self, ws: Any, t0: float) -> None:
+        self._ws = ws
+        self._t0 = t0
+        self._seq = 0
+        self._lock = asyncio.Lock()
+        self.latest: ScreenFrame | None = None
+
+    async def publish(self, frame: ScreenFrame, event_type: str, **data: Any) -> None:
+        # Both the video loop and the on-demand response use this path.
+        # Keep the JPEG and its reference paired while websocket.send yields.
+        async with self._lock:
+            self._seq += 1
+            frame = replace(frame, seq=self._seq)
+            await self._ws.send(
+                MEDIA_HEADER.pack(1, time.monotonic() - self._t0, frame.seq) + frame.jpeg_bytes
+            )
+            self.latest = frame
+            await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
+
+
+def _session_task_id(payload: dict[str, Any]) -> str | None:
+    """The brain numbers tasks from 1 in every session, so key the local history by session too."""
+    tid = payload.get("task_id")
+    if tid in (None, ""):
+        return None
+    session = payload.get("session")
+    return f"{session}/{tid}" if session else str(tid)
+
+
+class MiniSkydiveLinuxClient(RichLinuxUIMixin):
     def __init__(
         self,
         ws_url: str,
@@ -284,12 +544,25 @@ class MiniSkydiveLinuxClient:
             self.tk = tk_mod
         else:
             self.tk = tk_module
+        self._rich_ui = is_rich_tk(self.tk)
+        self._save_settings_fn = _save_linux_settings
+        self._load_settings_fn = _load_saved_linux_settings
+        self._clean_ascii_fn = _clean_ascii_field
+        self._opener_ref = _NO_PROXY_OPENER
+        self._set_click_through = _try_make_x11_window_click_through
+        self._set_borderless_fn = _set_x11_borderless_managed
         self.ws_url = ws_url
         self.max_edge = max_edge
         self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
         saved = _load_saved_linux_settings()
         self.virtual_cursor_enabled = bool(saved.get("virtual_cursor", virtual_cursor))
+        self.ui_language_pref = str(saved.get("ui_language") or "auto")
+        self.theme_pref = str(saved.get("theme") or "auto")
+        self.route_replies_to_captions = bool(saved.get("route_replies_to_captions", True))
+        self.tasks_history: list[dict[str, Any]] = []
+        self._reply_expiry: float = 0.0
+        self._backend_working: bool = False
         self.session_id: str = ""
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.out_queue: asyncio.Queue[tuple[str, Any]] | None = None
@@ -315,8 +588,11 @@ class MiniSkydiveLinuxClient:
         self.dpi_scale = _detect_dpi_scale(self.root)
 
         self._drag_origin = (0, 0)
-        self._build_floating_bar()
-        self._layout_floating_bar()
+        if self._rich_ui:
+            self._build_rich_floating_bar()
+        else:
+            self._build_floating_bar()
+            self._layout_floating_bar()
         self.root.update_idletasks()
         if self.root.winfo_id():
             _set_x11_borderless_managed(int(self.root.winfo_id()))
@@ -329,8 +605,17 @@ class MiniSkydiveLinuxClient:
         self._cursor_pos: tuple[float, float] = (self.screen_w * 0.5, self.screen_h * 0.5)
         self._cursor_target: tuple[float, float] = self._cursor_pos
         self._cursor_visible: bool = False
+        self._ink_overlay = _LinuxInkOverlay(
+            origin_x=self.origin_x,
+            origin_y=self.origin_y,
+            width=self.screen_w,
+            height=self.screen_h,
+            enabled=self.tk is not _HeadlessLinuxTkStub,
+        )
+        self._active_ink: list[tuple[dict[str, Any], float]] = []
+        self._fallback_label_wins: list[tuple[Any, float]] = []
 
-    def _sp(self, px: int) -> int:
+    def _sp(self, px: float) -> int:
         return max(1, int(round(px * self.dpi_scale)))
 
     def _layout_floating_bar(self) -> None:
@@ -519,25 +804,39 @@ class MiniSkydiveLinuxClient:
         self.cursor_win = cur_win
 
     def _on_drag_start(self, event: Any) -> None:
+        self._dragging = False
         self._drag_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _on_drag_move(self, event: Any) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._rich_on_drag_move(event)
+            return
         nx = event.x_root - self._drag_origin[0]
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
 
-    def _post_net(self, kind: str, payload: Any) -> None:
-        if self.net_loop and self.out_queue and not self.net_loop.is_closed():
-            self.net_loop.call_soon_threadsafe(self.out_queue.put_nowait, (kind, payload))
+    def _post_net(self, kind: str, payload: Any) -> bool:
+        loop, out_queue = self.net_loop, self.out_queue
+        if loop is None or out_queue is None or loop.is_closed():
+            return False
+        try:
+            # Bind to this connection's queue, never to a future connection.
+            loop.call_soon_threadsafe(out_queue.put_nowait, (kind, payload))
+        except RuntimeError:
+            return False
+        return True
 
     def _on_submit_text(self, _event: Any = None) -> None:
         txt = self.entry.get().strip()
         if not txt:
             return
-        self.entry.delete(0, "end")
-        self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        if self._post_net("json", {"type": "input.text.append", "data": {"text": txt}}):
+            self.entry.delete(0, "end")
+        else:
+            self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
+        self._clear_ink()
         self._hide_caption()
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
 
@@ -550,11 +849,21 @@ class MiniSkydiveLinuxClient:
             except Exception:
                 pass
 
-    def _apply_status_badge(self, lbl: str) -> None:
+    def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
         self.status_label = lbl
-        self.state_lbl.configure(text=lbl.upper()[:12])
-        low = lbl.lower()
+        low = (label or lbl).lower()
         is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
+        self._backend_working = is_work
+        if getattr(self, "_rich_ui", False):
+            if low in ("offline", "reconnecting"):
+                self._reachable = False
+            elif low not in ("connecting",):
+                self._reachable = True
+            self._redraw_rich_bar()
+            if getattr(self, "_settings_win", None):
+                self._update_connection()
+            return
+        self.state_lbl.configure(text=lbl.upper()[:12])
         if is_work:
             dot_col = "#38BDF8"
         elif low in ("offline", "reconnecting"):
@@ -573,6 +882,12 @@ class MiniSkydiveLinuxClient:
 
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
+        if getattr(self, "_rich_ui", False):
+            if status_hint and not self.task_active:
+                self.status_label = status_hint
+            self._redraw_rich_bar()
+            self._wake_live_event()
+            return
         self.mic_btn.configure(
             text="● Mic ON" if self.live_on else "○ Mic OFF",
             bg="#1D4ED8" if self.live_on else "#334155",
@@ -609,10 +924,75 @@ class MiniSkydiveLinuxClient:
     def _quit_app(self) -> None:
         self.stop_flag.set()
         self._wake_live_event()
+        self._clear_ink()
+        if getattr(self, "_ink_overlay", None) is not None:
+            self._ink_overlay.close()
+        if getattr(self, "_rich_ui", False):
+            self._close_rich_windows()
         self._request_owned_backend_shutdown()
         self.root.destroy()
 
+    def _clear_ink(self) -> None:
+        if getattr(self, "_active_ink", None):
+            self._active_ink.clear()
+        if getattr(self, "_ink_overlay", None) is not None:
+            self._ink_overlay.send({"op": "clear"})
+        for win, _exp in list(getattr(self, "_fallback_label_wins", [])):
+            try:
+                if callable(getattr(win, "destroy", None)):
+                    win.destroy()
+                elif callable(getattr(win, "withdraw", None)):
+                    win.withdraw()
+            except Exception:
+                pass
+        if getattr(self, "_fallback_label_wins", None) is not None:
+            self._fallback_label_wins.clear()
+
+    def _show_fallback_label(self, cmd: dict[str, Any], expiry: float) -> None:
+        tk = self.tk
+        sp = self._sp
+        lw = tk.Toplevel(self.root)
+        lw.overrideredirect(True)
+        lw.attributes("-topmost", True)
+        bg = "#111827" if cmd.get("bg", True) else "#0F172A"
+        fg = "#F8FAFC" if cmd.get("bg", True) else str(cmd.get("color") or "#FF685C")
+        lw.configure(bg=bg, highlightthickness=2, highlightbackground=str(cmd.get("color") or "#FF685C"))
+        lbl = tk.Label(lw, text=str(cmd.get("text") or ""), fg=fg, bg=bg, font=("Sans", 10, "bold"), padx=sp(10), pady=sp(4))
+        lbl.pack()
+        lw.update_idletasks()
+        gx = self.origin_x + max(8, min(self.screen_w - 80, int(cmd.get("x", 0))))
+        gy = self.origin_y + max(8, min(self.screen_h - 40, int(cmd.get("y", 0))))
+        lw.geometry(f"+{gx}+{gy}")
+        if lw.winfo_id():
+            _try_make_x11_window_click_through(int(lw.winfo_id()))
+        self._fallback_label_wins.append((lw, expiry))
+
+    def _apply_ink(self, payload: dict[str, Any]) -> None:
+        cmd = _parse_ink_command(payload, self.screen_w, self.screen_h)
+        if cmd is None:
+            return
+        op = cmd["op"]
+        if op == "clear":
+            self._clear_ink()
+            self._hide_caption()
+            return
+        if op == "caption":
+            self._show_caption(cmd["text"], int(cmd.get("ttl_ms") or 7000))
+            return
+        expiry = time.monotonic() + float(cmd.get("ttl_s", 10.0))
+        self._active_ink = [(old, max(exp, expiry)) for old, exp in self._active_ink]
+        self._active_ink.append((cmd, expiry))
+        rendered = self._ink_overlay.send(cmd)
+        if not rendered and op == "label":
+            self._show_fallback_label(cmd, expiry)
+
+    def _show_ripple(self, px: int, py: int) -> None:
+        self._ink_overlay.send({"op": "ripple", "x": int(px), "y": int(py), "color": "#22D3EE", "ttl_s": 0.45})
+
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._show_rich_caption(text, ttl_ms)
+            return
         clean = text.strip()
         if not clean:
             self._hide_caption()
@@ -632,8 +1012,17 @@ class MiniSkydiveLinuxClient:
 
     def _hide_caption(self) -> None:
         self._caption_expiry = 0.0
+        if getattr(self, "_rich_ui", False):
+            self._clear_rich_caption()
+            return
         if callable(getattr(self.caption_win, "withdraw", None)):
             self.caption_win.withdraw()
+
+    def _clear_virtual_cursor(self) -> None:
+        self._cursor_visible = False
+        self._cursor_expiry = 0.0
+        if getattr(self, "cursor_win", None) is not None and callable(getattr(self.cursor_win, "withdraw", None)):
+            self.cursor_win.withdraw()
 
     def _move_virtual_cursor(self, px: int, py: int, verb: str = "move") -> None:
         if not self.virtual_cursor_enabled:
@@ -694,6 +1083,9 @@ class MiniSkydiveLinuxClient:
             return False, err_msg
 
     def _open_settings_dialog(self) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._open_rich_settings_dialog()
+            return
         tk = self.tk
         sp = self._sp
         http_base = self._http_base()
@@ -904,36 +1296,71 @@ class MiniSkydiveLinuxClient:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
-            if kind == "status":
-                self._apply_status_badge(str(payload))
+            if kind == "ui_callback":
+                payload()
+            elif kind == "status":
+                label, detail = payload if isinstance(payload, tuple) else (str(payload), None)
+                self._apply_status_badge(detail or label, label)
             elif kind == "live_state":
                 if isinstance(payload, dict):
                     self._apply_live_state(bool(payload.get("on", False)), status_hint=payload.get("status_hint"))
                 else:
                     self._apply_live_state(bool(payload), status_hint="Listening" if payload else "Paused")
             elif kind == "say":
-                self._show_caption(str(payload), 7000)
+                say_txt = str(payload)
+                if getattr(self, "_rich_ui", False) and not getattr(self, "route_replies_to_captions", True):
+                    self._show_reply_card(say_txt)
+                else:
+                    self._show_caption(say_txt, 7000)
+            elif kind == "session_started":
+                if getattr(self, "_rich_ui", False):
+                    self._end_stale_tasks()
+            elif kind == "task":
+                if isinstance(payload, dict):
+                    self._record_task(
+                        str(payload.get("title") or payload.get("goal") or ""),
+                        state=str(payload.get("state") or "active"),
+                        note=str(payload.get("note") or payload.get("detail") or "") or None,
+                        task_id=_session_task_id(payload),
+                        notes=payload.get("notes"),
+                    )
             elif kind == "ink":
-                shape = str(payload.get("shape", "")).lower()
-                if shape == "clear":
-                    self._hide_caption()
-                elif shape in ("caption", "label"):
-                    txt = str((payload.get("params") or {}).get("text", "")).strip()
-                    if txt:
-                        self._show_caption(txt, int(payload.get("ttl_ms") or 7000))
+                self._apply_ink(payload)
+            elif kind == "ripple":
+                self._show_ripple(int(payload[0]), int(payload[1]))
             elif kind == "cursor":
                 self._move_virtual_cursor(int(payload[0]), int(payload[1]), str(payload[2]))
+
+        if getattr(self, "_active_ink", None):
+            self._active_ink = [(c, exp) for c, exp in self._active_ink if now < exp]
+        if getattr(self, "_fallback_label_wins", None):
+            keep_labels: list[tuple[Any, float]] = []
+            for win, exp in self._fallback_label_wins:
+                if now >= exp:
+                    try:
+                        if callable(getattr(win, "destroy", None)):
+                            win.destroy()
+                        elif callable(getattr(win, "withdraw", None)):
+                            win.withdraw()
+                    except Exception:
+                        pass
+                else:
+                    keep_labels.append((win, exp))
+            self._fallback_label_wins = keep_labels
 
         if self._caption_expiry > 0 and now >= self._caption_expiry:
             self._hide_caption()
 
         if self._cursor_visible:
             if now >= self._cursor_expiry:
-                self._cursor_visible = False
-                if callable(getattr(self.cursor_win, "withdraw", None)):
-                    self.cursor_win.withdraw()
+                self._clear_virtual_cursor()
             else:
                 self._render_virtual_cursor_step()
+
+        if getattr(self, "_rich_ui", False):
+            self._tick_rich_waveform()
+            if getattr(self, "_reply_win", None) is not None and now >= getattr(self, "_reply_expiry", 0.0):
+                self._clear_reply()
 
         if not self.stop_flag.is_set():
             self.root.after(35, self._ui_tick)
@@ -957,6 +1384,9 @@ class MiniSkydiveLinuxClient:
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
+        for key in ("endpoint", "model"):
+            if saved.get(f"asr_{key}"):
+                asr_sec[key] = _clean_ascii_field(str(saved[f"asr_{key}"]))
         if saved.get("asr_api_key"):
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
@@ -1020,9 +1450,7 @@ class MiniSkydiveLinuxClient:
 
         _ensure_loopback_no_proxy()
         self.net_loop = asyncio.get_running_loop()
-        self.out_queue = asyncio.Queue()
         self._live_state_event = asyncio.Event()
-        seq = 0
         t0 = time.monotonic()
 
         while not self.stop_flag.is_set():
@@ -1062,23 +1490,24 @@ class MiniSkydiveLinuxClient:
                     else:
                         await ws.send(json.dumps({"type": "live.stop", "id": "linux_live_stop", "ts": 0.0, "data": {}}))
 
-                    latest_sent_frame: dict[str, ScreenFrame | None] = {"frame": None}
+                    # Keep pending input scoped to this socket.
+                    out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+                    self.out_queue = out_queue
+                    frames = _FramePublisher(ws, t0)
 
                     async def sender_loop() -> None:
-                        assert self.out_queue is not None
                         while not self.stop_flag.is_set():
-                            kind, payload = await self.out_queue.get()
+                            kind, payload = await out_queue.get()
                             if kind == "json":
                                 await ws.send(json.dumps(payload))
                             elif kind == "bytes":
                                 await ws.send(payload)
 
                     async def screen_loop() -> None:
-                        nonlocal seq
                         prev_gray: np.ndarray | None = None
                         last_emit = 0.0
                         while not self.stop_flag.is_set():
-                            if not self.live_on and latest_sent_frame["frame"] is not None:
+                            if not self.live_on and frames.latest is not None:
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -1094,7 +1523,7 @@ class MiniSkydiveLinuxClient:
                                     capture_linux_screen,
                                     max_edge=self.max_edge,
                                     jpeg_quality=self.jpeg_quality,
-                                    seq=seq + 1,
+                                    seq=0,
                                 )
                             except Exception:
                                 continue
@@ -1109,22 +1538,13 @@ class MiniSkydiveLinuxClient:
                                     continue
                             prev_gray = gray
                             last_emit = now
-                            seq += 1
-                            latest_sent_frame["frame"] = frame
-                            await ws.send(MEDIA_HEADER.pack(1, now - t0, seq) + frame.jpeg_bytes)
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "media.frame.meta",
-                                        "data": {
-                                            "seq": seq,
-                                            "display": 1,
-                                            "width": frame.width,
-                                            "height": frame.height,
-                                            "change_ratio": round(ratio, 4),
-                                        },
-                                    }
-                                )
+                            await frames.publish(
+                                frame,
+                                "media.frame.meta",
+                                display=1,
+                                width=frame.width,
+                                height=frame.height,
+                                change_ratio=round(ratio, 4),
                             )
 
                     async def mic_loop() -> None:
@@ -1214,6 +1634,9 @@ class MiniSkydiveLinuxClient:
                             d = msg.get("data") or {}
                             if etype == "session.created":
                                 self.session_id = str(d.get("session") or "")
+                                # A new /v1/session starts empty: tasks still active from an earlier
+                                # connection will never receive their final task.updated.
+                                self.ui_queue.put(("session_started", self.session_id))
                             elif etype == "live.state":
                                 on_val = bool(d.get("on", False))
                                 self.live_on = on_val
@@ -1221,10 +1644,11 @@ class MiniSkydiveLinuxClient:
                                     self._live_state_event.set()
                                 self.ui_queue.put(("live_state", {"on": on_val, "status_hint": "Listening" if on_val else "Paused"}))
                             elif etype == "computer.label.updated":
-                                lbl = d.get("detail") or d.get("label") or ("Listening" if self.live_on else "Paused")
+                                label = str(d.get("label") or ("Listening" if self.live_on else "Paused"))
+                                lbl = d.get("detail") or label
                                 if not self.live_on and str(lbl).lower() in ("idle", "listening"):
                                     lbl = "Paused"
-                                self.ui_queue.put(("status", lbl))
+                                self.ui_queue.put(("status", (label, str(lbl))))
                             elif etype == "live.activity":
                                 if d.get("active"):
                                     self.ui_queue.put(("status", "Hearing"))
@@ -1236,6 +1660,8 @@ class MiniSkydiveLinuxClient:
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
                                 self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype == "task.updated":
+                                self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")
@@ -1250,20 +1676,13 @@ class MiniSkydiveLinuxClient:
                             elif etype == "media.frame.request":
                                 req_id = d.get("request_id", "")
                                 try:
-                                    seq += 1
                                     fresh = await asyncio.to_thread(
                                         capture_linux_screen,
                                         max_edge=self.max_edge,
                                         jpeg_quality=self.jpeg_quality,
-                                        seq=seq,
+                                        seq=0,
                                     )
-                                    latest_sent_frame["frame"] = fresh
-                                    await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, seq) + fresh.jpeg_bytes)
-                                    await ws.send(
-                                        json.dumps(
-                                            {"type": "media.frame.result", "data": {"request_id": req_id, "ok": True, "seq": seq}}
-                                        )
-                                    )
+                                    await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
                                 except Exception:
                                     await ws.send(
                                         json.dumps({"type": "media.frame.result", "data": {"request_id": req_id, "ok": False}})
@@ -1283,22 +1702,29 @@ class MiniSkydiveLinuxClient:
                                     t_exec0 = time.perf_counter()
                                     if parsed is not None:
                                         tgt = item.get("target")
-                                        f_ref = latest_sent_frame["frame"]
+                                        f_ref = frames.latest
                                         if tgt and f_ref and f_ref.width > 0:
                                             rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
                                             ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
                                             self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
-                                        res = await self.executor.execute(parsed, latest_sent_frame["frame"])
+                                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
+                                                self.ui_queue.put(("ripple", (rx, ry)))
+                                        res = await self.executor.execute(parsed, frames.latest)
                                         ok, err = res.ok, res.error
                                     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        self.out_queue = None
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except Exception:
-                self.ui_queue.put(("status", "Offline"))
+                pass
+            finally:
+                self.out_queue = None
+            if not self.stop_flag.is_set():
+                self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
