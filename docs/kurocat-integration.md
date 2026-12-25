@@ -39,14 +39,22 @@ target coordinates may cross the process boundary.
 
 ## Current implementation slice
 
-`windows/pet_protocol.py` defines the renderer-neutral event schema and
-coordinate conversion. `tests/test_pet_protocol.py` covers event allowlists,
-negative monitor origins, clamping and JSON serialization.
+- `windows/pet_protocol.py` defines a renderer-neutral event schema and
+  physical-screen coordinate conversion.
+- `tests/test_pet_protocol.py` covers event allowlists, negative monitor
+  origins, clamping and JSON serialization.
+- `windows/kurocat/build.ps1` checks out the pinned KuroCat commit, changes
+  the Tauri app identity, builds a standalone Windows renderer and preserves
+  the upstream MIT license and README beside the executable.
+- The Windows Actions workflow now has a separate KuroCat renderer build job
+  and publishes the renderer plus notices as a test artifact.
 
-This is the first migration slice, not yet the KuroCat renderer integration.
-The existing KeyCat renderer remains untouched until the KuroCat-derived
-runtime can pass startup, interaction, multi-monitor, shutdown and packaging
-tests. Do not remove the fallback orb or KeyCat compatibility path early.
+The renderer build and MiniSkydive IPC integration are separate gates. The
+KuroCat build artifact is currently a standalone visual validation build; it
+is not yet wired to MiniSkydive's Agent events or included in the final
+single-app installer. The previous KeyCat path remains only as a temporary
+local fallback during migration. It must be removed from the final public
+build once the KuroCat runtime has passed the same acceptance tests.
 
 ## Planned runtime extraction
 
