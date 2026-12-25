@@ -444,6 +444,73 @@ def test_submit_partial_speech_blocks_unsafe_verbs_until_final(tmp_path: Path) -
     assert exe.executed == []  # Neither `type` nor `press return` executed mid-sentence!
 
 
+def test_submit_partial_speech_caps_safe_prep_actions_to_one(tmp_path: Path) -> None:
+    class _ChunkedPartialLLM:
+        def __init__(self, chunks: list[str]) -> None:
+            self.chunks = chunks
+            self.last_usage: dict[str, Any] = {}
+            self.last_ttft_ms: float | None = 10.0
+
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            for chunk in self.chunks:
+                yield chunk
+
+        async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+            return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path / "runs")
+    cfg.agent.dry_run = True
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.early_action_on_partial = True
+
+    # 1. Multiple prep actions across streamed chunks: only the first executes; excess & unsafe verbs are deferred.
+    exe = DryRunExecutor()
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=_ChunkedPartialLLM(["click 10 ", "10\n", "click 20 20\n", 'type "test"\n']),
+        asr=MockASR(),
+        executor=exe,
+    )
+    rt.update_frame(_jpeg(), 320, 180, label="screen")
+    res = asyncio.run(rt.submit_partial_speech("Click the first button and", wait=True))
+    assert res["status"] == "early_acted"
+    assert [c.raw for c in exe.executed] == ["click 10 10"]
+    actions = res["steps"][0]["actions"]
+    assert [a["error"] for a in actions] == [None, "deferred_until_final_speech", "deferred_until_final_speech"]
+    assistant_msgs = [m["content"] for m in rt.memory.messages() if m["role"] == "assistant"]
+    assert assistant_msgs == ["click 10 10"]
+
+    # 2. Leading `noop` does not consume the single prep action quota.
+    exe_noop = DryRunExecutor()
+    rt_noop = SkyDiveRuntime(
+        cfg,
+        llm=_ChunkedPartialLLM(["noop\nclick 10 10\nclick 20 20\n"]),
+        asr=MockASR(),
+        executor=exe_noop,
+    )
+    rt_noop.update_frame(_jpeg(), 320, 180, label="screen")
+    res_noop = asyncio.run(rt_noop.submit_partial_speech("Click the first button", wait=True))
+    assert res_noop["status"] == "early_acted"
+    assert [c.raw for c in exe_noop.executed] == ["noop", "click 10 10"]
+
+    # 3. Multi-line overlay strokes remain allowed during partial speech.
+    exe_ov = DryRunExecutor()
+    rt_ov = SkyDiveRuntime(
+        cfg,
+        llm=_ChunkedPartialLLM(['pen 10 10 20 20 color=coral\nlabel 20 20 "here"\ncaption "drawing"\n']),
+        asr=MockASR(),
+        executor=exe_ov,
+    )
+    rt_ov.update_frame(_jpeg(), 320, 180, label="screen")
+    res_ov = asyncio.run(rt_ov.submit_partial_speech("给屏幕上圈出来", wait=True))
+    assert res_ov["status"] == "early_acted"
+    assert [c.verb for c in exe_ov.executed] == ["pen", "label", "caption"]
+
+
 def test_instant_partial_prelaunch_zero_llm_and_guardrail(tmp_path: Path) -> None:
     from skydive_agent.actions.parser import match_instant_partial_prep
 

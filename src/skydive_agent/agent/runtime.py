@@ -1212,6 +1212,7 @@ class SkyDiveRuntime:
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 async def executor_worker() -> None:
+                    early_prep_dispatched = 0
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1223,16 +1224,26 @@ class SkyDiveRuntime:
                                 self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
-                        if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
-                            res = ActionResult(
-                                command=cmd,
-                                ok=True,
-                                error="deferred_until_final_speech",
-                                elapsed_ms=0.0,
-                                simulated=True,
+                        if early_partial:
+                            verb: str = cmd.verb.lower()
+                            in_early_partial_safe_verbs: bool = verb in _EARLY_PARTIAL_SAFE_VERBS
+                            is_prep_action: bool = (
+                                in_early_partial_safe_verbs
+                                and verb not in _OVERLAY_VERBS
+                                and verb != "noop"
                             )
-                            step_results.append(res)
-                            continue
+                            if not in_early_partial_safe_verbs or (is_prep_action and early_prep_dispatched >= 1):
+                                res = ActionResult(
+                                    command=cmd,
+                                    ok=True,
+                                    error="deferred_until_final_speech",
+                                    elapsed_ms=0.0,
+                                    simulated=True,
+                                )
+                                step_results.append(res)
+                                continue
+                            if is_prep_action:
+                                early_prep_dispatched += 1
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1293,7 +1304,10 @@ class SkyDiveRuntime:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
-                    executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
+                    executed_lines = [
+                        r.command.raw for r in step_results
+                        if r.command.verb != "noop" and r.error != "deferred_until_final_speech"
+                    ]
                     partial_reply = (
                         "\n".join(executed_lines) + "\n# interrupted by user"
                         if executed_lines
@@ -1327,7 +1341,13 @@ class SkyDiveRuntime:
                     ]
                     if executed_safe:
                         _commit_ephemeral_user()
-                        self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
+                        has_deferred = any(r.error == "deferred_until_final_speech" for r in step_results)
+                        committed_reply = (
+                            "\n".join(r.command.raw for r in executed_safe)
+                            if has_deferred
+                            else raw_action_text
+                        )
+                        self.memory.append_assistant(committed_reply, tag=f"fast_reply_step_{step}")
                         acted_any = True
                         if any(r.command.verb not in _OVERLAY_VERBS for r in executed_safe):
                             if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
