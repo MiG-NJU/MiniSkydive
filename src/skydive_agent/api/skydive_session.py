@@ -1048,7 +1048,14 @@ class SkydiveAppSession:
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        # Pull inside the goal task so the WebSocket receiver can handle the frame reply.
+        await self.runtime.submit_text(
+            goal, source=source, wait=False,
+            fresh_initial_frame=(
+                not self.live_on and "fresh_frame" in self.client_capabilities
+                and not self.runtime.cfg.agent.dry_run
+            ),
+        )
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task

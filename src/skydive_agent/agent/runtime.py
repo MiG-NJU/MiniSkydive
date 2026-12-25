@@ -599,6 +599,7 @@ class SkyDiveRuntime:
         *,
         source: str = "text",
         wait: bool = True,
+        fresh_initial_frame: bool = False,
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
@@ -623,7 +624,9 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+        self._active_task = asyncio.create_task(
+            self._run_goal(goal, source=source, fresh_initial_frame=fresh_initial_frame)
+        )
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -899,6 +902,7 @@ class SkyDiveRuntime:
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
         early_partial: bool = False,
+        fresh_initial_frame: bool = False,
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
@@ -921,8 +925,13 @@ class SkyDiveRuntime:
             await self._emit("task.started", goal=goal, source=source)
 
         # Capture/prepare initial screenshot for this turn
+        initial_frame_fresh = True
         if instant_clear:
             initial_frame = None
+        elif fresh_initial_frame:
+            initial_frame, initial_frame_fresh = await self._capture_post_action_frame(
+                "initial", fresh_after=time.time(),
+            )
         elif proactive_watch and watch_frame is not None:
             compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
             self._frame_seq += 1
@@ -1176,6 +1185,11 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                if step == 1 and not initial_frame_fresh:
+                    fast_user_text += (
+                        "\nIMPORTANT: the initial screenshot could NOT be confirmed as fresh. "
+                        "Recheck the screen before acting on cached content.\n"
+                    )
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
@@ -1390,15 +1404,13 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                # Without live updates, waiting alone cannot refresh the app's cached frame.
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
-                    if is_pure_wait:
-                        post_frame = self._capture_if_enabled(f"after_step_{step}")
-                    else:
-                        post_frame, post_frame_fresh = await self._capture_post_action_frame(
-                            f"after_step_{step}",
-                            fresh_after=time.time(),
-                        )
-                if had_gui_action and not is_pure_wait and not post_frame_fresh:
+                    post_frame, post_frame_fresh = await self._capture_post_action_frame(
+                        f"after_step_{step}",
+                        fresh_after=time.time(),
+                    )
+                if not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
