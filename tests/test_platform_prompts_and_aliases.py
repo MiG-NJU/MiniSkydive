@@ -273,3 +273,38 @@ def test_run_bash_cmd_exe_hint_only_on_windows_hosts() -> None:
             prompt = build_system_prompt(target, host_platform=host)
             assert "cmd.exe" not in prompt
             assert "__RUN_BASH_SHELL_HINT__" not in prompt
+
+
+def test_blocking_dialog_rules_apply_to_actions_and_verification():
+    for target in ("windows", "linux", "macos", "android"):
+        prompt = build_system_prompt(target)
+        shared, verify = prompt.split("2. `[MODE: LOW_THINK_REFLECT]`")
+        assert "Never click or type through a modal" in shared
+        assert "idle screen watching" in shared
+        assert "authentication, payment, permissions or consent" in shared
+        assert "Dismissing a blocker is only an intermediate step" in verify
+
+
+def test_successful_click_reminds_next_turn_to_recheck_loading_ui(tmp_path: Path) -> None:
+    turns = []
+
+    class ClickThenObserve(_PromptCapturingLLM):
+        async def stream_fast_action(self, messages):
+            turns.append(str(messages[-1]["content"]))
+            yield "click 300 120\n" if len(turns) == 1 else 'done "observed"\n'
+
+    cfg = AppConfig()
+    cfg.agent.dry_run = True
+    cfg.agent.auto_capture_screen = False
+    cfg.context.persistent_desktop_memory = False
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=ClickThenObserve(),
+        asr=MockASR(),
+        executor=DryRunExecutor(),
+        history=HistoryStore(tmp_path / "runs", session_id="dialog-transition"),
+    )
+    asyncio.run(rt.submit_text("Dismiss the optional dialog", wait=True))
+    assert "refocus the intended field before typing" not in turns[0]
+    assert "refocus the intended field before typing" in turns[1]
+    assert "wait 600" in turns[1]

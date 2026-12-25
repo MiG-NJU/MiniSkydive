@@ -13,7 +13,7 @@ import math
 import time
 from typing import Any, Awaitable, Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
 from ..actions.executor import (
@@ -129,6 +129,39 @@ class SkyDiveRuntime:
     @property
     def is_idle(self) -> bool:
         return self._state == "idle" and (self._active_task is None or self._active_task.done())
+
+    async def _repeat_click_is_stale(
+        self, previous: ActionCommand, current: ActionCommand, reference: ScreenFrame
+    ) -> bool:
+        """Recheck nearby consecutive clicks before hitting a newly exposed control."""
+        w, h = reference.width, reference.height
+        if min(w, h) < 1:
+            return True
+
+        def point(cmd: ActionCommand) -> tuple[int, int]:
+            x, y = cmd.args["x"], cmd.args["y"]
+            if self.cfg.agent.coord_space == "pixel":
+                return round(x), round(y)
+            return round(x * (w - 1) / 1000), round(y * (h - 1) / 1000)
+
+        x, y = point(current)
+        radius = max(8, round(max(w, h) * 0.01))
+        if math.dist(point(previous), (x, y)) > radius:
+            return False
+
+        fresh, confirmed = await self._capture_post_action_frame("before_repeat_click", fresh_after=time.time())
+        if not confirmed or fresh is None or (fresh.width, fresh.height) != (w, h):
+            return True
+        box = (max(0, x - radius), max(0, y - radius), min(w, x + radius), min(h, y + radius))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return True
+        try:
+            with Image.open(io.BytesIO(reference.jpeg_bytes)) as old, Image.open(io.BytesIO(fresh.jpeg_bytes)) as new:
+                diff = ImageChops.difference(old.crop(box).convert("RGB"), new.crop(box).convert("RGB"))
+                # Ignore small compression variations, but re-plan on a local scene change.
+                return max(ImageStat.Stat(diff).mean) > 18
+        except (OSError, ValueError):
+            return True
 
     @staticmethod
     def _annotate_pointer_marker(
@@ -973,6 +1006,8 @@ class SkyDiveRuntime:
         active_plan = ""
         recalled_history = ""
         pending_fast_frame: ScreenFrame | None = None
+        previous_click: ActionCommand | None = None
+        previous_screen: ScreenFrame | None = None
         pending_fast_summary = ""
         post_action_stale_note = ""
         recent_signatures: list[str] = []
@@ -1211,6 +1246,9 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
+                # Compare with the screen before the last executed click, not its transition frame.
+                reference = self._latest_frame
+
                 async def executor_worker() -> None:
                     while True:
                         cmd = await cmd_queue.get()
@@ -1233,6 +1271,22 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        if (
+                            not step_results and cmd.verb == "click" and previous_click is not None
+                            and previous_screen is not None and self._fresh_frame_provider is not None
+                            and not self.cfg.agent.dry_run
+                        ):
+                            stale = await self._repeat_click_is_stale(previous_click, cmd, previous_screen)
+                            if self._cancel_event.is_set():
+                                return
+                            if stale:
+                                res = ActionResult(
+                                    cmd, ok=False, simulated=True,
+                                    error="Click skipped: target changed or unconfirmed. Recheck the latest frame.",
+                                )
+                                step_results.append(res)
+                                await self._emit("action.result", step=step, **res.to_dict())
+                                return  # Discard any queued commands based on the same stale observation.
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1405,7 +1459,7 @@ class SkyDiveRuntime:
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
                 marker_pt: tuple[int, int] | None = None
-                if post_frame is not None and had_gui_action and not is_pure_wait:
+                if post_frame is not None and had_gui_action and not is_pure_wait and any(r.ok for r in step_results):
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
@@ -1413,7 +1467,10 @@ class SkyDiveRuntime:
                     )
                 burst_action_results.extend(step_results)
 
-                step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
+                # A withheld click did not run and cannot constitute a repeated action.
+                step_signature = "|".join(
+                    r.command.raw.strip().lower() for r in step_results if not (r.simulated and not r.ok)
+                )
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
@@ -1444,6 +1501,12 @@ class SkyDiveRuntime:
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
 
+                if step_signature:
+                    previous_click = None
+                    previous_screen = None
+                    if len(step_results) == 1 and step_results[0].ok and step_results[0].command.verb == "click":
+                        previous_click = step_results[0].command
+                        previous_screen = reference
                 if not fast_stopped:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
@@ -1452,6 +1515,18 @@ class SkyDiveRuntime:
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                    if not step_signature:
+                        summary += (
+                            "\nDo not retry that position. The previous click may have dismissed the modal. "
+                            "Ignore non-blocking popovers and locate the next control for the original task."
+                        )
+                    elif previous_click is not None:
+                        summary += (
+                            "\nIgnore non-blocking popovers. If a dialog is fading or a new tab is blank/loading, emit `wait 600` "
+                            "and recheck. After dismissal, refocus the intended field before typing. Never repeat a dismissal."
+                        )
+                    elif any(r.ok and r.command.verb == "open_url" for r in step_results):
+                        summary += "\nWait for the page to settle before interacting. Check for delayed dialogs first."
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({
