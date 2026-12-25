@@ -17,10 +17,13 @@ import json
 import os
 import queue
 import re
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from dataclasses import replace
@@ -58,6 +61,79 @@ MEDIA_HEADER = struct.Struct(">BdI")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
+
+
+def _resolve_windowless_python() -> str:
+    """Prefer `pythonw.exe` on Windows when relaunching UI/handoff elevated so no console window flashes."""
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and not getattr(sys, "frozen", False) and exe.name.lower() == "python.exe":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return str(exe)
+
+
+def _find_windows_launcher_exe() -> Path | None:
+    if getattr(sys, "frozen", False):
+        return None
+    cand = Path(__file__).resolve().parent.parent / "MiniSkydive.exe"
+    return cand if cand.is_file() else None
+
+
+def _parse_ws_port(ws_url: str, default: int = 8790) -> int:
+    try:
+        p = urllib.parse.urlparse(ws_url).port
+        if p and 1 <= int(p) <= 65535:
+            return int(p)
+    except Exception:
+        pass
+    return default
+
+
+def _is_loopback_ws_url(ws_url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(ws_url).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _can_bind_loopback_port(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", int(port)))
+        sock.listen(1)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _run_relaunch_launcher_handoff(launcher_path: str, port: int, wait_timeout_s: float = 3.5) -> None:
+    """Wait for the previous non-elevated backend to release `port`, then launch `MiniSkydive.exe` elevated."""
+    deadline = time.monotonic() + max(0.5, float(wait_timeout_s))
+    time.sleep(0.25)
+    port_freed = False
+    while time.monotonic() < deadline:
+        if _can_bind_loopback_port(port):
+            port_freed = True
+            break
+        time.sleep(0.08)
+    if port_freed:
+        # Let the exiting backend finish closing log handles before MiniSkydive.exe rotates brain.log.
+        time.sleep(0.15)
+    launcher = Path(launcher_path).resolve()
+    cmd = [str(launcher)]
+    if port and port != 8790:
+        cmd.extend(["--port", str(port)])
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    kwargs: dict[str, Any] = {"cwd": str(launcher.parent)}
+    if creationflags:
+        kwargs["creationflags"] = creationflags
+    subprocess.Popen(cmd, **kwargs)
 
 
 def _clean_ascii_field(raw: str) -> str:
@@ -667,10 +743,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             print(f"[WIN-QUIT] Backend shutdown notice: {exc}", flush=True)
             return False
 
-    def _quit_app(self) -> None:
+    def _quit_app(self, *, shutdown_backend: bool = True) -> None:
         self.stop_flag.set()
         self._wake_live_event()
-        self._request_owned_backend_shutdown()
+        if shutdown_backend:
+            self._request_owned_backend_shutdown()
         self.root.destroy()
 
     def _http_base(self) -> str:
@@ -896,9 +973,31 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 status_notice_lbl.configure(text=f"⚠ {err_msg}")
 
         def _restart_as_admin() -> None:
-            if relaunch_windows_as_admin():
+            py_exe = _resolve_windowless_python()
+            launcher_exe = _find_windows_launcher_exe() if (self.owns_backend and _is_loopback_ws_url(self.ws_url)) else None
+            if launcher_exe is not None:
+                port = _parse_ws_port(self.ws_url)
+                handoff_args = [
+                    str(Path(__file__).resolve()),
+                    "--relaunch-launcher",
+                    str(launcher_exe),
+                    "--wait-port",
+                    str(port),
+                ]
+                if relaunch_windows_as_admin(executable=py_exe, args=handoff_args, cwd=str(launcher_exe.parent)):
+                    win.destroy()
+                    self._quit_app(shutdown_backend=True)
+                else:
+                    status_notice_lbl.configure(text="⚠ UAC elevation was cancelled or unavailable.")
+                return
+
+            if getattr(sys, "frozen", False):
+                relaunch_args = list(sys.argv[1:])
+            else:
+                relaunch_args = [str(Path(__file__).resolve()), *sys.argv[1:]]
+            if relaunch_windows_as_admin(executable=py_exe, args=relaunch_args):
                 win.destroy()
-                self._quit_app()
+                self._quit_app(shutdown_backend=False)
             else:
                 status_notice_lbl.configure(text="⚠ UAC elevation was cancelled or unavailable.")
 
@@ -1638,7 +1737,12 @@ def main() -> None:
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true", help="Shut down launcher-spawned local backend on Quit if no other sessions are active")
+    ap.add_argument("--relaunch-launcher", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--wait-port", type=int, default=8790, help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.relaunch_launcher:
+        _run_relaunch_launcher_handoff(args.relaunch_launcher, args.wait_port)
+        return
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
     tk_mod, _ = _load_tk_or_fallback(http_console)
     MiniSkydiveWindowsClient(
