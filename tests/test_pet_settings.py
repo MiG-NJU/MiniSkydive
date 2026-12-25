@@ -13,27 +13,34 @@ class SettingsTests(unittest.TestCase):
         self.assertIsNone(NativePet.launch("unknown"))
         self.assertIsNone(NativePet.launch("black", "unknown"))
 
-    def test_snapshot(self):
-        today = {"requests": 3673, "total_tokens": 416000000}
-        self.assertEqual(account_usage.snapshot({"balance": 69.27, "usage": {"today": today}}),
-                         ("$69.27", "3,673", "4.16亿"))
-        self.assertEqual(account_usage.snapshot({"data": {"balance": 0, "today": {"requests": 0}}}),
-                         ("$0.00", "0", "—"))
-        self.assertEqual(account_usage.snapshot({"remaining": 99}), ("—", "—", "—"))
+    def test_balance(self):
+        for currency, expected in (("CNY", "¥110.00"), ("USD", "$110.00"), ("other", "—")):
+            data = {"balance_infos": [{"currency": currency, "total_balance": "110.00"}]}
+            self.assertEqual(account_usage.balance(data), expected)
 
     @patch.object(account_usage, "build_opener")
-    def test_same_origin(self, build):
-        for url in ("http://example.org", "https://name@host", "https://host?target=bad"):
+    def test_official_only(self, build):
+        import os
+        import tempfile
+        import sys
+        from pathlib import Path
+        for url in ("https://example.org", "https://api.deepseek.com@host", "http://api.deepseek.com"):
             self.assertIsNone(account_usage.fetch_usage({"url": url, "token": "test"}))
         build.assert_not_called()
         response = build.return_value.open.return_value.__enter__.return_value
-        response.read.return_value = b'{"balance": 2}'
-        for path in ("/api", "/api/v1/"):
-            result = account_usage.fetch_usage({"url": "https://example.org" + path, "token": "test"})
-            self.assertEqual(result[0], "$2.00")
+        response.read.return_value = b'{"balance_infos":[{"currency":"CNY","total_balance":"1.20"}]}'
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LOCALAPPDATA=folder), \
+                patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "src"), *sys.path]):
+            from skydive_agent.deepseek_usage import record, totals
+            record("test", {"total_tokens": 128})
+            record("test", {"total_tokens": 10})
+            self.assertEqual(totals("other"), (0, 0))
+            settings = {"url": "https://api.deepseek.com/v1", "token": "test"}
+            self.assertEqual(account_usage.fetch_usage(settings), ("¥1.20", "2", "138"))
             request = build.return_value.open.call_args.args[0]
-            self.assertEqual(request.full_url, "https://example.org/api/v1/usage")
-            self.assertEqual(request.get_header("Authorization"), "Bearer test")
+            self.assertEqual(request.full_url, "https://api.deepseek.com/user/balance")
+            build.return_value.open.side_effect = TimeoutError
+            self.assertEqual(account_usage.fetch_usage(settings), ("—", "2", "138"))
         self.assertIsNone(account_usage.NoRedirect().redirect_request(None))
 
     def test_keyboard_changes(self):

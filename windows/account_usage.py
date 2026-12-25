@@ -1,7 +1,7 @@
-"""Read-only, same-origin usage snapshot for the Windows conversation panel."""
+"""Read balance only from DeepSeek. Never forward credentials on redirect."""
 import json
-import math
-from urllib.parse import urlsplit
+import sqlite3
+from decimal import Decimal, InvalidOperation
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -10,41 +10,34 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def snapshot(payload):
-    data = payload.get("data", payload)
-    today = (data.get("usage") or data).get("today") or {}
-
-    def number(value, currency=False):
-        if type(value) not in (float, int, str):
-            return "—"
+def balance(payload):
+    for row in payload.get("balance_infos", []):
+        symbol = {"CNY": "¥", "USD": "$"}.get(row.get("currency"))
         try:
-            n = float(value)
-        except (ValueError, OverflowError):
-            return "—"
-        if not math.isfinite(n):
-            return "—"
-        if currency:
-            return f"${n:,.2f}"
-        if n >= 1e8:
-            return f"{n/1e8:.2f}亿"
-        if n >= 1e5:
-            return f"{n/1e4:.1f}万"
-        return f"{n:,.0f}"
-
-    return (number(data.get("balance"), True), number(today.get("requests")),
-            number(today.get("total_tokens")))
+            value = Decimal(str(row.get("total_balance")))
+        except InvalidOperation:
+            continue
+        if symbol and value.is_finite():
+            return f"{symbol}{value:,.2f}"
+    return "—"
 
 
 def fetch_usage(settings):
-    base = urlsplit(str(settings.get("url", "")).strip())
+    base = str(settings.get("url", "")).strip().rstrip("/")
     token = str(settings.get("token") or "").strip()
-    if (not token or base.scheme != "https" or not base.hostname or base.username is not None
-            or base.query or base.fragment):
+    if not token or base not in ("https://api.deepseek.com", "https://api.deepseek.com/v1"):
         return None
-    prefix = base.path.rstrip("/")
-    if not prefix.endswith("/v1"):
-        prefix += "/v1"
-    url = base._replace(path=prefix + "/usage").geturl()
-    request = Request(url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
-    with build_opener(NoRedirect()).open(request, timeout=5) as response:
-        return snapshot(json.loads(response.read(524288)))
+    request = Request("https://api.deepseek.com/user/balance",
+                      headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+    amount = "—"
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=5) as response:
+            amount = balance(json.loads(response.read(65536)))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        from skydive_agent.deepseek_usage import totals
+        requests, tokens = totals(token)
+    except (ImportError, OSError, sqlite3.Error):
+        return amount, "—", "—"
+    return amount, f"{requests:,}", f"{tokens:,}"

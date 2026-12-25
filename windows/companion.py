@@ -347,8 +347,8 @@ class Companion:
                 "auto_update_check": "1",
                 "capture_max_edge": "1280",
                 "capture_jpeg_quality": "58",
-                "url": "http://127.0.0.1:8000/v1",
-                "model": "your-vision-model",
+                "url": "https://api.deepseek.com",
+                "model": "deepseek-flash",
                 "token": "",
                 "asr_mode": "local",
                 "asr_api_key": "",
@@ -483,7 +483,7 @@ class Companion:
         self.canvas.delete("usage")
         before = set(self.canvas.find_all())
         values = self.usage or ("—",) * 3
-        for i, label in enumerate(("账户余额", "今日请求", "今日 Token")):
+        for i, label in enumerate(("账户余额", "本机今日请求", "本机今日 Token")):
             x = 18 + 112 * i
             self.box(x, 103, 107, 54, CARD, 10)
             self.text(x+10, 119, label, MUTED, 11)
@@ -1137,6 +1137,8 @@ class Companion:
             self.button(280, 379, 67, 32, "发送", self.submit, BG, AQUA)
 
     def set_config(self, data):
+        if data.get("url") == "http://127.0.0.1:8000/v1" and data.get("model") == "your-vision-model":
+            data = dict(data, url="https://api.deepseek.com", model="deepseek-flash")
         for key in ("url", "model", "dialect", "asr_mode", "device_target", "virtual_cursor",
                     "thinking_mode", "capture_max_edge", "capture_jpeg_quality", "wake_word", "auto_update_check"):
             if key in data:
@@ -1155,7 +1157,7 @@ class Companion:
         else:
             if key == "dialect" and self.vars[key].get() != value:
                 defaults = {
-                    "deepseek": ("http://127.0.0.1:8000/v1", "your-vision-model"),
+                    "deepseek": ("https://api.deepseek.com", "deepseek-flash"),
                     "openai_realtime": ("wss://api.openai.com/v1/realtime", "gpt-4o-realtime-preview"),
                     "gemini_live": (
                         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
