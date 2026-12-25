@@ -10,6 +10,12 @@ import pytest
 from windows.companion import Conversation, FAILURE, Preview, chime_wav, preview_root
 
 
+@pytest.fixture(autouse=True)
+def fallback_renderer(monkeypatch):
+    # Keep orb tests independent of locally compiled native binaries.
+    monkeypatch.setattr("windows.companion.NativePet.launch", lambda: None)
+
+
 def test_panel_save_keeps_blank_secrets_and_updates_runtime(tmp_path, monkeypatch):
     from windows import miniskydive_win as win
 
@@ -386,5 +392,41 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         tap(107, 72)
         assert "第二次" in view.body.get("1.0", "end")
         assert "第一次" in view.body.get("1.0", "end")
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop preview")
+def test_pet_notice_pause_resume_and_stop(tk_host):
+    import tkinter as tk
+    from types import SimpleNamespace
+
+    root = tk.Toplevel(tk_host)
+    try:
+        demo = Preview(root)
+        view = demo.view
+        view.native = SimpleNamespace(ready=True, rect=(5, 5, 305, 305))
+        view.chat.sound = False
+        view.receive("task.updated", {"title": "Preview", "state": "active", "task_id": "1"})
+        demo.animate("type", 1)
+        view.receive("status", "Paused")  # microphone off
+        assert view.pet.queue and not view.pet.blocked
+        view.receive("status", "Task paused")
+        assert not view.pet.queue and view.task_paused
+        view.receive("status", "Listening")
+        view.receive("status", "Working")
+        assert not view.pet.blocked
+        demo.animate("drag", 2, (.2, .2), (.8, .8))
+        root.update()
+        assert view.wave.summary.winfo_ismapped()
+        label = view.wave.label
+        x, y = label.coords(label.find_withtag("stop")[-1])
+        label.event_generate("<Motion>", x=int(x), y=int(y))
+        label.event_generate("<Button-1>", x=int(x), y=int(y))
+        root.update()
+        assert not view.chat.active and view.pet.blocked and not view.pet.queue
+        view.hide_reply()
+        root.update()
+        assert not view.wave.summary.winfo_ismapped()
     finally:
         root.destroy()

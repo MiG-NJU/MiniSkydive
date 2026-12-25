@@ -14,9 +14,13 @@ from typing import Callable
 
 if __package__:
     from .light_art import orb_image
+    from .native_pet import NativePet
+    from .pet_motion import PetMotion
     from .voice_wave import VoiceWave
 else:
     from light_art import orb_image
+    from native_pet import NativePet
+    from pet_motion import PetMotion
     from voice_wave import VoiceWave
 
 BG, CARD, EDGE = "#121929", "#1E2940", "#344159"
@@ -24,6 +28,7 @@ WHITE, MUTED, AQUA, LILAC, RED = "#F3F6FF", "#A3B1C9", "#62E1C6", "#A6B4FF", "#F
 KEY = "#010203"
 FAILURE = "不好意思，我没听清。"
 TASK_ERRORS = {
+    "tab_target": "未能确认目标标签已关闭，已停止。请检查浏览器，确保目标标签处于选中状态。",
     "model_auth": "模型认证失败（HTTP 401），请在设置中检查接口地址和 API 密钥。",
     "local": "本地指令执行失败，请检查应用是否已安装或操作权限。",
 }
@@ -49,6 +54,7 @@ ACTIONS = {
     "done": "核对结果",
 }
 PHASES = {
+    "task paused": "任务已暂停",
     "working": "执行中",
     "action": "执行中",
     "thinking": "思考中",
@@ -223,7 +229,7 @@ class Companion:
         import tkinter as tk
         import tkinter.font as tkfont
 
-        self.root, self.send, self.stop, self.close = root, send, stop, close
+        self.root, self.send, self._stop, self.close = root, send, stop, close
         self.settings, self.microphone, self.live = settings, microphone, live
         self.mute = mute
         self.standby = False
@@ -239,6 +245,10 @@ class Companion:
         self.show_reply = False
         self.hide_timer = None
         self.orb_timer = None
+        self.native = None
+        self.pet = PetMotion()
+        self.task_paused = False
+        self.pet_timer = None
         self.hearing = False
         self.side = "left"
         self.preview = preview
@@ -344,6 +354,61 @@ class Companion:
         )
         self.drag_from = None
         self.layout()
+        self.native = NativePet.launch()
+        if self.native:
+            root.bind("<Destroy>", self._close_native, add="+")
+            self.pet_timer = root.after(25, self._native_tick)
+
+    def _close_native(self, event):
+        if event.widget is self.root and self.native:
+            self.native.close()
+
+    def _native_tick(self):
+        native = self.native
+        if not native:
+            return
+        for event in native.poll():
+            kind = event.get("kind")
+            if kind in ("ready", "position"):
+                self.draw()
+            elif kind == "click":
+                if self.live:
+                    self.close_wave()
+                else:
+                    self.open_mic()
+            elif kind == "menu":
+                self.open_panel()
+            elif kind == "exit":
+                native.close()
+        if native.closed:
+            self.native = None
+            if not self.tab and not self.live and not self.wave.moving:
+                self.restore_orb()
+            return
+        if native.rect:
+            left, top, right, bottom = native.rect
+            center = ((left + right) / 2, (top + bottom) / 2)
+        else:
+            center = self.anchor
+        pose = self.pet.pose(center, (self.sw, self.sh))
+        state = self.pet.state
+        if self.task_paused:
+            state = "paused"
+        elif state == "idle" and self.live and not self.chat.active:
+            state = "listening"
+        native.pose(state, self.pet.target, pose)
+        self.pet_timer = self.root.after(25, self._native_tick)
+
+    def stop(self):
+        self.task_paused = False
+        self.pet.interrupt()
+        self._stop()
+
+    def agent_mouse_passthrough(self, enabled):
+        native = self.native
+        if native:
+            return native.passthrough(enabled)
+        return True
 
     def p(self, n):
         return round(n * self.scale)
@@ -419,14 +484,20 @@ class Companion:
         x, y = self.orb_anchor if self.tab else self.orb_location()
         if not self.tab:
             self.root.withdraw()
-        self.wave.show(enabled, (x - self.p(29), y - self.p(29)))
+        if self.native and self.native.ready and self.native.rect:
+            l, t, r, b = self.native.rect
+            origin = ((l + r) // 2, (t + b) // 2)
+        else:
+            origin = (x - self.p(29), y - self.p(29))
+        self.wave.show(enabled, origin)
         self.draw()
 
     def restore_orb(self):
         if not self.tab:
             self.layout()
-            self.root.deiconify()
-            self.root.lift()
+            if not (self.native and self.native.ready):
+                self.root.deiconify()
+                self.root.lift()
 
     def layout(self, tab=""):
         if self.tab == "设置" and tab != self.tab:
@@ -434,6 +505,11 @@ class Companion:
             self.vars["asr_api_key"].set("")
         if tab and not self.tab:
             self.orb_anchor = self.orb_location()
+            if self.native and self.native.ready and self.native.rect:
+                left, _, right, bottom = self.native.rect
+                panel_width = self.p(368)
+                self.anchor = (left - self.p(8) if left >= panel_width else
+                               min(self.sw, right + panel_width + self.p(8)), bottom)
         if not tab and self.tab:
             self.anchor = self.orb_anchor
             if self.live or self.wave.moving:
@@ -448,6 +524,8 @@ class Companion:
             self.entry.focus_set()
 
     def orb_location(self):
+        if self.native and self.native.ready and self.native.rect:
+            return self.native.rect[2], self.native.rect[3]
         x, y = self.anchor
         if self.side == "right" and not self.tab:
             x -= self.p(self.w - 58)
@@ -532,12 +610,19 @@ class Companion:
             self.chat.notice = "连接已断开，文字已保留，请重连后发送。"
         else:
             self.chat.begin(text)
+            self.pet.begin()
             self.entry.delete(0, "end")
             if self.preview:
                 self.send(text)
         self.draw()
 
     def receive(self, kind, value):
+        if kind == "pet_action":
+            self.pet.start(value)
+            return
+        if kind == "pet_action_end":
+            self.pet.end(value["id"], value.get("ok", True))
+            return
         if kind == "update_progress":
             self.update_status = value
             if self.tab == "设置" and self.page == "通用":
@@ -586,8 +671,32 @@ class Companion:
             self.ready = False
             self.standby = False
             self.set_live(False)
-        was_busy = bool(self.chat.active)
+        previous = self.chat.active
+        was_busy = bool(previous)
+        if kind == "status" and was_busy and value == "Paused":
+            return  # Microphone state is independent of a running text task.
         self.chat.receive(kind, value)
+        if self.chat.active is not previous:
+            self.task_paused = False
+        if kind == "task.updated" and self.chat.active and self.chat.active is not previous:
+            self.pet.begin()
+        elif kind == "task.outcome" and was_busy and not self.chat.active:
+            outcome = value.get("outcome")
+            self.pet.phase("done" if outcome == "completed" else
+                           "stopped" if outcome in ("cancelled", "superseded", "paused", "stopped") else "error")
+        elif kind == "status":
+            if value in ("Offline", "Task paused"):
+                self.task_paused = value == "Task paused"
+                self.pet.interrupt()
+            elif value == "Working" and self.chat.active and self.task_paused:
+                self.task_paused = False
+                self.pet.begin()
+            elif self.chat.active and not self.pet.blocked and value.lower() in ("thinking", "planning", "search"):
+                self.pet.phase("thinking")
+        elif kind == "error" and was_busy and not self.chat.active:
+            self.pet.phase("error")
+        if self.task_paused and self.chat.active:
+            self.chat.phase = PHASES["task paused"]
         if self.tab == "设置" and kind not in ("saved", "connected") and was_busy == bool(self.chat.active):
             return
         if not self.tab and (was_busy != bool(self.chat.active) or kind in ("say", "error")):
@@ -718,6 +827,13 @@ class Companion:
         if self.live:
             notice = (stage if busy else latest) if not self.tab and (busy or self.show_reply) else ""
             self.wave.message(notice, busy)
+        if not self.live and not self.wave.moving:
+            rect = self.native.rect if self.native and self.native.ready and not self.tab else None
+            message = stage if busy else (latest if self.show_reply else "")
+            self.wave.pet_notice(rect, message, busy)
+        if not self.tab and self.native and self.native.ready:
+            self.root.withdraw()
+            return
         if not self.tab and (self.live or self.wave.moving):
             return
         c.delete("all")
@@ -1135,10 +1251,31 @@ class Preview:
     def submit(self, text):
         failed = text in ("失败", "没听清", "错误")
         self.view.receive("action", "分析指令")
+        if self.view.native:
+            self.pending = [
+                self.root.after(350, lambda: self.animate("move", 1, (.25, .30))),
+                self.root.after(750, lambda: self.animate("double_click", 2, (.25, .30))),
+                self.root.after(1200, lambda: self.animate("type", 3)),
+                self.root.after(2350, lambda: self.animate("drag", 4, (.25, .30), (.65, .65))),
+                self.root.after(3100, lambda: self.complete(failed)),
+            ]
+            return
         self.pending = [
             self.root.after(1150, lambda: self.view.receive("action", "整理内容")),
             self.root.after(2550, lambda: self.complete(failed)),
         ]
+
+    def animate(self, verb, ident, point=None, end=None):
+        if not self.view.chat.active:
+            return
+        event = {"id": ident, "verb": verb, "count": 12}
+        if point:
+            event["point"] = (self.view.sw * point[0], self.view.sh * point[1])
+        if end:
+            event["end"] = (self.view.sw * end[0], self.view.sh * end[1])
+        self.view.receive("action", verb)
+        self.view.receive("pet_action", event)
+        self.view.receive("pet_action_end", {"id": ident, "ok": True})
 
     def complete(self, failed):
         self.pending.clear()

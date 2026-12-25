@@ -1364,6 +1364,7 @@ class MiniSkydiveWindowsClient:
                 if changed and not self.live_on:
                     self._mute_mic(standby=self.wake_word)
             elif self.panel and kind in ("connected", "task.updated", "task.outcome", "error", "action", "hearing",
+                                         "pet_action", "pet_action_end",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 self.panel.receive(kind, payload)
             elif kind == "status":
@@ -1778,8 +1779,38 @@ class MiniSkydiveWindowsClient:
                                             self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
                                             if parsed.verb in ("click", "double_click", "right_click", "drag"):
                                                 self.ui_queue.put(("ripple", (rx, ry)))
-                                        res = await self.executor.execute(parsed, f_ref)
-                                        ok, err = res.ok, res.error
+                                        if __package__:
+                                            from .pet_motion import MOUSE, action_event
+                                        else:
+                                            from pet_motion import MOUSE, action_event
+                                        pet_id = time.monotonic_ns()
+                                        pet_event = action_event(
+                                            parsed, pet_id,
+                                            lambda x, y: map_windows_coords(
+                                                x, y, frame=f_ref,
+                                                primary_bounds=get_windows_primary_bounds(),
+                                                coord_space="pixel"),
+                                        )
+                                        if pet_event:
+                                            self.ui_queue.put(("pet_action", pet_event))
+                                        pet_ok = False
+                                        passthrough = getattr(getattr(self, "panel", None), "agent_mouse_passthrough", None)
+                                        pointer_action = parsed.verb in MOUSE
+                                        try:
+                                            safe = True
+                                            if passthrough and pointer_action:
+                                                safe = await asyncio.to_thread(passthrough, True)
+                                            if safe is False:
+                                                ok, err = False, "Desktop companion did not confirm click-through"
+                                            else:
+                                                res = await self.executor.execute(parsed, f_ref)
+                                                ok, err = res.ok, res.error
+                                                pet_ok = ok
+                                        finally:
+                                            if passthrough and pointer_action:
+                                                passthrough(False)
+                                            if pet_event:
+                                                self.ui_queue.put(("pet_action_end", {"id": pet_id, "ok": pet_ok}))
                                         if not ok and err and "Windows UIPI" in str(err):
                                             self.ui_queue.put(("say", "⚠ 目标窗口为管理员权限（Windows UIPI 拦截），请人工接管或在 ⚙ 设置中点击「Restart as Admin」。"))
                                     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)

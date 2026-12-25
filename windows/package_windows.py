@@ -16,7 +16,7 @@ import tempfile
 import zipfile
 
 from PIL import Image
-from skydive_agent.audio.asr import resolve_sensevoice_dir
+from skydive_agent.audio.asr import resolve_sensevoice_dir, ensure_sensevoice_model
 from skydive_agent.audio.vad import _locate_silero_onnx
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,8 +37,9 @@ def copy(src: Path, dst: Path) -> None:
 
 
 def build(uv: Path, models: Path) -> None:
-    output = ROOT / "dist"
-    output.mkdir(exist_ok=True)
+    ensure_sensevoice_model(models)
+    output = ROOT / "dist" / "public"
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
         pkg = stage / "MiniSkydive-Windows"
@@ -46,6 +47,16 @@ def build(uv: Path, models: Path) -> None:
         tracked = subprocess.check_output(
             ["git", "ls-files", "-z", "--", "src", "plugin", "windows/launcher"], cwd=ROOT
         ).decode().split("\0")
+        tracked = sorted(set(tracked) | {
+            "src/skydive_agent/actions/voice_interaction.py",
+            "src/skydive_agent/actions/tab_target.py",
+        })
+        for filename in ("MiniSkydiveKuro.exe", "KUROCAT_LICENSE.txt", "THREE_LICENSE.txt",
+                         "THIRD_PARTY.txt", "WEB_INPUTS.txt"):
+            asset = Path("windows/kurocat/out") / filename
+            if not (ROOT / asset).is_file() or not (ROOT / asset).stat().st_size:
+                raise RuntimeError(f"Run windows/kurocat/build.ps1 first. Missing {asset}")
+            copy(ROOT / asset, pkg / asset)
         for name in filter(None, tracked):
             if name.startswith("windows/launcher/"):
                 if name.endswith((".go", "go.mod", "go.sum")):
@@ -55,9 +66,11 @@ def build(uv: Path, models: Path) -> None:
         for name in ("pyproject.toml", "config.toml", "LICENSE", "README.md", "docs/windows.zh-CN.md",
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
-                     "windows/voice_wave.py", "windows/install_windows.bat"):
+                     "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
+                     "windows/install_windows.bat"):
             copy(ROOT / name, pkg / name)
-        for required in ("src/skydive_agent/windows_updates.py", "src/skydive_agent/windows_skills.py",
+        for required in ("src/skydive_agent/actions/tab_target.py", "src/skydive_agent/actions/voice_interaction.py",
+                         "src/skydive_agent/windows_updates.py", "src/skydive_agent/windows_skills.py",
                          "src/skydive_agent/api/security.py", "plugin/windows-skills/reader/ocr.ps1",
                          "plugin/windows-skills/reader/skill.json", "plugin/windows-skills/reader/server.py",
                          "plugin/windows-skills/word-count/skill.json", "plugin/windows-skills/word-count/server.py"):
@@ -77,7 +90,7 @@ def build(uv: Path, models: Path) -> None:
             icon.convert("RGBA").save(pkg / "assets/MiniSkydive.ico", format="ICO")
         (pkg / "使用说明.txt").write_text(
             "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
-            "默认启用本地唤醒，悬浮球亮绿点时麦克风正在本地待机。说“你好，奶龙”或点球展开语音条，可连续说指令。\n"
+            "点击桌宠或悬浮球展开语音条，可连续说指令。开启本地唤醒后也可说“你好，奶龙”。\n"
             "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
             "右键打开中文面板，点击设置配置模型和唤醒词。点击检查更新、下载更新，再点安装并重启。\n"
             "语音识别模型已内置。复杂任务可能向所选模型服务发送屏幕内容，可能产生费用。\n"

@@ -12,6 +12,8 @@ class LocalWindowsCommand(ActionCommand):
 
     @property
     def display_name(self) -> str:
+        if self.verb == "close_current_tab":
+            return "关闭当前浏览器标签页"
         if self.verb == "press":
             return _KEYS[self.args["keys"][0]][0]
         name = self.args["text"]
@@ -74,11 +76,31 @@ def _instruction(text: str) -> str:
     return re.sub(r"(?:一下)?(?:吧)?(?:,?谢谢)?$", "", text).strip()
 
 
+_TAB_CLOSE = re.compile(
+    r"(?:关闭|关掉|关上|关)(?:一下)?(?:当前|这个|此|本|正在使用的)?(?:浏览器(?:中|里)?的?)?"
+    r"(?:当前|这个|此|选中的?)?(?:标签页?|选项卡|网页)"
+    r"|close (?:the )?(?:(?:current|active|this) )?(?:browser )?tab"
+)
+
+
+def tab_close_intent(text: str) -> str | None:
+    instruction = _instruction(text)
+    if _TAB_CLOSE.fullmatch(instruction):
+        return "close_current_tab"
+    # Unclear/compound tab closes must never fall through to a general GUI
+    # planner that could close a window, send another shortcut or kill an app.
+    if re.search(r"(?:关|关闭|关掉|关上|合上).{0,35}(?:标签|选项卡|网页)|(?:标签页?|选项卡).{0,18}关|\bclose\b.{0,40}\btabs?\b", instruction):
+        return "ambiguous_tab_close"
+    return None
+
+
 def match_windows_command(text: str) -> LocalWindowsCommand | None:
     """Reject paths, arbitrary arguments, negation, questions and compound goals."""
     if not text or len(text) > 100 or "\n" in text or "\r" in text:
         return None
     instruction = _instruction(text)
+    if tab_close_intent(text) == "close_current_tab":
+        return LocalWindowsCommand("close_current_tab", {}, "close_current_tab")
     if key := _MEDIA.get(instruction):
         return LocalWindowsCommand("press", {"keys": [key]}, f"press {key}")
     launch = _LAUNCH.match(instruction)
@@ -92,7 +114,8 @@ def defer_windows_partial(text: str) -> bool:
     """Don't launch an app twice or act on the start of a compound/negative request."""
     instruction = _instruction(text)
     return (
-        bool(_LAUNCH.search(instruction))
+        bool(re.search(r"关|标签|选项卡|\bclose\b", instruction))
+        or bool(_LAUNCH.search(instruction))
         or bool(re.search(r"打开|启动|开启|开一下|\b(?:open|launch|start)\b", instruction))
         or not instruction
         or any(alias.startswith(instruction) for alias in _MEDIA)

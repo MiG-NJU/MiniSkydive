@@ -113,7 +113,7 @@ def paragraphs(jpeg):
     buf = io.BytesIO()
     image.save(buf, "JPEG", quality=95)
     output = subprocess.run(
-        [str(exe), "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("ocr.ps1"))],
+        [str(exe), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(Path(__file__).with_name("ocr.ps1"))],
         input=base64.b64encode(buf.getvalue()), stdout=subprocess.PIPE, check=True,
         timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
     )

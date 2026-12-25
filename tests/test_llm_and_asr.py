@@ -498,6 +498,7 @@ def test_submit_partial_speech_runs_safe_prep_and_preserves_kv_prefix_for_final(
     cfg.agent.dry_run = True
     cfg.agent.auto_capture_screen = False
     cfg.agent.early_action_on_partial = True
+    cfg.agent.windows_duplex_voice = False  # Exercise the legacy speculative LLM path.
 
     llm = _EarlyActionMockLLM(
         partial_reply='open_app "Google Chrome"',
@@ -559,6 +560,7 @@ def test_instant_partial_prelaunch_zero_llm_and_guardrail(tmp_path: Path) -> Non
     cfg.agent.dry_run = True
     cfg.agent.auto_capture_screen = False
     cfg.agent.early_action_on_partial = True
+    cfg.agent.windows_duplex_voice = False  # Exercise the legacy speculative LLM path.
 
     llm = _EarlyActionMockLLM(partial_reply="noop", final_reply='done "ok"')
     exe = DryRunExecutor()

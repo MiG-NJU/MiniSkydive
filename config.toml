@@ -61,6 +61,7 @@ language = ""
 
 [agent]
 windows_local_commands = true  # Run exact Windows app, site and media commands without a model request
+windows_duplex_voice = true  # Local ASR: prepare, revise, pause/resume/cancel by voice
 max_steps_per_task = 36
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"

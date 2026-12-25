@@ -197,6 +197,27 @@ class VoiceWave:
             if self.active and not self.moving:
                 self.draw_notice()
 
+    def pet_notice(self, rect, text, busy):
+        """Reuse the Stop control when the voice strip is folded away."""
+        if self.active or self.moving:
+            return
+        if not rect or not text:
+            self.summary.withdraw()
+            self.notice = ("", False)
+            return
+        left, top, right, bottom = rect
+        x0, y0, x1, y1 = work_area(self.win)
+        self.width = min(self.p(290), x1 - x0)
+        height = self.p(32)
+        x = max(x0, min(x1 - self.width, (left + right - self.width) // 2))
+        y = top - height - self.p(4)
+        if y < y0:
+            y = min(bottom + self.p(4), y1 - height)
+        self.summary.geometry(f"{self.width}x{height}+{x}+{y}")
+        if self.notice != (text, busy) or not self.summary.winfo_ismapped():
+            self.notice = text, busy
+            self.draw_notice()
+
     def draw_notice(self):
         c, p = self.label, self.p
         c.delete("summary")

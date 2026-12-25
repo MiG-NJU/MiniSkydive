@@ -18,6 +18,23 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 **语音条展开后无需重复唤醒，也没有 10 秒限制。** 唤醒词仅适用于「本地识别」和「视觉 HTTP」组合。若不希望待机时使用麦克风，在 **设置 → 语音与控制** 关闭唤醒词并点击「保存并应用」，之后用左键点球开始对话。文字输入始终无需唤醒。
 
+## 小黑猫桌宠
+
+<p align="center">
+  <img src="docs/kurocat.webp" width="280" alt="小黑猫思考、敲键盘、移动鼠标和完成任务的动作演示">
+</p>
+
+**从 v0.3.4 起**，启动 MiniSkydive 就会显示[小黑猫](windows/kurocat/README.md)，无需单独安装。左键点击小黑猫可展开或收回语音条，右键打开面板，按住左键拖动可调整位置。桌宠无法启动时会自动显示悬浮球。
+
+| 助手状态或操作 | 小黑猫的动作 |
+| --- | --- |
+| 开始听指令、思考任务 | 听指令时露出好奇的表情，规划任务时进入思考状态 |
+| 输入文字、按组合键 | 输入时双爪交替敲键盘，按组合键时双爪同时落下 |
+| 移动、点击或拖拽鼠标 | 视线跟随目标，前爪模拟单击、双击、右键或按住拖动 |
+| 滚动页面 | 拨动鼠标滚轮 |
+| 暂停或取消任务 | 停止当前的键鼠动作 |
+| 任务完成或失败 | 成功时露出开心的表情，失败时露出生气的表情 |
+
 ## 可以试试这些指令
 
 下表中的每条指令都可以直接输入，也可以在语音条展开后直接说出。
@@ -81,7 +98,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
 | 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
 
-[v0.3.3](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.3) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.3/SHA256SUMS.txt)。
+[v0.3.4](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.4) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.4/SHA256SUMS.txt)。
 
 ## 从源码开发
 

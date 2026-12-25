@@ -37,6 +37,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.local_windows import LocalWindowsCommand, defer_windows_partial
+from ..actions.voice_interaction import preparation_commands, voice_control
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
@@ -337,6 +338,8 @@ class _SkydiveWireExecutor:
                 return ActionResult(command=cmd, simulated=True)
             if not self._session.drive_consent or self._session._resolved_target() != "windows":
                 return ActionResult(command=cmd, ok=False, error="windows_drive_unavailable")
+            if cmd.verb == "close_current_tab" and not self._session._local_windows_capture():
+                return ActionResult(command=cmd, ok=False, error="tab_target")
             result = await self._local_executor().execute(cmd, None)
             if result.ok:
                 await self._session.emit("say", text=f"本地执行 · {cmd.display_name}")
@@ -582,6 +585,8 @@ class SkydiveAppSession:
         self._asr_in_flight: int = 0
         self._utterance_gen: int = 0
         self._partial_asr_task: asyncio.Task[Any] | None = None
+        self._voice_prepare_task: asyncio.Task[Any] | None = None
+        self._voice_final_lock = asyncio.Lock()
         self._last_partial_text: str = ""
         self._early_acted_count: int = 0
         self._early_attempt_count: int = 0
@@ -716,6 +721,13 @@ class SkydiveAppSession:
         max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 48)
         target = self._resolved_target()
+        # The local Windows executor and screen capture share a desktop. Pull
+        # its current primary display even when the microphone/stream is off.
+        # A cached frame may be minutes old after a text-only idle period.
+        if self._local_windows_capture():
+            return self._capture_local_target(
+                max_edge=max_edge, jpeg_quality=quality, seq=seq,
+            )
         if target != "android" and self.latest_app_frame is not None:
             f = self.latest_app_frame
             f = SkyDiveRuntime._downscale_frame(f, max_edge)
@@ -748,11 +760,29 @@ class SkydiveAppSession:
         im.save(buf, format="JPEG", quality=60)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
 
+    def _local_windows_capture(self) -> bool:
+        return (
+            sys.platform == "win32"
+            and self._resolved_target() == "windows"
+            and not self.runtime.cfg.agent.dry_run
+            and getattr(getattr(self.ws, "client", None), "host", "") in ("127.0.0.1", "::1")
+        )
+
     async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
         if self.runtime.cfg.agent.dry_run:
             return None
         t_cf0 = time.perf_counter()
+        if self._local_windows_capture():
+            try:
+                frame = await asyncio.to_thread(self._provide_latest_frame, seq)
+            except Exception as exc:
+                print(f"[SCREEN] Windows fresh capture failed: {exc}", flush=True)
+                return None
+            await self.emit("frame.confirmed", request_id="windows_pull",
+                            seq=frame.seq, ok=True,
+                            confirm_frame_ms=round((time.perf_counter() - t_cf0) * 1000.0, 1))
+            return frame
         if self._resolved_target() == "android":
             max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
             quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
@@ -1023,7 +1053,7 @@ class SkydiveAppSession:
         from ..windows_skills import match
         return match(text, partial=partial)
 
-    async def _start_task(self, text: str, *, source: str) -> None:
+    async def _start_task(self, text: str, *, source: str, prepared_voice: dict[str, ActionResult] | None = None) -> None:
         goal = text.strip()
         if not goal:
             return
@@ -1085,14 +1115,59 @@ class SkydiveAppSession:
         await self.set_label("Working", detail="Action")
         if skill is not None:
             await self.runtime.submit_text(goal, source=source, wait=False, skill=skill)
-        else:
+        elif prepared_voice is None:
             await self.runtime.submit_text(goal, source=source, wait=False)
+        else:
+            await self.runtime.submit_text(goal, source=source, wait=False, prepared_voice=prepared_voice)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
         if t is not None and not t.done():
             t.cancel()
         self._partial_asr_task = None
+
+    def _windows_duplex(self) -> bool:
+        return self.runtime.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows" and not self._realtime_active()
+
+    async def _route_final_voice(self, transcript: str, *, prep: asyncio.Task[Any] | None = None, prepared_voice: dict[str, ActionResult] | None = None) -> None:
+        if not self._windows_duplex():
+            await self._start_task(transcript, source="voice")
+            return
+        # A preparation may have been dispatched just before VAD speech_end.
+        # Let it finish before the full request is processed, so it isn't repeated.
+        if prepared_voice is None:
+            prepared_voice = self.runtime._voice_prepared
+            prep = self._voice_prepare_task
+            self._voice_prepare_task = None
+        if prep is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(prep), timeout=0.8)
+            except TimeoutError:
+                prep.cancel()
+                await asyncio.gather(prep, return_exceptions=True)
+            except Exception:
+                # A failed speculative preparation must not lose the final request.
+                pass
+        control = voice_control(transcript)
+        if control == "cancel":
+            await self.runtime.stop_current(reason="user_stop")
+            return
+        if control == "pause":
+            self.runtime.set_voice_pause(True)
+            await self.set_label("Paused", detail="Task paused")
+            return
+        if control == "resume":
+            self.runtime.set_voice_pause(False)
+            await self.set_label("Listening" if self.runtime.is_idle else "Working")
+            return
+        if await self.runtime.revise_voice_task(transcript):
+            self.append_task_note(f"Voice update: {transcript}")
+            await self.set_label("Working", detail="Action")
+            return
+        if prepared_voice:
+            await self._start_task(transcript, source="voice", prepared_voice=prepared_voice)
+        else:
+            await self._start_task(transcript, source="voice")
 
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
         if self.wake_standby:
@@ -1113,6 +1188,26 @@ class SkydiveAppSession:
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
+
+                if self._windows_duplex():
+                    if self.runtime._state == "running":
+                        # Keep receiving the changing transcript while the old
+                        # action queue is paused; final ASR performs the replan.
+                        self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
+                        return
+                    if self._asr_in_flight == 0 and self.runtime.cfg.agent.early_action_on_partial and self.runtime.cfg.agent.windows_local_commands:
+                        commands = preparation_commands(partial)
+                        if commands:
+                            batch = self.runtime._voice_prepared
+                            async def _prepare() -> None:
+                                for command in commands:
+                                    if gen != self._utterance_gen or not self.runtime.vad.in_speech:
+                                        break
+                                    await self.runtime.prepare_voice_command(command, batch)
+                            if self._voice_prepare_task is None or self._voice_prepare_task.done():
+                                self._voice_prepare_task = asyncio.create_task(_prepare())
+                            await asyncio.shield(self._voice_prepare_task)
+                            return
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
@@ -1175,6 +1270,10 @@ class SkydiveAppSession:
         self._speech_cancel_gen += 1
         self._utterance_gen += 1
         self._cancel_partial_asr()
+        if self._voice_prepare_task is not None:
+            self._voice_prepare_task.cancel()
+            self._voice_prepare_task = None
+        self.runtime.begin_voice_utterance()
         for task in self._asr_tasks | self._early_dispatch_tasks:
             task.cancel()
         self._ptt_audio.clear()
@@ -1208,8 +1307,11 @@ class SkydiveAppSession:
         self._asr_in_flight += 1
         standby = self.wake_standby
         cancel_gen = self._speech_cancel_gen
+        prepared_voice = self.runtime._voice_prepared if self._windows_duplex() else None
+        prep = self._voice_prepare_task
+        self._voice_prepare_task = None
 
-        async def _run() -> None:
+        async def _process() -> None:
             try:
                 if standby:
                     transcript, elapsed_ms = await self._wake_command(pcm16k)
@@ -1225,7 +1327,7 @@ class SkydiveAppSession:
                     self._pending_asr_elapsed_ms = float(elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
-                        await self._start_task(transcript, source="voice")
+                        await self._route_final_voice(transcript, prep=prep, prepared_voice=prepared_voice)
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
@@ -1244,6 +1346,20 @@ class SkydiveAppSession:
                     message=f"Voice transcription unavailable: {str(exc)[:100]}",
                 )
                 await self.set_label("Listening" if self.live_on else "Idle")
+
+        async def _run() -> None:
+            try:
+                if self._windows_duplex():
+                    # Preserve arrival order even when a later short utterance is
+                    # faster to recognize than an earlier long one.
+                    async with self._voice_final_lock:
+                        await _process()
+                else:
+                    await _process()
+            finally:
+                if prep is not None and not prep.done():
+                    prep.cancel()
+                    await asyncio.gather(prep, return_exceptions=True)
 
         def finished(task: asyncio.Task[None]) -> None:
             # Cancellation can happen before _run enters its first line.
@@ -1304,6 +1420,8 @@ class SkydiveAppSession:
                 for ev in self.runtime.vad.feed(pcm16k):
                     if ev.kind == "speech_start":
                         self._utterance_gen += 1
+                        if self._windows_duplex():
+                            self.runtime.begin_voice_utterance()
                         self._last_partial_text = ""
                         self._early_acted_count = 0
                         self._early_attempt_count = 0
