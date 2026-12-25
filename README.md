@@ -4,9 +4,19 @@
 
 MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
 
-[**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
+[本分支 Releases](https://github.com/yin-lf/MiniSkydive/releases) · [Windows 使用指南](docs/windows.zh-CN.md)
 
-![悬浮球展开语音条，点击声波收回](docs/WIN-001-wave.gif)
+## 选择安装方式
+
+- **普通用户** 在本分支 Releases 中下载 `MiniSkydive-Windows-x64-Setup.exe` 并双击。若尚未发布该文件，请使用下方源码流程。上游旧版不包含本分支的改动。
+- **源码用户** 可直接运行下方 CMD 命令。首次语音识别会自动下载缺少的 SenseVoice 权重。
+- **桌宠** 私人构建可包含本地渲染器，无需用户安装 Rust。未包含渲染器时自动使用悬浮球，语音与操作能力仍然可用。详见 [桌宠构建说明](windows/keycat/README.md)。
+
+## 新增交互
+
+点击桌宠或悬浮球开启声波。本地识别支持白名单内的提前打开操作、执行中补充指令以及「暂停」「继续」「取消」。复杂任务需在设置中配置支持图片输入的模型。语音在本地转写，任务文字和截图可能发送给你配置的模型服务。
+
+程序自动检测显示器布局。多屏时视觉操作使用 Windows 主显示器，请将目标窗口放在主屏。单独说「关闭当前浏览器标签页」时，程序只尝试一次选中标签的关闭按钮。若无法识别浏览器或标签，或操作时目标发生变化，程序会停止。此保护针对支持的单标签关闭指令，其他通用操作仍需监督。
 
 ## 第一次使用
 
@@ -31,6 +41,17 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 控制播放 | 上一首、下一首、切换播放暂停 |
 
 本地执行器只匹配[预设的单条指令](src/skydive_agent/actions/local_windows.py)。例如，「打开记事本」在本机执行，「打开记事本，写一份周会提纲」会交给模型处理。打开应用前需先安装对应程序，访问网站仍需网络。
+
+## Windows MCP 技能（v0.3.3）
+
+右键打开 **设置 → 技能**，查看并启用需要的技能。技能默认关闭，启用后可在对话框或语音条中使用。点击「示例」查看内置技能，点击「技能目录」添加自己的技能。
+
+| 内置示例 | 试着说或输入 | 处理方式 |
+| --- | --- | --- |
+| 中英字数统计 | 统计字数 Hello 世界 | 本机 MCP 工具统计，不额外截图，不调用模型。 |
+| 英文段落框选翻译 | 框选翻译第二段 | 主屏幕高清截图、本地 OCR、文字边界校正，模型选择段落并翻译，译文显示在旁边。 |
+
+翻译会把候选段落文字和指令发给配置的模型，可能产生费用。请先移开遮挡目标段落的窗口。技能是有本机用户权限的程序，只启用可信来源。自定义扩展请看[开发指南与示例](plugin/windows-skills/README.md)。
 
 ## 配置 AI 任务
 
@@ -68,28 +89,47 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 说话没有响应 | 确认 Windows 已允许访问麦克风。若悬浮球没有绿点，先点球展开语音条，再直接说「打开计算器」。 |
 | 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
-| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
+| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/yin-lf/MiniSkydive/releases) 下载。 |
 
-[v0.3.2](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.2) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.2/SHA256SUMS.txt)。
 
 ## 从源码开发
 
-准备 Git 和带 Tkinter 的 Python 3.11 或更高版本。在 PowerShell 中运行以下命令。如果已用 VS Code 打开仓库，直接从第三行开始。
+使用带 Tkinter 的 Python 3.11+ 和 Git，在 CMD 中运行以下命令。
 
-```powershell
-git clone https://github.com/luckily268/MiniSkydive.git
-cd MiniSkydive
-.\windows\install_windows.bat
-.\windows\preview.bat
+```cmd
+git clone https://github.com/yin-lf/MiniSkydive.git
+cd /d MiniSkydive
+call windows\install_windows.bat
+call windows\start_windows.bat --paused
 ```
 
-**离线预览** 使用模拟任务，可以调试悬浮球、声波和中文面板。它不会启动后端、采集屏幕或麦克风、访问模型或执行桌面操作。预览设置仅在当前窗口生效。
+已有 Conda 环境时也可以在仓库根目录运行下列命令，环境名可自行替换。每次启动前激活环境并设置解释器。无需写死代理端口，运行时使用当前环境或系统代理。
 
-要测试真实指令，退出预览后运行以下命令。源码版首次使用本地语音时，如果没有缓存，会尝试下载 SenseVoice 模型。
-
-```powershell
-.\windows\start_windows.bat
+```cmd
+conda activate miniskydrive
+python -m pip install -e . mss
+python -m pip install --no-deps silero-vad
+set "MINISKYDIVE_PYTHON=%CONDA_PREFIX%\python.exe"
+python -X utf8 windows\launch_windows.py --paused
 ```
+
+首次启动后右键打开设置，选择本地 ASR，填入你自己的视觉模型地址、模型名和密钥。点击保存并应用。先测试「打开计算器」，再测试「告诉我当前屏幕显示的数字」。第一条只走本地指令，第二条验证模型连接。离线界面预览使用 `windows\preview.bat`。
+
+### 维护者构建安装包
+
+每次推送到 dev 后，GitHub Actions 自动测试并打包。在 Actions → Windows installer → 对应运行记录 → Artifacts 下载测试包，解压后运行 Setup.exe。测试包保留 14 天，不自动合并或发布。
+
+在 GitHub Actions 中选择 **Windows installer → Run workflow** 可以生成公开版构建产物。校验后将 EXE、ZIP 和 SHA256SUMS.txt 一起上传到本仓库 Release。此流程不会自动发布。
+
+也可以在 Windows x64 安装 Go 1.21+ 后，使用 Python 3.12 在仓库根目录运行。构建机需要联网获取依赖和缺失的模型文件。
+
+```cmd
+python -m pip install -e . uv mss
+python -m pip install --no-deps silero-vad
+python windows\package_windows.py
+```
+
+`dist/public` 下生成安装程序、ZIP 和 SHA256SUMS.txt。构建时检查语音模型并解包校验。公开版默认不包含猫咪资源。私人版写到 `dist/private`，请勿上传至公开 Release。个人使用时先按桌宠说明构建，再运行 `python windows\package_windows.py --include-pet`。首次启动由安装包自动准备 Python 和依赖，需联网。用户无需单独安装权重或开发工具。
 
 | 开发入口 | 用途 |
 | --- | --- |
@@ -98,10 +138,14 @@ cd MiniSkydive
 | [windows/launch_windows.py](windows/launch_windows.py) | 后端启动、复用与退出管理 |
 | [src/skydive_agent/api/skydive_session.py](src/skydive_agent/api/skydive_session.py) | 语音唤醒与会话调度 |
 | [src/skydive_agent/actions/local_windows.py](src/skydive_agent/actions/local_windows.py) | 本地指令及别名 |
+| [src/skydive_agent/windows_skills.py](src/skydive_agent/windows_skills.py) | 技能发现、启用确认、MCP 客户端和区域结果校验 |
+| [plugin/windows-skills](plugin/windows-skills) | 技能清单、开发示例和 Windows OCR 实现 |
 | [windows/package_windows.py](windows/package_windows.py) | 构建并校验 Windows 安装版和 ZIP 版 |
 
 ## 项目来源与许可
 
 本仓库基于 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 开发，沿用上游 AI 核心引擎，重点维护 Windows 客户端。感谢原项目作者和贡献者。
+
+v0.3.3 选取了[上游截至 5af5911 的部分变更](https://github.com/MiG-NJU/MiniSkydive/compare/1d82883...5af5911)，包括本地 API 来源检查、语音检测降级、停止时取消待处理的语音、截图序号同步和像素坐标修正。会话调度与 Windows 界面已针对本仓库的连续语音和悬浮球做了适配。
 
 [上游中文说明](README.zh-CN.md) · [Upstream English README](README.en.md) · [Apache License 2.0](LICENSE)

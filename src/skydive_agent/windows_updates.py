@@ -16,7 +16,7 @@ import httpx
 
 from . import __version__
 
-REPO = "luckily268/MiniSkydive"
+REPO = "yin-lf/MiniSkydive"
 RELEASES = f"https://github.com/{REPO}/releases"
 SETUP = "MiniSkydive-Windows-x64-Setup.exe"
 MAX_BYTES = 512 * 1024 * 1024

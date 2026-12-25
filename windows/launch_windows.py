@@ -25,11 +25,19 @@ class LaunchError(Exception):
     pass
 
 
+def python_executable(root: Path) -> Path:
+    """Allow an explicitly selected development interpreter (e.g. Conda)."""
+    override = os.environ.get("MINISKYDIVE_PYTHON", "").strip()
+    return Path(override).expanduser().resolve() if override else root / ".venv/Scripts/python.exe"
+
+
 def validate(root: Path) -> int:
     raw = os.environ.get("PORT_BRAIN", "8790").strip()
     if not (raw.isascii() and raw.isdecimal() and len(raw) <= 5 and 1 <= int(raw) <= 65535):
         raise LaunchError("PORT_BRAIN 必须是 1 到 65535 之间的整数。")
-    for name in (".venv/Scripts/python.exe", "config.toml", "windows/miniskydive_win.py"):
+    if not python_executable(root).is_file():
+        raise LaunchError(f"找不到 Python 解释器 {python_executable(root)}，请检查 MINISKYDIVE_PYTHON 或运行 windows\\install_windows.bat。")
+    for name in ("config.toml", "windows/miniskydive_win.py"):
         if not (root / name).is_file():
             raise LaunchError(f"缺少 {name}，请检查项目文件并运行 windows\\install_windows.bat。")
     try:
@@ -132,7 +140,14 @@ def spawn(root: Path, args: list[str], launch_id: str = "") -> subprocess.Popen:
     env.pop("MINISKYDIVE_LAUNCH_ID", None)
     if launch_id:
         env["MINISKYDIVE_LAUNCH_ID"] = launch_id
-    python = str(root / ".venv/Scripts/python.exe")
+    python = str(python_executable(root))
+    if os.environ.get("MINISKYDIVE_PYTHON"):
+        # An editable install might still point at another checkout.
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root / "src"), env.get("PYTHONPATH"))))
+    # Optional isolated extras for an existing development interpreter.
+    extras = root / ".windows-deps"
+    if os.environ.get("MINISKYDIVE_PYTHON") and extras.is_dir():
+        env["PYTHONPATH"] = os.pathsep.join((env["PYTHONPATH"], str(extras)))
     # Match multiprocessing.popen_spawn_win32: hold the actual worker handle,
     # not the venv redirector which can otherwise leave a child on timeout.
     if sys.platform == "win32" and sys.prefix != sys.base_prefix and os.path.samefile(python, sys.executable):

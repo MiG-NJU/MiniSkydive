@@ -28,7 +28,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.local_windows import LocalWindowsCommand, match_windows_command
+from ..actions.local_windows import LocalWindowsCommand, match_windows_command, tab_close_intent
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
@@ -45,6 +45,7 @@ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
+_WINDOWS_DUPLEX_EARLY_SAFE_VERBS = _OVERLAY_VERBS | frozenset({"say", "move", "scroll", "wait", "noop"})
 _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
@@ -108,6 +109,8 @@ class SkyDiveRuntime:
         self._cancel_event = asyncio.Event()
         self._resume_event = asyncio.Event()
         self._resume_event.set()  # set = running; cleared = soft-paused while user is speaking
+        self._voice_paused = False
+        self._voice_prepared: dict[str, ActionResult] = {}
         self._last_reflection: ReflectionDecision | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
@@ -115,6 +118,7 @@ class SkyDiveRuntime:
         self._active_watch_items: list[str] = []
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
+        self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
@@ -556,14 +560,74 @@ class SkyDiveRuntime:
 
     def set_soft_pause(self, paused: bool) -> None:
         """Pause/resume action dispatch immediately when user starts speaking (barge-in) without losing KV cache."""
-        if paused:
+        if paused or self._voice_paused:
             self._resume_event.clear()
         else:
             self._resume_event.set()
 
-    async def stop_current(self, reason: str = "user_stop") -> None:
+    def _drop_queued_partial(self) -> None:
+        """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
+        self._pending_partial_text = None
+        task = self._partial_requeue_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def set_voice_pause(self, paused: bool) -> None:
+        self._voice_paused = paused
+        self.set_soft_pause(paused)
+
+    def begin_voice_utterance(self) -> None:
+        # A final ASR from the previous utterance can still be in flight.
+        # Replace rather than clear its captured preparation batch.
+        self._voice_prepared = {}
+
+    async def prepare_voice_command(self, cmd: LocalWindowsCommand, batch: dict[str, ActionResult] | None = None) -> bool:
+        """Open a known app/site once per utterance, recording the real result."""
+        batch = self._voice_prepared if batch is None else batch
+        if cmd.raw in batch:
+            return True
+        if cmd.verb not in ("open_app", "open_url") or self._voice_paused or not self.is_idle:
+            return False
+        try:
+            result = await self.executor.execute(cmd, None)
+        except Exception:
+            return False
+        if not result.ok:
+            return False
+        batch[cmd.raw] = result
+        self.history.log_actions(1, cmd.raw, [result], outcome="voice_prepared")
+        self.memory.append_user(f"[Voice preparation] {cmd.raw}", frame=None, tag="voice_prepare")
+        self.memory.append_assistant(f"Executed successfully: {cmd.raw}. Do not repeat this preparation.", tag="voice_prepare_result")
+        await self._emit("action.emit", step=1, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+        await self._emit("action.result", step=1, **result.to_dict())
+        return True
+
+    async def revise_voice_task(self, update: str) -> bool:
+        """Replan the active goal with the latest user speech, preserving history.
+
+        Cancel old pending actions before resuming with a fresh frame. The
+        session task ID remains active; executed actions remain in memory.
+        """
+        previous = self._current_goal
+        if self._state != "running" or not previous or self._active_task is None or self._active_task.done():
+            return False
+        await self.stop_current(reason="voice_revision", emit_event=False)
+        goal = (
+            f"Previous active task: {previous[-3000:]}\n"
+            f"Latest user instruction: {update}\n"
+            "Adapt the task to the latest instruction. A correction overrides conflicting earlier instructions; "
+            "a supplement extends them. Continue from the current screen and executed-action history, "
+            "do not repeat completed actions."
+        )
+        await self.submit_text(goal, source="voice_revision", wait=False)
+        return True
+
+    async def stop_current(self, reason: str = "user_stop", *, emit_event: bool = True) -> None:
         self._cancel_event.set()
+        self._voice_paused = False
+        self._pending_partial_text = None
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
+        self._drop_queued_partial()
         task = self._active_task
         if task is not None and not task.done():
             self._state = "stopping"
@@ -583,9 +647,16 @@ class SkyDiveRuntime:
                 tag="user_cancelled_notice",
             )
             self.memory.append_assistant("Understood — stopped and will not resume the cancelled task.", tag="user_cancelled_ack")
-        await self._emit("task.stopped", reason=reason)
+        if emit_event:
+            await self._emit("task.stopped", reason=reason)
 
     def local_command(self, text: str, source: str) -> LocalWindowsCommand | None:
+        if source in ("text", "ws_text", "voice", "voice_revision") and self._resolved_target() == "windows":
+            intent = tab_close_intent(text)
+            if intent:
+                if source == "voice_revision" or intent != "close_current_tab" or not self.cfg.agent.windows_local_commands:
+                    return LocalWindowsCommand("ambiguous_tab_close", {}, "ambiguous_tab_close")
+                return LocalWindowsCommand(intent, {}, intent)
         if (
             self.cfg.agent.windows_local_commands
             and source in ("text", "ws_text", "voice")
@@ -594,7 +665,7 @@ class SkyDiveRuntime:
             return match_windows_command(text)
         return None
 
-    async def _run_local_command(self, goal: str, source: str, cmd: LocalWindowsCommand) -> dict[str, Any]:
+    async def _run_local_command(self, goal: str, source: str, cmd: LocalWindowsCommand, prepared: ActionResult | None = None) -> dict[str, Any]:
         """Dispatch a single allowlisted command without capture, inference or prefill."""
         started = time.perf_counter()
         self._tasks_processed += 1
@@ -604,7 +675,10 @@ class SkyDiveRuntime:
             await self._emit("action.emit", step=1, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
             dispatch_ms = (time.perf_counter() - started) * 1000
             try:
-                result = await self.executor.execute(cmd, None)
+                if cmd.verb == "ambiguous_tab_close":
+                    result = ActionResult(command=cmd, ok=False, error="tab_target")
+                else:
+                    result = prepared if prepared is not None else await self.executor.execute(cmd, None)
             except Exception as exc:
                 result = ActionResult(command=cmd, ok=False, error=type(exc).__name__)
             elapsed_ms = (time.perf_counter() - started) * 1000
@@ -617,7 +691,10 @@ class SkyDiveRuntime:
             self.memory.append_assistant(cmd.raw if result.ok else "# local action failed", tag="local_result")
             await self._emit("action.result", step=1, **result.to_dict())
             if not result.ok:
-                await self._emit("error", stage="local", message="本地指令执行失败，请检查应用是否已安装或操作权限。")
+                stage = "tab_target" if cmd.verb in ("close_current_tab", "ambiguous_tab_close") else "local"
+                message = ("未能确认目标标签已关闭，已停止。请检查浏览器和当前选中的标签。"
+                           if stage == "tab_target" else "本地指令执行失败，请检查应用是否已安装或操作权限。")
+                await self._emit("error", stage=stage, message=message)
             await self._emit("task.completed", status=status, goal=goal, total_steps=1)
             return {
                 "status": status, "goal": goal, "source": source, "local": True, "total_steps": 1,
@@ -631,12 +708,38 @@ class SkyDiveRuntime:
             self._state = "idle"
             self._current_goal = None
 
+    async def _run_skill(self, goal, source, skill):
+        from ..windows_skills import SkillError, run_skill
+        self._tasks_processed += 1
+        self._user_request_count += 1
+        try:
+            await self._emit("task.started", goal=goal, source=source)
+            try:
+                text, notes = await run_skill(skill, self.llm)
+                status = "completed"
+            except Exception as exc:
+                status = "error"
+                text = str(exc) if isinstance(exc, SkillError) else (
+                    "技能执行超时。" if isinstance(exc, TimeoutError) else
+                    f"技能未完成，请检查工具输出、依赖或模型配置（{type(exc).__name__}）。"
+                )
+                notes = []
+            await self._emit("skill.result", text=text, notes=notes)
+            await self._emit("task.completed", status=status, goal=goal, total_steps=1)
+            return {"status": status, "goal": goal, "source": source, "skill": True}
+        finally:
+            self.last_action_finished_at = time.monotonic()
+            self._state = "idle"
+            self._current_goal = None
+
     async def submit_text(
         self,
         text: str,
         *,
         source: str = "text",
         wait: bool = True,
+        skill=None,
+        prepared_voice: dict[str, ActionResult] | None = None,
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
@@ -650,8 +753,9 @@ class SkyDiveRuntime:
             await self.stop_current(reason="superseded_by_new_input")
 
         self._cancel_event.clear()
+        self._voice_paused = False
         self._resume_event.set()
-        self._pending_partial_text = None
+        self._drop_queued_partial()
         self._early_instant_history.clear()
         self._live_stream_notes.clear()
         self._live_stream_frames.clear()
@@ -662,9 +766,17 @@ class SkyDiveRuntime:
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
         local = self.local_command(goal, source)
-        self._active_task = asyncio.create_task(
-            self._run_local_command(goal, source, local) if local else self._run_goal(goal, source=source)
-        )
+        batch = self._voice_prepared if prepared_voice is None else prepared_voice
+        prepared = batch.get(local.raw) if source == "voice" and local else None
+        if batch is self._voice_prepared:
+            self.begin_voice_utterance()
+        if skill is not None:
+            worker = self._run_skill(goal, source, skill)
+        elif local:
+            worker = self._run_local_command(goal, source, local, prepared)
+        else:
+            worker = self._run_goal(goal, source=source)
+        self._active_task = asyncio.create_task(worker)
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -683,6 +795,8 @@ class SkyDiveRuntime:
         3) If an earlier LLM partial is still running, queues the newest partial instead of dropping it.
         """
         text = partial_text.strip()
+        if self._resolved_target() == "windows" and tab_close_intent(text):
+            return {"status": "early_noop", "reason": "await_final_tab_target"}
         if not self.cfg.agent.early_action_on_partial or not text:
             return {"status": "skipped", "reason": "disabled_or_empty"}
 
@@ -692,6 +806,11 @@ class SkyDiveRuntime:
             if allow_instant_match
             else None
         )
+        if (instant_cmd and self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows"
+                and instant_cmd.verb not in _WINDOWS_DUPLEX_EARLY_SAFE_VERBS):
+            # Windows app/site preparation is routed through the explicit local
+            # allowlist; never launch arbitrary model-generated targets early.
+            instant_cmd = None
         if instant_cmd is not None:
             sig = instant_cmd.raw.lower()
             if sig in self._early_instant_history:
@@ -1263,13 +1382,19 @@ class SkyDiveRuntime:
                         if cmd is None:
                             return
                         if not self._resume_event.is_set():
-                            try:
-                                await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
-                            except TimeoutError:
-                                self._resume_event.set()
+                            if self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows":
+                                await self._resume_event.wait()
+                            else:
+                                try:
+                                    await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
+                                except TimeoutError:
+                                    self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
-                        if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
+                        early_safe = (_WINDOWS_DUPLEX_EARLY_SAFE_VERBS
+                                      if self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows"
+                                      else _EARLY_PARTIAL_SAFE_VERBS)
+                        if early_partial and cmd.verb.lower() not in early_safe:
                             res = ActionResult(
                                 command=cmd,
                                 ok=True,
@@ -1910,7 +2035,7 @@ class SkyDiveRuntime:
             queued = self._pending_partial_text
             if early_partial and queued and not self._cancel_event.is_set():
                 self._pending_partial_text = None
-                asyncio.create_task(self.submit_partial_speech(queued, wait=False))
+                self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
         if self._prefill_task is not None and not self._prefill_task.done():

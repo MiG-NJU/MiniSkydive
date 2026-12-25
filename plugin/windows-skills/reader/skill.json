@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "reader",
+  "name": "英文段落框选翻译",
+  "prefixes": ["框选翻译", "框出并翻译", "框出*翻译", "翻译屏幕上的", "/read"],
+  "command": "server.py",
+  "tool": "paragraphs",
+  "arguments": {"jpeg": "$screen"},
+  "max_edge": 3000,
+  "jpeg_quality": 95,
+  "output": "translate",
+  "timeout": 45
+}

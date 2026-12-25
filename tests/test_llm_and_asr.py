@@ -498,6 +498,7 @@ def test_submit_partial_speech_runs_safe_prep_and_preserves_kv_prefix_for_final(
     cfg.agent.dry_run = True
     cfg.agent.auto_capture_screen = False
     cfg.agent.early_action_on_partial = True
+    cfg.agent.windows_duplex_voice = False  # Exercise the legacy speculative LLM path.
 
     llm = _EarlyActionMockLLM(
         partial_reply='open_app "Google Chrome"',
@@ -559,6 +560,7 @@ def test_instant_partial_prelaunch_zero_llm_and_guardrail(tmp_path: Path) -> Non
     cfg.agent.dry_run = True
     cfg.agent.auto_capture_screen = False
     cfg.agent.early_action_on_partial = True
+    cfg.agent.windows_duplex_voice = False  # Exercise the legacy speculative LLM path.
 
     llm = _EarlyActionMockLLM(partial_reply="noop", final_reply='done "ok"')
     exe = DryRunExecutor()
@@ -832,6 +834,75 @@ def test_fast_loop_attaches_chronological_motion_sequence_during_animation(tmp_p
         assert len(imgs) == 4  # All 4 chronological motion frames attached (up to max_frames=5)
         txt = " ".join(p.get("text", "") for p in parts if p.get("type") == "text")
         assert "Motion sequence attached (4 chronological frames:" in txt
+        await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_stop_cancels_queued_partial_before_it_is_resubmitted(tmp_path: Path) -> None:
+    """A partial queued behind a running partial must not start a new model call after Stop."""
+
+    class _GatedPartialLLM:
+        def __init__(self) -> None:
+            self.last_usage: dict[str, Any] = {}
+            self.last_ttft_ms: float | None = 5.0
+            self.calls = 0
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            self.calls += 1
+            self.entered.set()
+            await self.release.wait()
+            yield "noop\n"
+
+        async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+            return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run() -> None:
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path / "runs")
+        cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.early_action_on_partial = True
+        llm = _GatedPartialLLM()
+        rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=DryRunExecutor())
+        rt.update_frame(_jpeg(), 320, 180, label="screen")
+
+        first = await rt.submit_partial_speech("look at the", wait=False)
+        assert first["status"] == "early_started"
+        await llm.entered.wait()
+        second = await rt.submit_partial_speech("look at the chart", wait=False)
+        assert second["status"] == "queued"
+
+        # Hold the re-submission at its first await, as the real prefill and stop awaits can.
+        gate = asyncio.Event()
+        real_submit = rt.submit_partial_speech
+
+        async def gated_submit(text: str, **kwargs: Any) -> dict[str, Any]:
+            await gate.wait()
+            return await real_submit(text, **kwargs)
+
+        rt.submit_partial_speech = gated_submit  # type: ignore[method-assign]
+        running = rt._active_task
+        assert running is not None
+        llm.release.set()
+        await running
+        requeue = rt._partial_requeue_task
+        assert requeue is not None and not requeue.done()
+
+        await rt.stop_current(reason="nack:user")
+        gate.set()
+        await asyncio.gather(requeue, return_exceptions=True)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert requeue.cancelled()
+        assert llm.calls == 1
+        assert rt._pending_partial_text is None
+        assert rt._active_task is None
         await rt.aclose()
 
     asyncio.run(_run())

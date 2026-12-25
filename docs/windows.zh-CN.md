@@ -1,8 +1,14 @@
 # MiniSkydive Windows 10/11 (x64) 使用指南
 
-## Windows v0.3.2
+## Windows v0.3.3
 
-从 [本仓库的最新正式版](https://github.com/luckily268/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
+从 [本仓库的最新正式版](https://github.com/yin-lf/MiniSkydive/releases/latest) 下载 `MiniSkydive-Windows-x64-Setup.exe`，或完整解压 `MiniSkydive-Windows-x64.zip` 后双击 `MiniSkydive.exe`。首次运行需联网安装 Python 和依赖。安装包包含本地语音识别和语音检测模型。安装新版前请先退出旧客户端。
+
+### MCP 技能
+
+右键打开 **设置 → 技能**，选择可信技能并确认启用。可先试「统计字数 Hello 世界」。要翻译英文段落，请在主屏幕完整显示目标文字，启用「英文段落框选翻译」，说「框选翻译第二段」。本机 OCR 识别文字后，候选段落和请求会发送给配置的模型，可能产生费用。
+
+第三方技能以当前用户权限运行，没有沙箱隔离。点击「示例」查看[技能开发说明](../plugin/windows-skills/README.md)，新增技能后点击「刷新」。文件变更后请重新确认。
 
 ### 语音唤醒
 
@@ -17,6 +23,16 @@
 | 关闭自动待机 | 在 **设置 → 语音与控制** 关闭唤醒词，点击 **保存并应用**。以后只在左键点球时开启麦克风。 |
 
 文字输入始终无需唤醒。远程语音识别、实时语音协议及远程后端不支持本地唤醒待机。更新前请退出所有旧客户端及旧后端，防止新客户端复用旧后端。
+
+### 连续语音与桌面协作（源码开发版）
+
+使用本地识别与视觉 HTTP 协议时，可在声波展开后边说边操作。`config.toml` 的 `windows_duplex_voice = true` 默认开启该逻辑。
+
+- **提前执行**：说「打开浏览器，然后搜索 vLLM 的 GitHub 仓库」。在中间识别结果明确匹配常用应用或网站时，先打开它；最终识别结果若是同一个单条本地指令，不会再次打开。点击、输入、删除等操作不能依据未完成的语音直接提前执行。
+- **补充与纠正**：任务进行中说「顺便打开 README」或「不对，改成 SGLang」。系统暂停旧动作队列，收到完整语音后保留已经执行的历史、重新规划当前任务。任务不会因此创建另一个对话轮次。
+- **控制**：「暂停」「等等」「继续」「取消任务」等完整指令可以直接控制当前任务，无需模型。暂停会阻止后续动作，不能撤销已经发生的系统操作。
+
+这些能力复用原有 ASR、模型、桌面操作与历史模块，不新增语音播放。原生 Realtime 协议继续使用自己的交互机制。
 
 ### 检查更新
 
@@ -70,7 +86,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 ## 方式二 · 从源码在 Windows 上运行
 
 ```bat
-git clone https://github.com/MiG-NJU/MiniSkydive.git
+git clone https://github.com/yin-lf/MiniSkydive.git
 cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat

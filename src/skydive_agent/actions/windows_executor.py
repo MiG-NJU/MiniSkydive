@@ -715,6 +715,26 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
+def primary_capture_region(monitors, bounds):
+    """MSS index zero describes the virtual desktop, not a physical monitor."""
+    left, top, width, height = bounds
+    region = dict(left=left, top=top, width=width, height=height)
+    displays = monitors[1:]
+    if len(displays) == 1:
+        candidate = displays[0]
+    else:
+        # Older MSS builds lack is_primary. Coordinates are authoritative.
+        candidate = next((d for d in displays if d.get("is_primary")), None)
+        if candidate is None:
+            candidate = next((d for d in displays if all(d.get(k) == v for k, v in region.items())), None)
+    if candidate and all(candidate.get(k) == v for k, v in region.items()):
+        return {k: candidate[k] for k in region}
+    # Enumeration can race a hotplug. Never substitute a different display.
+    if displays:
+        raise RuntimeError("Display topology changed during capture")
+    return region
+
+
 def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
     """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
@@ -722,18 +742,22 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
     enable_windows_dpi_awareness()
 
     rgb: Image.Image | None = None
+    ox, oy, w, h = get_windows_primary_bounds()
     try:
         import mss  # type: ignore[import-not-found]
 
         with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            # MSS enumerates physical displays in an arbitrary order, which
+            # can put a secondary monitor at index 1. Capture precisely the
+            # same bounds used by map_windows_coords and the desktop executor.
+            mon = primary_capture_region(sct.monitors, (ox, oy, w, h))
             raw = sct.grab(mon)
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 
     if rgb is None:
-        _, _, w, h = get_windows_primary_bounds()
+        ox, oy, w, h = get_windows_primary_bounds()
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
         hdc_screen = user32.GetDC(0)
@@ -763,7 +787,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             raise RuntimeError("Win32 CreateDIBSection failed")
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
         try:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, ox, oy, SRCCOPY | CAPTUREBLT)
             if not ok:
                 raise RuntimeError("Win32 BitBlt failed")
             buf_bytes = ctypes.string_at(bits_ptr.value, w * h * 4)
@@ -801,8 +825,10 @@ def map_windows_coords(
     ox, oy, pw, ph = primary_bounds
     pw, ph = max(1, pw), max(1, ph)
     if coord_space == "pixel" and frame is not None and frame.width > 0 and frame.height > 0:
-        nx = max(0.0, min(1.0, float(x) / float(frame.width)))
-        ny = max(0.0, min(1.0, float(y) / float(frame.height)))
+        # The wire protocol maps 1000 to the last pixel, not the frame extent.
+        # Use the same inclusive interval on both sides so 1:1 maps are exact.
+        nx = max(0.0, min(1.0, float(x) / max(1, frame.width - 1)))
+        ny = max(0.0, min(1.0, float(y) / max(1, frame.height - 1)))
     elif coord_space == "pixel":
         return (
             ox + max(0, min(pw - 1, int(round(float(x))))),
@@ -1203,6 +1229,11 @@ class WindowsExecutor:
                 simulated=False,
             )
         try:
+            if verb == "close_current_tab" and isinstance(cmd, LocalWindowsCommand):
+                from .tab_target import close_selected_tab
+                ok = await close_selected_tab()
+                return ActionResult(command=cmd, ok=ok, error=None if ok else "tab_target",
+                                    elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             if verb == "wait":
                 ms = max(0, min(2_000, int(cmd.args.get("ms", 200))))
                 await asyncio.sleep(ms / 1000.0)

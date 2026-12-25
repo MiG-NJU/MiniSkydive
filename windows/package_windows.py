@@ -16,7 +16,7 @@ import tempfile
 import zipfile
 
 from PIL import Image
-from skydive_agent.audio.asr import resolve_sensevoice_dir
+from skydive_agent.audio.asr import resolve_sensevoice_dir, ensure_sensevoice_model
 from skydive_agent.audio.vad import _locate_silero_onnx
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,8 +36,9 @@ def copy(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
-def build(uv: Path, models: Path) -> None:
-    output = ROOT / "dist"
+def build(uv: Path, models: Path, *, include_pet: bool = False) -> None:
+    ensure_sensevoice_model(models)
+    output = ROOT / "dist" / ("private" if include_pet else "public")
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
@@ -46,6 +47,15 @@ def build(uv: Path, models: Path) -> None:
         tracked = subprocess.check_output(
             ["git", "ls-files", "-z", "--", "src", "plugin", "windows/launcher"], cwd=ROOT
         ).decode().split("\0")
+        # Include only known new modules before their first commit.
+        tracked = sorted(set(tracked) | {
+            "src/skydive_agent/actions/voice_interaction.py",
+            "src/skydive_agent/actions/tab_target.py",
+        })
+        if include_pet:
+            for filename in ("MiniSkydivePet.exe", "KEYCAT_LICENSE.local.txt", "KEYCAT_NOTICE.local.txt"):
+                asset = Path("windows/keycat") / filename
+                copy(ROOT / asset, pkg / asset)
         for name in filter(None, tracked):
             if name.startswith("windows/launcher/"):
                 if name.endswith((".go", "go.mod", "go.sum")):
@@ -55,10 +65,16 @@ def build(uv: Path, models: Path) -> None:
         for name in ("pyproject.toml", "config.toml", "LICENSE", "README.md", "docs/windows.zh-CN.md",
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
-                     "windows/voice_wave.py", "windows/install_windows.bat"):
+                     "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py",
+                     "windows/install_windows.bat"):
             copy(ROOT / name, pkg / name)
-        if not (pkg / "src/skydive_agent/windows_updates.py").exists():
-            raise RuntimeError("Stage Windows source files before building")
+        for required in ("src/skydive_agent/actions/tab_target.py", "src/skydive_agent/actions/voice_interaction.py",
+                         "src/skydive_agent/windows_updates.py", "src/skydive_agent/windows_skills.py",
+                         "src/skydive_agent/api/security.py", "plugin/windows-skills/reader/ocr.ps1",
+                         "plugin/windows-skills/reader/skill.json", "plugin/windows-skills/reader/server.py",
+                         "plugin/windows-skills/word-count/skill.json", "plugin/windows-skills/word-count/server.py"):
+            if not (pkg / required).is_file():
+                raise RuntimeError(f"Stage Windows source files before building: {required}")
         copy(uv, pkg / "runtime/uv.exe")
         for license_file in uv.parent.parent.rglob("uv-*.dist-info/licenses/LICENSE-*"):
             copy(license_file, pkg / "runtime" / ("uv-" + license_file.name))
@@ -73,7 +89,7 @@ def build(uv: Path, models: Path) -> None:
             icon.convert("RGBA").save(pkg / "assets/MiniSkydive.ico", format="ICO")
         (pkg / "使用说明.txt").write_text(
             "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
-            "默认启用本地唤醒，悬浮球亮绿点时麦克风正在本地待机。说“你好，奶龙”或点球展开语音条，可连续说指令。\n"
+            "点击桌宠或悬浮球展开语音条，可连续说指令。开启本地唤醒后也可说“你好，奶龙”。\n"
             "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
             "右键打开中文面板，点击设置配置模型和唤醒词。点击检查更新、下载更新，再点安装并重启。\n"
             "语音识别模型已内置。复杂任务可能向所选模型服务发送屏幕内容，可能产生费用。\n"
@@ -113,7 +129,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", type=Path, default=shutil.which("uv"))
     parser.add_argument("--models", type=Path, default=resolve_sensevoice_dir())
+    parser.add_argument("--include-pet", action="store_true", help="Include a locally built renderer and notices for private use")
     args = parser.parse_args()
     if not args.uv or not shutil.which("go"):
         parser.error("Go and uv are required")
-    build(args.uv.resolve(), args.models.resolve())
+    build(args.uv.resolve(), args.models.resolve(), include_pet=args.include_pet)

@@ -1,0 +1,94 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "id": {
+      "pattern": "^[a-z][a-z0-9_-]{1,39}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 32,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "prefixes": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 12,
+      "minItems": 1,
+      "title": "Prefixes",
+      "type": "array"
+    },
+    "command": {
+      "title": "Command",
+      "type": "string"
+    },
+    "args": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 32,
+      "title": "Args",
+      "type": "array"
+    },
+    "tool": {
+      "pattern": "^[\\w.-]{1,100}$",
+      "title": "Tool",
+      "type": "string"
+    },
+    "arguments": {
+      "additionalProperties": true,
+      "title": "Arguments",
+      "type": "object"
+    },
+    "output": {
+      "default": "text",
+      "enum": [
+        "text",
+        "annotations",
+        "translate"
+      ],
+      "title": "Output",
+      "type": "string"
+    },
+    "max_edge": {
+      "default": 2560,
+      "maximum": 4096,
+      "minimum": 640,
+      "title": "Max Edge",
+      "type": "integer"
+    },
+    "jpeg_quality": {
+      "default": 92,
+      "maximum": 95,
+      "minimum": 40,
+      "title": "Jpeg Quality",
+      "type": "integer"
+    },
+    "timeout": {
+      "default": 20,
+      "maximum": 90,
+      "minimum": 2,
+      "title": "Timeout",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "id",
+    "name",
+    "prefixes",
+    "command",
+    "tool",
+    "arguments"
+  ],
+  "title": "Manifest",
+  "type": "object"
+}

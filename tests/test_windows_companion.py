@@ -10,6 +10,12 @@ import pytest
 from windows.companion import Conversation, FAILURE, Preview, chime_wav, preview_root
 
 
+@pytest.fixture(autouse=True)
+def fallback_renderer(monkeypatch):
+    # Keep orb tests independent of locally compiled native binaries.
+    monkeypatch.setattr("windows.companion.NativePet.launch", lambda: None)
+
+
 def test_panel_save_keeps_blank_secrets_and_updates_runtime(tmp_path, monkeypatch):
     from windows import miniskydive_win as win
 
@@ -196,6 +202,44 @@ def tk_host():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop preview")
+def test_skill_page_and_annotation(tk_host, monkeypatch, tmp_path):
+    import tkinter as tk
+    from windows.companion import Companion
+    from windows.miniskydive_win import MiniSkydiveWindowsClient
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tk.Toplevel(tk_host)
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy)
+        view.layout("设置")
+        view.choose("page", "技能")
+        assert len(view.skills) == 2 and not view.skill_errors
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: False)
+        view.toggle_skill(view.skills[0])
+        assert not view.skills[0].enabled
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
+        view.toggle_skill(view.skills[0])
+        assert view.skills[0].enabled
+        view.toggle_skill(view.skills[0])
+        assert not view.skills[0].enabled
+        client = object.__new__(MiniSkydiveWindowsClient)
+        client.screen_w, client.screen_h = 1440, 840
+        client.dpi_scale = 1.5
+        client.canvas = c = tk.Canvas(root)
+        client._ink_items = []
+        for box in ([.05,.1,.55,.3], [.6,.8,.99,.97], [.1,.1,.95,.25]):
+            client._apply_ink({"shape":"annotation", "params":{"box":box, "text":"测试旁注和换行。" * 50}})
+            ids, _ = client._ink_items[-1]
+            x,y,r,b = c.coords(ids[0])
+            l,t,right,bottom = c.coords(ids[2])
+            assert 0 <= l < right <= 1440 and 0 <= t < bottom <= 840
+            assert r < l or x > right or y > bottom or b < t
+            assert c.bbox(ids[-1])[3] <= bottom
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop preview")
 def test_orb_opens_wave_and_wave_closes_mic(tk_host):
     import tkinter as tk
 
@@ -220,7 +264,9 @@ def test_orb_opens_wave_and_wave_closes_mic(tk_host):
         assert wave.canvas.winfo_width() == wave.width
         assert not root.winfo_ismapped() and wave.cy > view.sh * 0.7
         wave.preview = False
-        wave.envelope.update(0, 0)
+        # Start the loud/quiet comparison without samples from the timed preview animation.
+        from windows.voice_wave import Envelope
+        wave.envelope = Envelope()
         wave.render(1)
         before = wave.frame.getchannel("A").point(lambda a: 255 if a > 160 else 0).getbbox()
         for _ in range(20):
@@ -346,5 +392,41 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         tap(107, 72)
         assert "第二次" in view.body.get("1.0", "end")
         assert "第一次" in view.body.get("1.0", "end")
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop preview")
+def test_pet_notice_pause_resume_and_stop(tk_host):
+    import tkinter as tk
+    from types import SimpleNamespace
+
+    root = tk.Toplevel(tk_host)
+    try:
+        demo = Preview(root)
+        view = demo.view
+        view.native = SimpleNamespace(ready=True, rect=(5, 5, 305, 305))
+        view.chat.sound = False
+        view.receive("task.updated", {"title": "Preview", "state": "active", "task_id": "1"})
+        demo.animate("type", 1)
+        view.receive("status", "Paused")  # microphone off
+        assert view.pet.queue and not view.pet.blocked
+        view.receive("status", "Task paused")
+        assert not view.pet.queue and view.task_paused
+        view.receive("status", "Listening")
+        view.receive("status", "Working")
+        assert not view.pet.blocked
+        demo.animate("drag", 2, (.2, .2), (.8, .8))
+        root.update()
+        assert view.wave.summary.winfo_ismapped()
+        label = view.wave.label
+        x, y = label.coords(label.find_withtag("stop")[-1])
+        label.event_generate("<Motion>", x=int(x), y=int(y))
+        label.event_generate("<Button-1>", x=int(x), y=int(y))
+        root.update()
+        assert not view.chat.active and view.pet.blocked and not view.pet.queue
+        view.hide_reply()
+        root.update()
+        assert not view.wave.summary.winfo_ismapped()
     finally:
         root.destroy()
