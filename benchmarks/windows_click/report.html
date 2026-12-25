@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>点击精度报告 · Skydive Arena</title>
+<style>
+:root{--text:#171717;--soft:#686868;--edge:#e8e8e8;--fill:#f6f6f6;--blue:#1268bf}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--text);font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+button,summary,select,[tabindex]{cursor:pointer}
+button,select,.search{display:inline-flex;align-items:center;justify-content:center;background:white;border:1px solid #dedede;border-radius:24px;font-size:13px;height:35px;padding:0 14px;gap:7px;font-weight:500}
+button:hover,select:hover{background:#f3f3f3}
+button:disabled{color:#aaa;cursor:default}button:focus-visible,summary:focus-visible,select:focus-visible,tr:focus-visible,.search:focus-within{outline:2px solid #549cff;outline-offset:2px}
+svg{flex-shrink:0}
+.wrap,.brand,.row,.actions,.tabs,.controls,.legend,.layer,.filters,.sub,#info,#info span{display:flex;align-items:center;gap:8px}
+.wrap,.row,.controls{justify-content:space-between}
+header{border-bottom:1px solid var(--edge)}
+.wrap{height:68px;padding:0 3.4vw}
+.brand{font-size:20px;letter-spacing:-.8px;font-weight:600;gap:7px}
+.brand span{color:var(--soft);font-weight:400}
+#config{border:none}#save{color:white;background:#171717;border-color:#171717}#save:hover{background:#393939}
+main{width:min(1060px,89%);margin:50px auto 72px}
+h1,h2,h3,p{margin:0}h1{font-size:32px;font-weight:600;letter-spacing:-1.1px;line-height:1.35}h2,h3{font-size:18px;font-weight:600;letter-spacing:-.45px}
+#info,.muted,.legend,.sub,.foot{font-size:13px;color:var(--soft)}
+#info{margin-top:8px;flex-wrap:wrap;gap:4px 0}
+#info span+span:before{content:"·";margin:0 3px 0 11px}
+.tabs{border-radius:23px;padding:3px;background:#f4f4f4;gap:0}
+.tabs button{height:30px;background:none;border:0;color:#686868;white-space:nowrap;padding:0 15px}
+.tabs button[aria-pressed=true]{color:#111;background:white;box-shadow:0 1px 4px #00000017}
+.tabs button:hover{color:#000}
+#cards{display:flex;margin:34px 0 38px;padding:24px 0;border-block:1px solid var(--edge)}
+article{flex:1;padding-left:4%;border-left:1px solid var(--edge)}
+article:first-child{padding-left:0;border:0}
+.layer{font-weight:500;gap:10px}.layer code{order:-1;color:#777;font-size:12px}
+code,.mono{font:12px 'SFMono-Regular',Consolas,monospace}
+.value{font:500 42px/1.4 "Segoe UI",sans-serif;letter-spacing:-2px;margin:6px 0 3px}
+.value small{font-size:24px;margin-left:4px;letter-spacing:-.8px}
+.sub{flex-wrap:wrap;gap:3px 10px}.sub b{font-weight:500}
+.up{color:var(--blue)}.down,.no{color:#b13b29}
+.legend{gap:16px;font-size:12px;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend i{width:9px;height:9px;display:inline-block;border-radius:3px}
+.good{background:#ededed;color:#393939}.gain{background:#dcedff;color:#0b569b}
+.loss{background:#ffddd6;color:#9b2414}.miss{background:#ffece7;color:#a43822}.na{background:#f7f7f7;color:#737373}
+.strip{display:grid;gap:10px;margin:20px 0 0}
+.trace{display:grid;align-items:center;grid-template-columns:106px 1fr 62px;gap:12px;font-size:13px}
+.trace label b{font:12px Consolas;margin-right:10px;color:#777}
+.track{display:grid;gap:5px;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
+.track button{height:28px;min-width:0;padding:0;border-radius:6px;border:none;font:500 12px "Segoe UI"}
+.track button:hover{background:#171717;color:white}
+.trace output{text-align:right;font-weight:500}
+#tablePanel{margin-top:42px}
+#layers{background:none;padding:0;gap:4px}
+#layers button{height:29px;padding:0 12px}
+#layers button[aria-pressed=true]{box-shadow:none;background:#eee}
+.filters{margin:16px 0;flex-wrap:wrap}
+.search{justify-content:flex-start;background:var(--fill);border:0;min-width:140px;width:30%;margin-right:auto;color:var(--soft)}
+input{min-width:0;width:100%;border:none;background:none;outline:none}
+select{border-radius:9px;padding:0 8px;font-size:12px}
+table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;text-align:left}
+th,td{padding:14px 10px;border-bottom:1px solid var(--edge)}
+th{font-size:12px;color:var(--soft);font-weight:400;padding-block:10px}
+th:first-child,td:first-child{padding-left:1px}
+td:last-child{font-size:18px;line-height:1;color:#969696}
+tbody tr:hover{background:#fafafa}
+td:nth-child(3){white-space:normal;min-width:135px}
+.badge{display:inline-flex;align-items:center;gap:7px}
+.badge:before{content:"";width:6px;height:6px;background:currentColor;border-radius:100%}
+.yes:before{background:#20965e}
+.tag{color:#696969;font:13px Consolas}
+#pager{padding:18px 0}#pager button{height:30px;font-size:12px}#empty{padding:30px;text-align:center;color:#737373}
+dialog{width:min(840px,94vw);padding:24px;max-height:90dvh;border:1px solid var(--edge);border-radius:20px;box-shadow:0 18px 55px #0001;color:inherit}
+dialog::backdrop{background:#0005}
+canvas{width:100%;background-color:#fafafa;background-image:radial-gradient(#ddd 1px,transparent 1px);background-size:16px 16px;border:1px solid var(--edge);border-radius:10px;margin:16px 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f7f7f7;padding:15px;border-radius:12px;font:13px/1.6 Consolas}
+details{margin-top:20px}summary{font-weight:500}#facts{margin-top:10px;font-size:13px;color:var(--soft)}
+[hidden]{display:none!important}
+@media(max-width:950px){.hide{display:none}main{width:92%;margin-top:34px}.value{font-size:36px}article{padding-left:3%}.row{flex-wrap:wrap}.filters{gap:6px}.search{flex:1}}
+@media(max-width:740px){.narrow,.actions .text{display:none}.brand{font-size:17px}.brand svg{width:24px}.wrap{height:56px}main{margin-top:25px}h1{font-size:24px}h2{font-size:16px}#info{font-size:12px}#cards{margin:22px 0 26px;padding:18px 0}.sub{font-size:12px}.layer{font-size:13px;gap:5px}.value{font-size:30px}.value small{font-size:17px}.trace{grid-template-columns:78px 1fr 44px;gap:6px;font-size:12px}.trace label b{margin-right:4px}.track{gap:3px}.track button{font-size:0;height:21px;border-radius:4px}.legend{gap:8px}.tabs button{padding:0 10px}#tablePanel{margin-top:28px}.search{flex-basis:100%}td,th{padding:11px 5px}td:nth-child(3){min-width:70px}#config,#save{width:34px}}
+@media(max-width:520px){#cards{display:grid;gap:13px}article{display:grid;grid-template-columns:1fr 1fr;align-items:center;padding:0;border:0}.value{grid-column:2;grid-row:1/3;text-align:right;margin:0}.layer{font-size:14px}.layer code{margin-right:6px}.sub{font-size:12px}#layers button{padding:0 9px}select{font-size:12px;max-width:24%;padding:0 2px}.filters{gap:5px}.trace label{font-size:0}.trace label b{font-size:13px}.trace{grid-template-columns:20px 1fr 44px}.track button{font-size:10px}.badge{gap:3px}td,th{font-size:12px}.tag{font-size:12px}}
+@media print{.actions,.filters,#pager,.tabs{display:none}*{print-color-adjust:exact}}
+</style>
+<header><div class="wrap"><div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 15a14 13 0 0 1 28 0l-7-2-7 3-7-3-7 2Zm0 0 14 14 14-14M9 13l7 16 7-16M9 13c0-4 2-8 7-11 5 3 7 7 7 11"/></svg>Skydive <span>Arena</span></div>
+<div class="actions"><button id="config" aria-label="运行配置"><span class="text">配置</span></button><button id="save" aria-label="导出 CSV"><span class="text">导出 CSV</span></button></div></div></header>
+<main>
+<div class="row"><div><h1>点击精度报告</h1><div id="info"></div></div><div id="runs" class="tabs" hidden></div></div>
+<div id="cards"></div>
+<section class="panel" id="matrix">
+<div class="row"><h2>逐题表现</h2><div class="legend"></div></div>
+<div class="strip"></div><div id="series" class="actions" style="justify-content:flex-end"></div>
+</section>
+<section class="panel" id="tablePanel"><div class="row"><h2>评测明细</h2><div id="layers" class="tabs"></div></div>
+<div class="filters"><label class="search"><input aria-label="搜索" placeholder="搜索"></label></div>
+<div style="overflow:auto"><table><thead><tr><th>题号</th><th>层级</th><th>目标</th><th class="narrow">难度</th><th class="hide">尺寸 px</th><th class="narrow">偏差 px</th><th>结果</th><th class="hide">校准 / 完成</th><th class="narrow">耗时</th><th>对比</th><th></th></tr></thead><tbody></tbody></table></div>
+<p id="empty" hidden>没有符合条件的记录</p><div class="controls" id="pager"><span class="muted"></span><div class="actions"></div></div>
+</section>
+</main>
+<dialog id="settings"><div class="row"><h3>运行配置与完整指标</h3><button>关闭</button></div><pre></pre></dialog>
+<dialog id="detail"><div class="row"><h3></h3><button>关闭</button></div><div id="facts"></div><canvas></canvas><div class="legend"><span><i style="background:#009766"></i>目标区域</span><span><i style="background:#e68317"></i>预测或请求位置</span><span><i style="background:#1274cf"></i>系统落点</span><span id="source"></span></div><details><summary>坐标与事件记录</summary><pre></pre></details></dialog>
+<script>
+const {meta:m,rows,old,missing,previousRows}=__DATA__;
+const $=s=>document.querySelector(s);
+function el(parent,tag,text,cls){
+ const node=document.createElement(tag);
+ if(text!=null)node.textContent=text;
+ if(cls)node.className=cls;
+ parent.append(node);return node;
+}
+const paths={
+ L1:'M5 3l14 10-7 1-4 6zM15 16l4 5',
+ L2:'M3 9V4h5M16 4h5v5M21 15v5h-5M8 20H3v-5M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
+ L3:'M4 5h16v12H4zM8 21h8M12 17v4M8 11l3 3 5-6',
+ config:'M3 7h3m4 0h11M3 17h10m4 0h4M6 5h4v4H6zM13 15h4v4h-4z',
+ save:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+ search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',
+ model:'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10',
+ screen:'M2 4h20v13H2zM8 21h8M12 17v4',
+ seed:'M8 3 5 21M18 3l-3 18M3 9h18M2 15h18'
+};
+function icon(key,size=16){
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('width',size);svg.setAttribute('height',size);svg.setAttribute('viewBox','0 0 24 24');
+ svg.innerHTML='<path d="'+paths[key]+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';return svg;
+}
+for(const id of ['config','save'])$('#'+id).prepend(icon(id));
+$('.search').prepend(icon('search'));
+for(const d of document.querySelectorAll('dialog'))d.querySelector('button').onclick=()=>d.close();
+$('#config').onclick=()=>{$('#settings pre').textContent=JSON.stringify({current:m,baseline:old,missing},null,2);$('#settings').showModal()};
+const pct=x=>x==null?'—':+(x*100).toFixed(1)+'%',px=x=>x==null?'—':x.toFixed(2);
+const labels={L1:['执行器','平均偏差','error'],L2:['模型定位','定位命中率','hit'],L3:['Agent','三次内成功率','success']};
+const fmt=(k,x)=>k==='L1'?px(x)+' px':pct(x);
+const pass=r=>r.success??r.hit;
+const mode=v=>({pixel:'像素',normalized:'归一化'})[v]||v||'—';
+let active=rows,meta=m,layer='',page=0,series=0,filtered=[];
+function button(parent,label,fn,cls){
+ const b=el(parent,'button',label,cls);b.onclick=fn;return b;
+}
+function info(){
+ const e=meta.environment;
+ $('#info').replaceChildren();
+ for(const [k,value] of [['model',meta.model],['screen',e?e.screen.join(' × ')+' · '+Math.round(e.dpi/96*100)+'% 缩放':'未校准'],['seed',(meta.count??active.length)+' 题']])
+   el($('#info'),'span',value);
+ $('#cards').replaceChildren();
+ for(const k of meta.layers){
+   const v=meta.summary[k],base=meta===m?old?.summary[k]:null;
+   const a=el($('#cards'),'article',null,k),head=el(a,'div',null,'layer');
+   const title=el(head,'span',labels[k][1]);
+   el(head,'code',k).title=mode(v.mode||active.find(r=>r.layer===k)?.mode)+'坐标';
+   const key=labels[k][2],x=v[key],y=base?.[key];
+   const value=el(a,'div',x==null?'—':k==='L1'?px(x):pct(x).slice(0,-1),'value');
+   if(x!=null)el(value,'small',k==='L1'?'px':'%');
+   const sub=el(a,'div',null,'sub');
+   if(y!=null&&x!=null){
+    const delta=(x-y)*(k==='L1'?-1:100);
+    el(sub,'span','基线 '+fmt(k,y));
+    el(sub,'b',delta===0?'持平':(delta>0?'↑ ':'↓ ')+Math.abs(+delta.toFixed(2))+(k==='L1'?' px':' 个百分点'),delta>0?'up':delta<0?'down':'');
+   }else el(sub,'span',k==='L1'?'P95 '+fmt(k,v.p95):k==='L2'?'校准后 '+pct(v.adjusted_hit):'首次命中 '+pct(v.hit));
+   if(v.invalid||v.unrun)el(a,'div','无效 '+v.invalid+' · 未运行 '+v.unrun,'foot');
+ }
+}
+function level(r){
+ if(!r||r.invalid)return 'na';
+ if(r.change==='进步')return 'gain';
+ if(r.change==='退步')return 'loss';
+ return pass(r)?'good':'miss';
+}
+const legend={good:'通过',gain:'进步',loss:'退步',miss:'未达标',na:'无效或未运行'};
+function matrix(){
+ const strip=$('.strip'),keys=[...new Set(active.map(r=>r.id))],types=new Set();
+ const per=innerWidth<760?10:20,ids=keys.slice(series*per,(series+1)*per);
+ $('#matrix').hidden=!ids.length;strip.replaceChildren();
+ for(const k of meta.layers){
+   const group=active.filter(r=>r.layer===k);
+   const byId=new Map(group.map(r=>[r.id,r]));
+   const row=el(strip,'div',null,'trace');
+   const name=el(row,'label');el(name,'b',k);name.append(labels[k][0]);
+   const track=el(row,'div',null,'track');track.style.setProperty('--n',ids.length);
+   for(const id of ids){
+    const r=byId.get(id),kind=level(r);types.add(kind);
+    const b=button(track,String(Number(id.split('/').pop())).padStart(2,'0'),()=>view(r),kind);
+    b.disabled=!r;b.title=[id,r?.instruction,legend[kind]].join(' · ');b.setAttribute('aria-label',b.title);
+   }
+   const valid=group.filter(r=>!r.invalid);
+   const count=valid.filter(pass).length;
+   el(row,'output',count+' / '+valid.length).title=({L1:'事件送达',L2:'预测命中',L3:'任务完成'})[k];
+ }
+ $('.legend').replaceChildren();
+ for(const kind of types)el($('.legend'),'span',legend[kind]).prepend(Object.assign(document.createElement('i'),{className:kind}));
+ const controls=$('#series');controls.replaceChildren();controls.style.marginTop=keys.length>per?'14px':'0';
+ if(keys.length>per){
+   button(controls,'‹',()=>{series--;matrix()}).disabled=series===0;
+   el(controls,'span',(series*per+1)+'–'+(series*per+ids.length));
+   button(controls,'›',()=>{series++;matrix()}).disabled=(series+1)*per>=keys.length;
+ }
+}
+function view(r){
+ const d=$('#detail'),c=$('canvas'),g=c.getContext('2d');
+ $('#detail h3').textContent=r.layer+' · '+(r.instruction||r.id);
+ const {image,...details}=r;
+ $('#detail pre').textContent=JSON.stringify(details,null,2);
+ $('#detail details').open=false;
+ $('#facts').textContent=[mode(r.mode)+'坐标',r.invalid||r.reason||result(r),r.ms!=null?r.ms+' ms':'',r.error!=null?'中心偏差 '+px(r.error)+' px':'',r.attempts?.length?'尝试 '+r.attempts.length+' 次':''].filter(Boolean).join('　·　');
+ $('#source').textContent=image?'测试截图':'等比例示意图';
+ const [w,h]=meta.environment?.viewport||[800,400];
+ c.width=w;c.height=h;
+ function draw(){
+ if(!r.box)return;
+ const [x,y,width,height]=r.box;
+ g.strokeStyle='#009766';g.lineWidth=w/400;g.beginPath();
+ if(r.shape==='circle')g.arc(x+width/2,y+height/2,width/2,0,2*Math.PI);else g.rect(x,y,width,height);
+ g.stroke();
+ function dot(p,color,radius){if(p){g.beginPath();g.fillStyle=color;g.arc(...p,radius*w/1200,0,2*Math.PI);g.fill()}}
+ for(const a of [r,...r.attempts]){dot(a.request,'#e68317',8);dot(a.point,r.layer==='L2'?'#e68317':'#1274cf',5)}
+ }
+ if(image){const im=new Image();im.onload=()=>{g.drawImage(im,0,0,w,h);draw()};im.src=image}else draw();
+ d.showModal();
+}
+function result(r){
+ if(r.invalid)return '无效';
+ if(r.reason==='timeout')return '超时';
+ return r.layer==='L1'?(r.hit?'送达':'未送达'):r.layer==='L2'?(r.hit?'命中':'未命中'):(r.hit?'首次命中':'首次未中');
+}
+function reset(){page=0;render()}
+const filters=[];
+for(const [label,get] of [['场景',r=>r.kind==='gui'?'模拟界面':'几何靶标'],['难度',r=>'难度 '+r.level],['尺寸',r=>!r.box?'—':Math.min(...r.box.slice(2))<24?'<24 px':Math.min(...r.box.slice(2))<48?'24–47 px':'≥48 px'],['对比',r=>r.change]]){
+ const values=[...new Set([...rows,...(previousRows||[])].map(get).filter(Boolean))].sort();
+ if(values.length<2)continue;
+ const s=el($('.filters'),'select');s.setAttribute('aria-label',label);
+ s.add(new Option('全部'+label,''));for(const v of values)s.add(new Option(v,v));
+ filters.push({s,get,label});s.onchange=reset;
+}
+$('input').oninput=reset;
+function render(){
+ const q=$('input').value.trim().toLowerCase();
+ filtered=active.filter(r=>(!layer||r.layer===layer)&&filters.every(({s,get})=>!s.value||get(r)===s.value)&&[r.id,r.instruction].join(' ').toLowerCase().includes(q));
+ const body=$('tbody');body.replaceChildren();
+ $('#empty').hidden=filtered.length>0;
+ for(const r of filtered.slice(page*15,page*15+15)){
+ const tr=el(body,'tr');tr.tabIndex=0;tr.onclick=()=>view(r);tr.onkeydown=e=>{if(e.key==='Enter')view(r)};
+ const cell=(v,cls)=>el(tr,'td',v??'—',cls);
+ cell(r.id.split('/').pop(),'mono');el(cell(''),'span',r.layer,'tag');cell(r.instruction);
+ cell(r.level,'narrow muted');cell(r.box?.slice(2).map(Math.round).join(' × '),'hide muted');
+ cell(px(r.error),'narrow');el(cell(''),'span',result(r),'badge '+(r.invalid?'na':r.hit?'yes':'no'));
+ const secondary=r.adjusted_hit??r.success;
+ cell(secondary==null?'—':r.layer==='L2'?(secondary?'命中':'未命中'):(secondary?'完成':'未完成'),'hide');
+ cell(r.ms!=null?r.ms+' ms':'—','narrow muted');cell(r.change,r.change==='进步'?'up':r.change==='退步'?'down':'muted');cell('›');
+ }
+ const pager=$('#pager .actions');pager.replaceChildren();
+ $('#pager span').textContent='共 '+filtered.length+' 条记录';
+ if(filtered.length>15){
+   button(pager,'上一页',()=>{page--;render()}).disabled=!page;
+   el(pager,'span',page+1+' / '+Math.ceil(filtered.length/15));
+   button(pager,'下一页',()=>{page++;render()}).disabled=(page+1)*15>=filtered.length;
+ }
+}
+function tabs(node,items,action){
+ node.replaceChildren();
+ for(const [i,[key,label]] of items.entries()){
+   const b=button(node,label,()=>{for(const el of node.children)el.setAttribute('aria-pressed',el===b);action(key)});
+   b.setAttribute('aria-pressed',!i);
+ }
+}
+function load(current){
+ meta=current?m:old;active=current?rows:previousRows;layer='';series=0;
+ for(const {s,label} of filters){s.value='';s.hidden=!current&&label==='对比'}
+ $('input').value='';
+ tabs($('#layers'),[['','全部'],...meta.layers.map(k=>[k,k])],k=>{layer=k;reset()});
+ info();matrix();reset();
+}
+if(old){
+ $('#runs').hidden=false;
+ tabs($('#runs'),[[true,'当前'],[false,'基线']],load);
+}
+$('#save').onclick=()=>{
+ const fields=['id','layer','kind','level','instruction','mode','hit','adjusted_hit','success','error','ms','change','invalid'];
+ const csv=[fields,...filtered.map(r=>fields.map(k=>r[k]??''))].map(line=>line.map(v=>'"'+String(v).replaceAll('"','""')+'"').join(',')).join('\r\n');
+ const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));
+ const link=document.createElement('a');link.href=url;link.download='skydive-'+(meta===m?'current':'baseline')+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+load(true);
+</script></html>

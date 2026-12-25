@@ -90,3 +90,7 @@ Bold indicates the best score among open-source methods.
 - `desk/`: Embedded offline Univer Sheets bundle (`desk/notices.txt`).
 - `robot/`: Offline Three.js + MuJoCo WebAssembly 3D conveyor physics simulator (`robot/THREE-LICENSE.txt`, `robot/MUJOCO-LICENSE.txt`).
 - `voice/`: Pre-synthesized bilingual Kokoro speech tracks (`en.js`, `zh.js`, `manifest.json`).
+
+## Windows click accuracy
+
+[Practice page](click-accuracy/index.html) · [Three-layer runner and offline reports (Chinese)](../benchmarks/windows_click/README.md). These diagnostics are separate from the 13-task leaderboard.
