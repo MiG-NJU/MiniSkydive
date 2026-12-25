@@ -3,6 +3,12 @@ import Combine
 import Foundation
 import QuartzCore
 
+/// High-contrast palette matching the Python `CURSOR_PALETTE` for M1..M8.
+private enum MICursorPalette {
+    static let hex: [Int] = [0x0EA5E9, 0xF97316, 0x22C55E, 0xA855F7, 0xF43F5E, 0xEAB308, 0x14B8A6, 0xEC4899]
+    static func colorHex(for cid: Int) -> Int { hex[max(0, cid) % hex.count] }
+}
+
 /// Full-screen borderless overlay panel that refuses AppKit's menu-bar frame clamping.
 private final class UnconstrainedOverlayPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -42,9 +48,18 @@ public final class OverlayController {
     private var expiryTimer: Timer?
     private var screenObserver: NSObjectProtocol?
     private var screen: NSScreen?
-    private var virtualCursorLayer: CALayer?
-    private var virtualCursorHideWork: DispatchWorkItem?
+    /// Multiple independent virtual cursors (M1..M8) rendered on the click-through overlay.
+    private var virtualCursorLayers: [Int: CALayer] = [:]
+    private var virtualCursorHideWorks: [Int: DispatchWorkItem] = [:]
+    /// Badge (pill + text) per cursor and its transient action label reset timer.
+    private var virtualCursorBadges: [Int: (CALayer, CATextLayer)] = [:]
+    private var virtualCursorLabelResets: [Int: DispatchWorkItem] = [:]
     public var virtualCursorEnabled: Bool = true
+    public var virtualCursorCount: Int = 1
+    /// When more than one cursor is configured, keep all of them visible so the user
+    /// can see multiple virtual mice working together instead of a single fleeting arrow.
+    public var virtualCursorsPersistent: Bool = false
+    private let virtualCursorTTL: TimeInterval = 3.4
 
     public init(model: OverlayModel = OverlayModel()) {
         self.model = model
@@ -150,7 +165,7 @@ public final class OverlayController {
     }
 
     /// Animate a crisp expanding cyan ring at a global Quartz display point (top-left origin) on GUI click.
-    public func showClickRipple(atDisplayPoint globalTopLeft: CGPoint) {
+    public func showClickRipple(atDisplayPoint globalTopLeft: CGPoint, colorHex: UInt32 = 0x22D3EE) {
         guard let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
         let localX = globalTopLeft.x - scr.frame.minX
         // Convert top-left Quartz Y into AppKit view bottom-left Y
@@ -163,7 +178,7 @@ public final class OverlayController {
         ring.position = CGPoint(x: localX, y: localY)
         ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
         ring.fillColor = nil
-        ring.strokeColor = NSColor(hex: 0x22D3EE).cgColor
+        ring.strokeColor = NSColor(hex: colorHex).cgColor
         ring.lineWidth = 2.2
         rootLayer.addSublayer(ring)
 
@@ -188,25 +203,39 @@ public final class OverlayController {
 
     /// Smoothly glide a non-intrusive glowing AI virtual cursor arrow + badge across the click-through overlay.
     public func showVirtualCursor(atDisplayPoint globalTopLeft: CGPoint, verb: String = "move") {
-        guard virtualCursorEnabled, let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
+        showVirtualCursor(cursorId: 0, label: "AI", colorHex: 0x0EA5E9, atDisplayPoint: globalTopLeft, verb: verb)
+    }
+
+    /// Render/update one of N user-configured virtual cursors, each with its own label and color.
+    public func showVirtualCursor(
+        cursorId: Int,
+        label: String = "AI",
+        colorHex: Int = 0x0EA5E9,
+        atDisplayPoint globalTopLeft: CGPoint,
+        verb: String = "move"
+    ) {
+        guard virtualCursorEnabled, cursorId >= 0, cursorId < max(1, virtualCursorCount),
+              let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
         let localX = globalTopLeft.x - scr.frame.minX
         let localY = scr.frame.height - (globalTopLeft.y - scr.frame.minY)
         guard localX >= -30, localY >= -30, localX <= scr.frame.width + 30, localY <= scr.frame.height + 30 else { return }
 
         let targetPt = CGPoint(x: localX, y: localY)
+        let hex = UInt32(max(0, colorHex))
         let cursor: CALayer
-        if let existing = virtualCursorLayer {
+        if let existing = virtualCursorLayers[cursorId] {
             cursor = existing
             let moveAnim = CABasicAnimation(keyPath: "position")
             moveAnim.fromValue = existing.presentation()?.position ?? existing.position
             moveAnim.toValue = targetPt
-            moveAnim.duration = 0.14
+            moveAnim.duration = 0.18
             moveAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
             existing.position = targetPt
             existing.add(moveAnim, forKey: "glide")
         } else {
+            let pillW = max(24.0, CGFloat(label.count * 7 + 10))
             let container = CALayer()
-            container.bounds = CGRect(x: 0, y: 0, width: 54, height: 34)
+            container.bounds = CGRect(x: 0, y: 0, width: 16 + pillW, height: 34)
             container.anchorPoint = CGPoint(x: 0, y: 1) // tip of cursor arrow at (0, height) in AppKit bottom-left coords
             container.position = targetPt
 
@@ -221,52 +250,152 @@ public final class OverlayController {
             p.addLine(to: CGPoint(x: 14, y: 22))
             p.closeSubpath()
             arrow.path = p
-            arrow.fillColor = NSColor(hex: 0x0EA5E9).cgColor
+            arrow.fillColor = NSColor(hex: hex).cgColor
             arrow.strokeColor = NSColor.white.cgColor
             arrow.lineWidth = 1.4
-            arrow.shadowColor = NSColor(hex: 0x22D3EE).cgColor
+            arrow.shadowColor = NSColor(hex: hex).cgColor
             arrow.shadowOpacity = 0.55
             arrow.shadowRadius = 4
             arrow.shadowOffset = .zero
             container.addSublayer(arrow)
 
             let pill = CALayer()
-            pill.frame = CGRect(x: 16, y: 4, width: 24, height: 15)
-            pill.backgroundColor = NSColor(hex: 0x4F46E5, alpha: 0.92).cgColor
+            pill.frame = CGRect(x: 16, y: 4, width: pillW, height: 15)
+            pill.backgroundColor = NSColor(hex: hex, alpha: 0.92).cgColor
             pill.cornerRadius = 7.5
-            pill.borderColor = NSColor(hex: 0x38BDF8, alpha: 0.85).cgColor
+            pill.borderColor = NSColor(hex: hex, alpha: 0.85).cgColor
             pill.borderWidth = 1.0
 
             let txt = CATextLayer()
-            txt.string = "AI"
+            txt.string = label
             txt.fontSize = 9.5
             txt.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
             txt.alignmentMode = .center
             txt.foregroundColor = NSColor.white.cgColor
             txt.contentsScale = scr.backingScaleFactor
-            txt.frame = CGRect(x: 0, y: 1, width: 24, height: 13)
+            txt.frame = CGRect(x: 0, y: 1, width: pillW, height: 13)
             pill.addSublayer(txt)
             container.addSublayer(pill)
+            virtualCursorBadges[cursorId] = (pill, txt)
 
             rootLayer.addSublayer(container)
-            virtualCursorLayer = container
+            virtualCursorLayers[cursorId] = container
             cursor = container
         }
 
         cursor.opacity = 1.0
-        virtualCursorHideWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.hideVirtualCursor()
+        updateActionBadge(cursorId: cursorId, label: label, verb: verb)
+        if verb.contains("click") || verb == "drag" || verb == "mouse_down" {
+            showClickRipple(atDisplayPoint: globalTopLeft, colorHex: hex)
         }
-        virtualCursorHideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.4, execute: work)
+        virtualCursorHideWorks[cursorId]?.cancel()
+        virtualCursorHideWorks.removeValue(forKey: cursorId)
+        if !virtualCursorsPersistent {
+            let work = DispatchWorkItem { [weak self] in
+                self?.hideVirtualCursor(cursorId: cursorId)
+            }
+            virtualCursorHideWorks[cursorId] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + virtualCursorTTL, execute: work)
+        }
+    }
+
+    /// Show what this cursor is doing right now in its badge (e.g. `M2 click`), then revert to `M2`.
+    private func updateActionBadge(cursorId: Int, label: String, verb: String) {
+        guard let (pill, txt) = virtualCursorBadges[cursorId] else { return }
+        let showVerb = !["sync", "preview", "move", "noop"].contains(verb) && !verb.isEmpty
+        let text = showVerb ? "\(label) \(verb)" : label
+        if txt.string as? String == text { return }
+        let pillW = max(24.0, CGFloat(text.count) * 6.5 + 10)
+        pill.frame = CGRect(x: 16, y: 4, width: pillW, height: 15)
+        txt.frame = CGRect(x: 0, y: 1, width: pillW, height: 13)
+        txt.string = text
+        virtualCursorLabelResets[cursorId]?.cancel()
+        guard showVerb else {
+            virtualCursorLabelResets.removeValue(forKey: cursorId)
+            return
+        }
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self, let (p, t) = self.virtualCursorBadges[cursorId] else { return }
+            let w = max(24.0, CGFloat(label.count * 7 + 10))
+            p.frame = CGRect(x: 16, y: 4, width: w, height: 15)
+            t.frame = CGRect(x: 0, y: 1, width: w, height: 13)
+            t.string = label
+            self.virtualCursorLabelResets.removeValue(forKey: cursorId)
+        }
+        virtualCursorLabelResets[cursorId] = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: reset)
+    }
+
+    /// Bind the click-through overlay to the display that ScreenCaptureKit is streaming.
+    /// Prevents multi-monitor setups from dropping cursor events whose coordinates belong
+    /// to another display's bounds.
+    public func setActiveDisplay(_ displayId: CGDirectDisplayID) {
+        guard let scr = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayId
+        }) else { return }
+        let currentId = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        if currentId == displayId && canvasPanel?.frame == scr.frame { return }
+        self.screen = scr
+        canvasPanel?.setFrame(scr.frame, display: true)
+        for (cid, layer) in virtualCursorLayers {
+            virtualCursorLabelResets[cid]?.cancel()
+            virtualCursorLabelResets.removeValue(forKey: cid)
+            virtualCursorBadges.removeValue(forKey: cid)
+            layer.removeFromSuperlayer()
+        }
+        virtualCursorLayers.removeAll()
+        if virtualCursorsPersistent { presentVirtualCursors() }
+    }
+
+    /// Render all configured virtual cursors at distinct home slots (persistent in multi-cursor mode).
+    public func presentVirtualCursors() {
+        guard virtualCursorEnabled, let scr = screen else { return }
+        let n = max(1, virtualCursorCount)
+        let cols = 3
+        for cid in 0..<n {
+            let col = cid % cols
+            let row = cid / cols
+            let fx = 0.20 + Double(col) * 0.30
+            let fy = 0.20 + Double(row) * 0.28
+            let pt = CGPoint(
+                x: scr.frame.minX + scr.frame.width * fx,
+                y: scr.frame.minY + scr.frame.height * min(0.88, fy)
+            )
+            showVirtualCursor(
+                cursorId: cid,
+                label: "M\(cid + 1)",
+                colorHex: MICursorPalette.colorHex(for: cid),
+                atDisplayPoint: pt,
+                verb: "sync"
+            )
+        }
+    }
+
+    /// Update the configured virtual cursor count; removes overlays beyond the new count.
+    public func setVirtualCursorCount(_ count: Int) {
+        virtualCursorCount = max(1, min(8, count))
+        virtualCursorsPersistent = virtualCursorCount > 1
+        for cid in Array(virtualCursorLayers.keys) where cid >= virtualCursorCount {
+            hideVirtualCursor(cursorId: cid)
+        }
+        if virtualCursorsPersistent {
+            presentVirtualCursors()
+        }
     }
 
     public func hideVirtualCursor() {
-        virtualCursorHideWork?.cancel()
-        virtualCursorHideWork = nil
-        guard let layer = virtualCursorLayer else { return }
-        virtualCursorLayer = nil
+        for cid in Array(virtualCursorLayers.keys) {
+            hideVirtualCursor(cursorId: cid)
+        }
+    }
+
+    public func hideVirtualCursor(cursorId: Int) {
+        virtualCursorHideWorks[cursorId]?.cancel()
+        virtualCursorHideWorks.removeValue(forKey: cursorId)
+        virtualCursorLabelResets[cursorId]?.cancel()
+        virtualCursorLabelResets.removeValue(forKey: cursorId)
+        virtualCursorBadges.removeValue(forKey: cursorId)
+        guard let layer = virtualCursorLayers.removeValue(forKey: cursorId) else { return }
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.22)
         CATransaction.setCompletionBlock { layer.removeFromSuperlayer() }

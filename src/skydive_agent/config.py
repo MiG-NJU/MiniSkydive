@@ -104,6 +104,10 @@ class ContextConfig:
     prefill_on_rollover: bool = True
     max_summary_chars: int = 3200
     image_token_estimate: int = 900
+    # Bandwidth/speed budget: keep only the newest N screenshots as actual image payloads
+    # in each outgoing LLM request; older turns keep their text plus a short placeholder.
+    # 0 = unlimited (send every historical screenshot, best for prefix-cached local servers).
+    max_history_images: int = 0
     runs_dir: str = "runs"
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
@@ -134,7 +138,7 @@ class ASRConfig:
     api_key_env: str = "SKYDIVE_ASR_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
-    language: str = ""
+    language: str = "zh"
     timeout_s: float = 15.0
 
     def api_key(self) -> str | None:
@@ -155,13 +159,25 @@ class ASRConfig:
 class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
-    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
+    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always" | "fast" (also skip slow verify after a clean `done` seen on a fresh post-action screenshot)
+    fast_timing_log: bool = True  # print `[SPEED] step=... ttft=...` latency breakdown per fast turn
+    # Local algorithmic acceleration: replay recorded workflows for repeated instructions on
+    # the same screen state (zero model round-trips). See agent/workflow_cache.py.
+    workflow_cache_enabled: bool = True
+    workflow_cache_path: str = ""  # empty -> <runs_dir>/../workflow_cache.json
+    workflow_cache_goal_similarity: float = 0.92
+    workflow_cache_start_similarity: float = 0.93
+    workflow_cache_final_similarity: float = 0.88
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")
     adb_path: str = "adb"
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
+    # Multi-virtual-cursor coordination (N logical cursors -> 1 real macOS pointer)
+    multi_cursor_enabled: bool = True
+    cursor_count: int = 4  # 1..8 user-configurable virtual cursors
+    cursor_scheduler: str = "round_robin"  # priority | round_robin | lock
     post_action_settle_ms: int = 250
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
@@ -254,7 +270,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.host = v
     if v := os.environ.get("SKYDIVE_DS_PORT"):
         cfg.server.port = int(v)
-    if v := os.environ.get("SKYDIVE_DS_DIALECT"):
+    if v := (os.environ.get("SKYDIVE_DS_DIALECT") or os.environ.get("SKYDIVE_DS_LLM_DIALECT")):
         cfg.llm.dialect = v
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
@@ -289,6 +305,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.asr.api_key_value = v
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_CURSOR_COUNT"):
+        cfg.agent.cursor_count = max(1, min(8, int(v)))
+    if v := os.environ.get("SKYDIVE_MULTI_CURSOR"):
+        cfg.agent.multi_cursor_enabled = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_CURSOR_SCHEDULER"):
+        cfg.agent.cursor_scheduler = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):
         cfg.agent.device_target = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

@@ -19,6 +19,7 @@ import httpx
 import numpy as np
 
 from ..config import ASRConfig
+from .asr_correction import correct_asr_text
 
 _SENSEVOICE_FILES = ("tokens.txt", "model.int8.onnx")
 _SENSEVOICE_MIRRORS = (
@@ -143,17 +144,24 @@ class LocalSenseVoiceASR:
             model_dir = resolve_sensevoice_dir(self.cfg.local_model_dir)
             if self.auto_download:
                 ensure_sensevoice_model(model_dir)
-            model_path = model_dir / "model.int8.onnx"
+            # Prefer the full-precision model when the user has placed it next to the int8 one.
+            fp32_path = model_dir / "model.onnx"
+            model_path = fp32_path if fp32_path.is_file() else (model_dir / "model.int8.onnx")
             tokens_path = model_dir / "tokens.txt"
             if not model_path.is_file() or not tokens_path.is_file():
                 raise FileNotFoundError(f"SenseVoice model files not found in {model_dir}")
             t0 = time.perf_counter()
             threads = max(2, min(4, os.cpu_count() or 4))
+            # Force Mandarin decoding by default: auto language detection on short
+            # command utterances frequently misfires and degrades Chinese accuracy.
+            language = (self.cfg.language or "zh").strip() or "zh"
+            if language.lower() in ("auto", "detect"):
+                language = ""
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(model_path),
                 tokens=str(tokens_path),
                 num_threads=threads,
-                language=self.cfg.language or "",
+                language=language,
                 use_itn=True,
                 debug=False,
             )
@@ -164,16 +172,41 @@ class LocalSenseVoiceASR:
             )
             return self._recognizer
 
+    @staticmethod
+    def _preprocess_audio(pcm: bytes, rate: int) -> "np.ndarray":
+        """Clean and stabilize microphone audio before SenseVoice decoding.
+
+        - removes DC offset (mic bias)
+        - lifts quiet speech toward ~-20 dBFS with peak-safe headroom (max +18 dB)
+        - pads 80 ms of leading + 240 ms of trailing silence so final syllables
+          are not cut off by VAD hangover boundaries
+        """
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return samples
+        if float(np.sqrt(np.mean(samples * samples))) < 1e-3:  # < -60 dBFS: pure silence, do not pad
+            return samples
+        x = samples - float(samples.mean())
+        rms = float(np.sqrt(np.mean(x * x))) + 1e-9
+        peak = float(np.max(np.abs(x))) + 1e-9
+        gain = min((10.0 ** (-20.0 / 20.0)) / rms, 8.0, 0.98 / peak)
+        if gain > 1.02:
+            x = x * gain
+        head = np.zeros(int(rate * 0.08), dtype=np.float32)
+        tail = np.zeros(int(rate * 0.24), dtype=np.float32)
+        return np.concatenate([head, x, tail])
+
     def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
         if len(pcm) < 320:
             return ""
         rec = self._ensure_loaded_sync()
-        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        samples = self._preprocess_audio(pcm, rate)
         with self._lock:
             stream = rec.create_stream()
             stream.accept_waveform(rate, samples)
             rec.decode_stream(stream)
-            return str(stream.result.text or "").strip()
+            raw = str(stream.result.text or "").strip()
+        return correct_asr_text(raw)
 
     async def prewarm(self) -> None:
         await asyncio.to_thread(self._ensure_loaded_sync)
@@ -216,7 +249,7 @@ class HttpFastASR:
             text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else str(payload).strip()
         except Exception:
             text = resp.text.strip()
-        return ASREvent(text=text, is_final=True, elapsed_ms=elapsed_ms)
+        return ASREvent(text=correct_asr_text(text), is_final=True, elapsed_ms=elapsed_ms)
 
     async def aclose(self) -> None:
         if self._owns:

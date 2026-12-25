@@ -18,7 +18,7 @@ api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 6144
-reflect_reasoning_effort = "low"
+reflect_reasoning_effort = "minimal"
 
 [context]
 max_tokens = 131072  # 128K window (auto-clamps to server max_model_len if smaller)
@@ -34,6 +34,9 @@ keep_initial_frame = false
 compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
+# Speed: only the newest N screenshots are uploaded per request (older ones become text
+# placeholders). Set 0 to upload every historical screenshot (best for local prefix-cached servers).
+max_history_images = 3
 runs_dir = "runs"
 
 [vad]
@@ -44,7 +47,7 @@ frame_ms = 30
 speech_dbfs = -50.0
 silero_threshold = 0.50
 start_ms = 90
-hangover_ms = 300
+hangover_ms = 450
 streaming_partial = true
 partial_min_ms = 300
 partial_interval_ms = 250
@@ -56,15 +59,28 @@ mode = "local"  # local | http | ws | auto | mock
 endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
-language = ""
+language = "zh"
 
 [agent]
 max_steps_per_task = 36
 fast_burst_max_steps = 12
-reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
+reflect_mode = "fast"  # "always" | "smart" | "fast" (skip slow verify after a clean `done` on a fresh screenshot)
 coord_space = "pixel"
 dry_run = false
-post_action_settle_ms = 180
+# Multi-virtual-cursor coordination: customize 1..8 logical cursors (M1..M8).
+# macOS has a single physical pointer; actions from different cursors are
+# serialized by the arbiter so coordinated tasks never fight over the mouse.
+multi_cursor_enabled = true
+cursor_count = 4
+cursor_scheduler = "round_robin"  # priority | round_robin | lock
+post_action_settle_ms = 100
+fast_timing_log = true
+# Local workflow replay: repeated instructions on the same screen state replay the
+# recorded action chain locally with zero model calls (verified by screen fingerprint).
+workflow_cache_enabled = true
+workflow_cache_goal_similarity = 0.92
+workflow_cache_start_similarity = 0.93
+workflow_cache_final_similarity = 0.88
 post_action_fresh_timeout_ms = 400
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)
@@ -76,7 +92,7 @@ active_stream_min_interval_s = 0.12
 active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1280
-jpeg_quality = 60
+jpeg_quality = 55
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3

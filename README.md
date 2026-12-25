@@ -255,6 +255,54 @@ Try “Circle this button on screen” for a temporary overlay, or “Draw a cir
 
 <br />
 
+## Speed Optimizations
+
+Measured on the official DeepSeek API (`deepseek-flash`), fast-action first-token latency drops from **3.5–5.8 s to ~0.45–1.0 s**, and routine multi-step tasks finish in a handful of turns instead of one model round-trip per action:
+
+- **No-thinking fast lane on DeepSeek cloud**: the official API ignores `chat_template_kwargs`, so every fast action silently ran with thinking enabled. Requests to `api.deepseek.com` now send top-level `reasoning_effort: "none"` for instant actions and `reasoning_effort` (default `minimal`/`low`) for reflection. Self-hosted vLLM/SGLang endpoints keep using `chat_template_kwargs`.
+- **History screenshot window** (`[context] max_history_images = 3`): only the newest N screenshots are uploaded per request; older turns keep their text with a short `[screenshot omitted]` placeholder. Upload/prefill latency no longer grows with session length. `0` restores unlimited history for local prefix-cached servers.
+- **Multi-action bursts**: the fast prompt now asks the model to emit a whole deterministic chain in one turn (`click cell -> type value -> press return -> click next cell ...`) instead of strictly one action per step, collapsing many round-trips into a single turn. It still stops after one action whenever visual feedback is required.
+- **`reflect_mode = "fast"`**: skips the slow verifier only when the fast model already saw the fresh post-action screenshot and closed the task cleanly with `done` in a confirmation turn (no errors, loops, or escalations). `always` / `smart` remain available.
+- **Trimmed input path**: shorter settle delay, faster key/click event gaps, clipboard-paste path for CJK text, and a `[SPEED]` log line per fast turn (`ttft`, action time, wall time) for profiling.
+
+## Local Algorithmic Speedups
+
+Model latency is fixed, so MiniSkydive also cuts *how many* model round-trips a task needs using local algorithms only:
+
+- **Workflow replay cache** (`agent/workflow_cache.py`, zero model calls): every task that completes cleanly is stored as a compact workflow — normalized goal text, tiny grayscale fingerprints (32×18, menu-bar/HUD masked) of the starting and finishing screens, and the exact ordered pointer/keyboard action chain. When the user repeats the same instruction on a visually identical screen, the chain is replayed locally in milliseconds; the final screen is then fingerprint-verified against the recorded final screen before the task is reported complete. On any mismatch the entry is invalidated on the spot and the normal model loop takes over from the real screen state. Destructive / irreversible goals (delete, pay, submit, close, …) are never cached or replayed. Cache lives in `<runs_dir>/workflow_cache.json` (LRU, up to 64 workflows) and logs `[REPLAY] HIT … llm_calls=0` / `[REPLAY] recorded …`.
+- **State-aware initial frame reuse**: when a fresh screenshot is visually unchanged (diff < 1.5%), the previous frame is reused instead of re-uploading a new JPEG — keeping prefix-cache hits high.
+- **Streaming action execution**: actions run while the model is still generating its burst (line-by-line parser → executor queue), so pointer movement overlaps generation.
+- **Speculative early action**: safe prep actions (`open_app` / `open_url` / overlay clear) can start from a partial speech transcript before the utterance finishes.
+- **Prompt-cache visibility**: `[SPEED]` lines now include `prompt_cache=<hit>/<prompt>` from the provider's usage report so cache-hit rates can be profiled.
+- **Config knobs** (`[agent]`): `workflow_cache_enabled`, `workflow_cache_goal_similarity` (0.92), `workflow_cache_start_similarity` (0.93), `workflow_cache_final_similarity` (0.88).
+
+## Multi-Cursor Collaboration
+
+macOS exposes a single system pointer, so MiniSkydive emulates **up to 8 independent virtual cursors (M1–M8)** on top of one physical pointer:
+
+- **Configurable count**: set `cursor_count = 1..8` in `config.toml` (or the *Virtual mouse count* slider in Settings). Every cursor gets its own label, color, position, and action badge on the overlay (e.g. `M2 click`).
+- **Parallel batch mode**: ask for several cursors to collaborate (e.g. *"Let 3 cursors fill 3 columns of a spreadsheet at the same time"*). The model emits the entire batch in one turn, each line pinned with `@M1`..`@M8` (or `cursor_id=0..7`), such as:
+  ```text
+  @M1 click 240 320
+  @M1 type "Name"
+  @M1 press return
+  @M2 click 430 320
+  @M2 type "Age"
+  @M2 press return
+  ```
+- **Atomic gestures, fair scheduling**: with `cursor_scheduler = "round_robin"`, the arbiter treats each cursor's `click -> type -> press` chain as one atomic gesture, so cursors take turns writing their own targets without stealing each other's keyboard focus. `priority` and `lock` schedulers are also available.
+- **Zero extra latency for single-cursor tasks**: only explicitly cursor-pinned (`@Mn`) actions are batched; regular streaming actions still execute while the model is generating.
+- **HTTP API**: `GET/POST /v1/cursors`, `POST /v1/cursors/{id}/bind`, `POST /v1/cursors/{id}/action`, and `POST /v1/cursors/coordinate` (phase-barrier plans).
+
+## Mandarin ASR Accuracy
+
+Improvements for the built-in on-device SenseVoice-Small ASR:
+
+- **Mandarin decoding by default** (`language = "zh"`): short command utterances no longer misfire language auto-detection.
+- **Audio preprocessing**: DC-offset removal, peak-safe automatic gain for quiet microphones (up to +18 dB), and leading/trailing silence padding so final syllables are not clipped; VAD hangover raised to 450 ms.
+- **Command-vocabulary correction** (`audio/asr_correction.py`): high-precision fixes for common homophone confusions (e.g. 单机 → 点击, 新件 → 新建), app-name casing (`excel` → `Excel`), and stray spaces between Chinese characters.
+- **Optional full-precision model**: drop a fp32 `model.onnx` next to `model.int8.onnx` and it is loaded automatically.
+
 ## Community
 
 Scan the group QR code with WeChat to join the MiniSkydive Discussion Group 4 (valid until January 1, 2027). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.

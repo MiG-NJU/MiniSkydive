@@ -20,8 +20,8 @@ stage="$(mktemp -d "$OUT/.bundle.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 build_with_swiftpm() {
   echo "==> Building MiniSkydiveApp with SwiftPM ($CONFIG, arch=$ARCH)"
-  swift build -c "$CONFIG" --arch "$ARCH" --product MiniSkydiveApp &&
-    BIN="$(swift build -c "$CONFIG" --arch "$ARCH" --show-bin-path)"
+  swift build --disable-sandbox -c "$CONFIG" --arch "$ARCH" --product MiniSkydiveApp &&
+    BIN="$(swift build --disable-sandbox -c "$CONFIG" --arch "$ARCH" --show-bin-path)"
 }
 
 if [[ ${SKYDIVE_USE_SWIFTC:-0} != 1 ]] && build_with_swiftpm 2>"$stage/swiftpm.log"; then

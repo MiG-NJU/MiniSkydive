@@ -14,12 +14,18 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidUpdateTask(_ task: TaskRecord)
     func sessionDidExecuteClick(atDisplayPoint point: CGPoint)
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String)
+    func sessionDidMoveVirtualCursor(cursorId: Int, label: String, colorHex: Int, atDisplayPoint point: CGPoint, verb: String)
+    func sessionDidUpdateCursorCount(_ count: Int, enabled: Bool)
+    func sessionDidSelectDisplay(_ displayId: CGDirectDisplayID)
     func sessionDidUpdateMicLevel(_ level: Float)
     func sessionDidReceiveError(code: String, message: String)
 }
 
 public extension SkydiveSessionDelegate {
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
+    func sessionDidMoveVirtualCursor(cursorId: Int, label: String, colorHex: Int, atDisplayPoint point: CGPoint, verb: String) {}
+    func sessionDidUpdateCursorCount(_ count: Int, enabled: Bool) {}
+    func sessionDidSelectDisplay(_ displayId: CGDirectDisplayID) {}
 }
 
 /// Clean-room WebSocket + HTTP client connecting MiniSkydive macOS UI, ScreenCaptureEngine,
@@ -147,6 +153,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
+                cursorCount: (obj["cursor_count"] as? Int) ?? 1,
+                multiCursorEnabled: (obj["multi_cursor_enabled"] as? Bool) ?? true,
                 asrMode: (asr["mode"] as? String) ?? "local",
                 asrEndpoint: (asr["endpoint"] as? String) ?? "https://api.siliconflow.cn/v1/audio/transcriptions",
                 asrModel: (asr["model"] as? String) ?? "FunAudioLLM/SenseVoiceSmall",
@@ -167,6 +175,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         llmToken: String?,
         clearLLMToken: Bool,
         virtualCursor: Bool = true,
+        cursorCount: Int = 1,
+        multiCursorEnabled: Bool = true,
         asrMode: String,
         asrEndpoint: String,
         asrModel: String,
@@ -179,6 +189,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
             "virtual_cursor": virtualCursor,
+            "cursor_count": cursorCount,
+            "multi_cursor_enabled": multiCursorEnabled,
         ]
         if clearLLMToken {
             payload["token"] = ""
@@ -218,6 +230,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: llmModel,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
                 virtualCursor: virtualCursor,
+                cursorCount: cursorCount,
+                multiCursorEnabled: multiCursorEnabled,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
@@ -226,6 +240,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         } catch {
             return .failure(error)
         }
+    }
+
+    private static func parseHexColor(_ raw: String?) -> Int {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("#") else { return 0x0EA5E9 }
+        return Int(s.dropFirst(), radix: 16) ?? 0x0EA5E9
     }
 
     // MARK: - Internal Socket Management
@@ -525,8 +544,24 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                     y: bounds.origin.y + CGFloat(min(max(0.0, ny), 1.0)) * bounds.height
                 )
                 let verb = (d["verb"] as? String) ?? "move"
-                notifyMain { $0.sessionDidMoveVirtualCursor(atDisplayPoint: pt, verb: verb) }
+                let hasCursorMeta = d["cursor_id"] != nil
+                let cid = max(0, (d["cursor_id"] as? NSNumber)?.intValue ?? 0)
+                let label = (d["label"] as? String) ?? (cid == 0 ? "AI" : "M\(cid + 1)")
+                let colorHex = Self.parseHexColor(d["color"] as? String)
+                notifyMain {
+                    $0.sessionDidSelectDisplay(dispId)
+                    if hasCursorMeta {
+                        $0.sessionDidMoveVirtualCursor(cursorId: cid, label: label, colorHex: colorHex, atDisplayPoint: pt, verb: verb)
+                    } else {
+                        $0.sessionDidMoveVirtualCursor(atDisplayPoint: pt, verb: verb)
+                    }
+                }
             }
+
+        case "cursors.updated":
+            let count = max(1, min(8, (d["count"] as? NSNumber)?.intValue ?? 1))
+            let enabled = (d["enabled"] as? Bool) ?? true
+            notifyMain { $0.sessionDidUpdateCursorCount(count, enabled: enabled) }
 
         case "task.updated":
             guard let tid = d["task_id"] as? String else { return }

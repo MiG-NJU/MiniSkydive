@@ -119,6 +119,10 @@ class UnifiedDualModeLLM:
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
+        if self._is_deepseek_cloud():
+            # Official DeepSeek API never exposes the image-dedup proxy; skip the extra probe RTT.
+            self._dedup_enabled = False
+            return False
         try:
             resp = await self._client.get(f"{self._base_root()}/_dedup_health", timeout=1.5)
             if resp.status_code == 200 and resp.json().get("image_dedup") is True:
@@ -180,6 +184,16 @@ class UnifiedDualModeLLM:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
         return f"{base}/chat/completions"
 
+    def _is_deepseek_cloud(self) -> bool:
+        """True for the official DeepSeek API (which ignores `chat_template_kwargs`).
+
+        The official API exposes reasoning control through top-level `reasoning_effort`
+        (`none` disables thinking). Without it the model always thinks first, adding
+        1.5-4 s of latency before the very first action token of every fast turn.
+        """
+        u = (self.cfg.base_url or "").strip().lower()
+        return "api.deepseek.com" in u
+
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
@@ -198,7 +212,10 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
+        if self._is_deepseek_cloud():
+            # Instant no-thinking fast action path on the official DeepSeek API.
+            payload["reasoning_effort"] = "none"
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
@@ -214,7 +231,9 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        if self._supports_template_kwargs():
+        if self._is_deepseek_cloud():
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort or "low"
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,

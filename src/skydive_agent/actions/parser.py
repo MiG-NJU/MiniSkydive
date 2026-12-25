@@ -11,6 +11,7 @@ from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
+_CURSOR_PREFIX_RE = re.compile(r"^(?:@M([1-8])\b|cursor_id\s*=\s*([0-7])\b)\s+", re.IGNORECASE)
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
 
@@ -224,6 +225,16 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
         return None
+    # Optional virtual-cursor binding prefix: `@M2 click 500 300` or `cursor_id=1 move 100 200`.
+    # Strip the prefix, parse the underlying action, then attach cursor_id for the arbiter.
+    if m := _CURSOR_PREFIX_RE.match(line):
+        cid = int(m.group(1)) - 1 if m.group(1) is not None else int(m.group(2))
+        inner = parse_action_line(line[m.end():])
+        if inner is None:
+            return None
+        args = dict(inner.args)
+        args["cursor_id"] = cid
+        return ActionCommand(verb=inner.verb, args=args, raw=raw_line)
     if line.startswith("{") and line.endswith("}"):
         try:
             obj = json.loads(line)

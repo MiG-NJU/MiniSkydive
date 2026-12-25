@@ -369,7 +369,7 @@ class MacOSExecutor:
             px, py = _pt(args["x"], args["y"])
             button = str(args.get("button", "left")).lower()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
-            time.sleep(0.015)
+            time.sleep(0.008)
             if button == "right":
                 _post_mouse(Quartz.kCGEventRightMouseDown, px, py, Quartz.kCGMouseButtonRight)
                 time.sleep(0.025)
@@ -380,7 +380,7 @@ class MacOSExecutor:
                 _post_mouse(Quartz.kCGEventOtherMouseUp, px, py, Quartz.kCGMouseButtonCenter)
             else:
                 _post_mouse(Quartz.kCGEventLeftMouseDown, px, py, Quartz.kCGMouseButtonLeft)
-                time.sleep(0.025)
+                time.sleep(0.012)
                 _post_mouse(Quartz.kCGEventLeftMouseUp, px, py, Quartz.kCGMouseButtonLeft)
             return
 
@@ -542,15 +542,12 @@ class MacOSExecutor:
                 old_clip = None
             try:
                 subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=2.0)
-                time.sleep(0.03)
+                time.sleep(0.012)
                 self._press_keys_sync(["cmd", "v"])
-                time.sleep(0.08)
+                time.sleep(0.045)
             finally:
                 if old_clip is not None:
-                    try:
-                        subprocess.run(["pbcopy"], input=old_clip, check=False, timeout=1.5)
-                    except Exception:
-                        pass
+                    self._restore_clipboard(old_clip)
             return
 
         # Fast direct Unicode injection for short ASCII strings
@@ -563,7 +560,14 @@ class MacOSExecutor:
             Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(up, len(ch), ch)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
-            time.sleep(0.008)
+            time.sleep(0.003)
+
+    @staticmethod
+    def _restore_clipboard(old_clip: bytes) -> None:
+        try:
+            subprocess.run(["pbcopy"], input=old_clip, check=False, timeout=1.5)
+        except Exception:
+            pass
 
     def _press_keys_sync(self, keys: list[str]) -> None:
         import Quartz
@@ -595,7 +599,7 @@ class MacOSExecutor:
         if flags:
             Quartz.CGEventSetFlags(down, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
-        time.sleep(0.02)
+        time.sleep(0.01)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         if flags:

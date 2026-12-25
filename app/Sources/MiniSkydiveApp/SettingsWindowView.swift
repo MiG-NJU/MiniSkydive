@@ -181,6 +181,19 @@ struct SettingsWindowView: View {
             Section("Behavior") {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
+                Stepper(value: $vm.cursorCount, in: 1...8) {
+                    HStack {
+                        Text("Virtual mouse count")
+                        Spacer()
+                        Text("\(vm.cursorCount)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!vm.virtualCursorEnabled)
+                Text("M1–M8 each keep independent position, color and task binding; the arbiter serializes them onto the single macOS pointer.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
             }

@@ -10,7 +10,13 @@ public final class MicCaptureEngine {
     public var onError: ((String) -> Void)?
 
     public private(set) var isRunning: Bool = false
-    public var isMuted: Bool = false
+    public var isMuted: Bool = false {
+        didSet {
+            if oldValue != isMuted {
+                micLog("isMuted \(oldValue) -> \(isMuted)")
+            }
+        }
+    }
     public var echoCancellation: Bool = true
     public private(set) var voiceProcessingActive: Bool = false
     public private(set) var isDeliveringZeroSilence: Bool = false
@@ -30,6 +36,29 @@ public final class MicCaptureEngine {
     private var isRestartScheduled: Bool = false
     private let defaultInputDeviceAvailable: () -> Bool
     private let lock = NSLock()
+    private var diagBufferCount: Int = 0
+
+    /// Append-only diagnostic trace for microphone startup / silence troubleshooting.
+    private func micLog(_ message: String) {
+        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/Skydive-Agent", isDirectory: true)
+        let url = dir.appendingPathComponent("mic.log")
+        let line = String(format: "%.3f %@\n", ProcessInfo.processInfo.systemUptime, message)
+        guard let data = line.data(using: .utf8) else { return }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let fh = try FileHandle(forWritingTo: url)
+                defer { try? fh.close() }
+                try fh.seekToEnd()
+                try fh.write(contentsOf: data)
+            } else {
+                try data.write(to: url)
+            }
+        } catch {
+            NSLog("MiniSkydive micLog failed: %@", error.localizedDescription)
+        }
+    }
 
     public var isRestarting: Bool {
         lock.lock()
@@ -107,7 +136,10 @@ public final class MicCaptureEngine {
             return
         }
 
-        guard defaultInputDeviceAvailable() else {
+        let hasDevice = defaultInputDeviceAvailable()
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        micLog("start() device=\(hasDevice) auth=\(status.rawValue) isMuted=\(isMuted) echoCancellation=\(echoCancellation) aecDisabled=\(aecDisabledByFallback)")
+        guard hasDevice else {
             isRunning = false
             lock.unlock()
             NSLog("MiniSkydive: No default audio input device available; skipping microphone capture")
@@ -115,7 +147,6 @@ public final class MicCaptureEngine {
             return
         }
 
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
         switch status {
         case .denied, .restricted:
             lock.unlock()
@@ -148,11 +179,13 @@ public final class MicCaptureEngine {
 
         let started = startEngineLocked(useAEC: echoCancellation && !aecDisabledByFallback)
         if !started && echoCancellation && !aecDisabledByFallback {
+            micLog("start() AEC engine failed, retrying raw mic")
             NSLog("MiniSkydive: Retrying microphone capture without VoiceProcessingIO")
             aecDisabledByFallback = true
             _ = startEngineLocked(useAEC: false)
         }
         let ok = isRunning
+        micLog("start() result isRunning=\(ok) voiceProcessing=\(voiceProcessingActive)")
         lock.unlock()
         if !ok {
             onError?("Microphone engine failed to start — check System Settings → Sound → Input")
@@ -196,12 +229,15 @@ public final class MicCaptureEngine {
         self.activeInputFormat = nil
         self.voiceProcessingActive = false
         self.consecutiveZeroBuffers = 0
+        self.diagBufferCount = 0
         self.isDeliveringZeroSilence = false
 
         // Guard against missing/disconnected input device before invoking VoiceProcessingIO or installTap,
         // both of which can raise an uncatchable ObjC NSException when hardware format is 0 Hz / 0 ch (Issue #27).
         let rawInputFmt = inputNode.inputFormat(forBus: 0)
+        micLog("startEngineLocked(useAEC=\(useAEC)) rawFmt=\(rawInputFmt.sampleRate)Hz/\(rawInputFmt.channelCount)ch")
         guard rawInputFmt.sampleRate > 0 && rawInputFmt.channelCount > 0 else {
+            micLog("startEngineLocked: invalid raw hardware format")
             NSLog("MiniSkydive: Input node has invalid hardware format (%.0f Hz, %d ch); skipping engine start",
                   rawInputFmt.sampleRate, rawInputFmt.channelCount)
             isRunning = false
@@ -249,7 +285,22 @@ public final class MicCaptureEngine {
             engine.prepare()
             try engine.start()
             isRunning = true
+            micLog("startEngineLocked: engine.start OK hwFmt=\(hwFormat.sampleRate)Hz/\(hwFormat.channelCount)ch tap=\(tapBufferFrames)")
             lastEngineStartAt = ProcessInfo.processInfo.systemUptime
+            // Some macOS audio routes let VoiceProcessingIO start successfully but never deliver
+            // a single tap buffer (no silent zeros either), so the zero-buffer fallback never fires.
+            // Force the raw-mic fallback when no PCM buffer arrives shortly after start.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let stalled = self.isRunning && self.voiceProcessingActive &&
+                    !self.aecDisabledByFallback && self.diagBufferCount == 0
+                self.lock.unlock()
+                if stalled {
+                    self.micLog("watchdog: no PCM buffers within 1.5s on VoiceProcessingIO, forcing raw mic")
+                    self.fallbackToRawMic()
+                }
+            }
             configChangeObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange,
                 object: engine,
@@ -259,6 +310,7 @@ public final class MicCaptureEngine {
             }
             return true
         } catch {
+            micLog("startEngineLocked: engine.start FAILED \(error.localizedDescription)")
             inputNode.removeTap(onBus: 0)
             engine.stop()
             isRunning = false
@@ -370,7 +422,11 @@ public final class MicCaptureEngine {
     }
 
     private func processInputBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard !isMuted else {
+        diagBufferCount += 1
+        if isMuted {
+            if diagBufferCount % 25 == 1 {
+                micLog("processInputBuffer: MUTED (buffers=\(diagBufferCount))")
+            }
             onPCMChunk?(Data(), 0)
             return
         }
@@ -457,6 +513,10 @@ public final class MicCaptureEngine {
             }
         }
         let rms = sqrt(sumSq / Double(max(1, sampleCount)))
+        if diagBufferCount % 25 == 1 {
+            micLog(String(format: "processInputBuffer: buffers=%d rms=%.6f zeros=%d aec=%@",
+                          diagBufferCount, rms, consecutiveZeroBuffers, voiceProcessingActive ? "on" : "off"))
+        }
         // Boost gently into visual 0...1 range
         let visualLevel = Float(min(1.0, rms * 6.5))
 
