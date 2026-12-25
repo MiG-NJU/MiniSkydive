@@ -28,7 +28,12 @@ def verify(path):
             raise ValueError("Obsolete renderer dependency")
         if b"KuroCat Contributors" not in archive.read(out + "KUROCAT_LICENSE.txt"):
             raise ValueError("Missing KuroCat attribution")
-        print(f"Classic black cat verified: {len(inputs)} web inputs, renderer and notices included.")
+        for frame in ("idle", "blink", "shy", "happy2"):
+            if f"src/assets/dafeiyu/notail_{frame}.webp" not in inputs:
+                raise ValueError("Missing whale sprite: " + frame)
+        if b"dsh-pet" not in archive.read(out + "KUROCAT_LICENSE.txt"):
+            raise ValueError("Missing whale attribution")
+        print(f"Pet renderer verified: {len(inputs)} web inputs, renderer and notices included.")
 
 
 if __name__ == "__main__":

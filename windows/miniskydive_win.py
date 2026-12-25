@@ -405,6 +405,8 @@ class MiniSkydiveWindowsClient:
             self.panel = Companion(
                 self.root, send=self._send_text,
                 save_reasoning=self._save_reasoning,
+                read_account=_load_saved_win_settings,
+                save_keyboard=lambda key: _save_win_settings({"keyboard": key}),
                 save_appearance=lambda key: _save_win_settings({"appearance": key}),
                 task_control=lambda kind, data: self._post_net("json", {"type": kind, "data": data}),
                 stop=self._on_stop_clicked,

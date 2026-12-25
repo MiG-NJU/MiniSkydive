@@ -8,8 +8,12 @@ from windows.native_pet import NativePet, RENDERER
 
 
 @pytest.mark.skipif(os.name != "nt" or (not RENDERER.exists() and not os.getenv("REQUIRE_KUROCAT")), reason="requires Windows renderer")
-def test_real_black_cat_lifecycle():
-    child = NativePet.launch()
+@pytest.mark.parametrize("skin, keyboard", [
+    ("black", "65"), ("ragdoll", "98"), ("orange-tabby", "108"), ("calico", "macbook"),
+    ("tuxedo", "65"), ("siamese", "98"), ("dafeiyu", "108"),
+])
+def test_real_pet_lifecycle(skin, keyboard):
+    child = NativePet.launch(skin, keyboard)
     assert child is not None
     try:
         deadline = time.monotonic() + 16

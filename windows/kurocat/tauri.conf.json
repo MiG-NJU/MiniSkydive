@@ -10,8 +10,8 @@
       {
         "label": "main",
         "title": "MiniSkydive",
-        "width": 320,
-        "height": 335,
+        "width": 256,
+        "height": 268,
         "visible": false,
         "focus": false,
         "skipTaskbar": true,

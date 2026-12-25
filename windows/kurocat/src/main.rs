@@ -9,9 +9,16 @@ fn emit(msg: Value) {
     let _ = out.flush();
 }
 
+#[tauri::command]
+fn appearance() -> (String, String) {
+    let mut args = std::env::args().skip(2);
+    (args.next().unwrap_or_else(|| "black".into()),
+     args.next().unwrap_or_else(|| "65".into()))
+}
+
 fn geometry(w: &WebviewWindow, kind: &str) {
     if let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) {
-        emit(json!({"kind": kind, "version": 1, "skin": "black",
+        emit(json!({"kind": kind, "version": 1, "skin": appearance().0,
             "rect": [pos.x, pos.y, pos.x + size.width as i32, pos.y + size.height as i32]}));
     }
 }
@@ -64,7 +71,7 @@ fn main() {
         return;
     }
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pet_event])
+        .invoke_handler(tauri::generate_handler![pet_event, appearance])
         .setup(|app| {
             let w = app.get_webview_window("main").unwrap();
             w.set_ignore_cursor_events(true)?;

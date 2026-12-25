@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import queue
 import sys
 import threading
 import time
@@ -14,12 +15,14 @@ from typing import Callable
 
 if __package__:
     from .light_art import orb_image
-    from .native_pet import NativePet, PET_MODELS
+    from .account_usage import fetch_usage
+    from .native_pet import NativePet, PET_MODELS, KEYBOARDS
     from .pet_motion import PetMotion
     from .voice_wave import VoiceWave
 else:
     from light_art import orb_image
-    from native_pet import NativePet, PET_MODELS
+    from account_usage import fetch_usage
+    from native_pet import NativePet, PET_MODELS, KEYBOARDS
     from pet_motion import PetMotion
     from voice_wave import VoiceWave
 
@@ -230,6 +233,8 @@ class Companion:
         mirror=None,
         version="",
         save_appearance=None,
+        save_keyboard=None,
+        read_account=None,
         save_reasoning=None,
         task_control=None,
         check_updates=None,
@@ -259,7 +264,14 @@ class Companion:
         self.orb_timer = None
         self.native = None
         self.appearance = "orb"
-        self.appearance_page = 0
+        keyboard = (initial or {}).get("keyboard")
+        self.keyboard = keyboard if isinstance(keyboard, str) and keyboard in KEYBOARDS else "65"
+        self.save_keyboard = save_keyboard
+        self.read_account = read_account
+        self.usage_queue = queue.SimpleQueue()
+        self.usage_pending = False
+        self.usage_next = 0
+        self.usage = None
         self.save_appearance = save_appearance
         self.save_reasoning = save_reasoning
         self.reasoning_mode = (initial or {}).get("reasoning_mode", "standard")
@@ -382,8 +394,8 @@ class Companion:
         if isinstance(preferred, str) and preferred in PET_MODELS:
             self.switch_appearance(preferred, remember=False)
 
-    def switch_appearance(self, key, remember=True):
-        if self.saving or key == self.appearance or (key != "orb" and key not in PET_MODELS):
+    def switch_appearance(self, key, remember=True, reload=False):
+        if self.saving or (key == self.appearance and not reload) or (key != "orb" and key not in PET_MODELS):
             return
         if self.pet_timer is not None:
             self.root.after_cancel(self.pet_timer)
@@ -397,7 +409,7 @@ class Companion:
         self.appearance = "orb"
         self.tip = ""
         if key != "orb":
-            self.native = NativePet.launch(key)
+            self.native = NativePet.launch(key) if self.keyboard == "65" else NativePet.launch(key, self.keyboard)
             if self.native:
                 self.appearance = key
                 self.tip = "正在加载桌宠…"
@@ -410,27 +422,74 @@ class Companion:
             self.restore_orb()
         self.draw()
 
+    def choose_keyboard(self, key):
+        if self.saving or key not in KEYBOARDS or key == self.keyboard:
+            return
+        self.keyboard = key
+        if self.appearance != "orb":
+            self.switch_appearance(self.appearance, remember=False, reload=True)
+        if self.save_keyboard and not self.save_keyboard(key):
+            self.tip = "本次键盘选择未能保存"
+        self.draw()
+
     def draw_appearance(self):
         models = [("orb", "悬浮球"), *((k, v[0]) for k, v in PET_MODELS.items())]
-        start = 3 * self.appearance_page
-        self.text(19, 161, "桌面外观", WHITE, 15, True)
-        self.text(349, 161, "选择后立即生效", MUTED, 12, False, "e")
-        for idx, (key, label) in enumerate(models[start:start+3]):
-            y = 184 + idx*57
-            chosen = self.appearance == key
-            self.box(18, y, 332, 50, "#203F49" if chosen else CARD, 12)
-            self.text(32, y+25, label + ("  ·  默认" if key == "orb" else ""), WHITE, 14, True, limit=195)
-            self.button(244, y+10, 94, 30, "使用中" if chosen else "切换",
-                        lambda k=key: self.switch_appearance(k), AQUA if chosen else LILAC, BG)
-        if start:
-            self.button(18, 354, 76, 27, "上页", lambda: self.move_appearance(-1))
-        if start+3 < len(models):
-            self.button(274, 354, 76, 27, "下页", lambda: self.move_appearance(1))
-        self.text(19, 399, self.tip or "切换外观不影响语音、模型配置和当前任务", MUTED, 12, limit=330)
+        self.text(19, 163, "桌面角色", WHITE, 14, True)
+        self.text(349, 163, "选择后立即生效", MUTED, 12, False, "e")
+        self.text(19, 287, "键盘配列", WHITE, 14, True)
+        for items, top, active, select in (
+            (models, 182, self.appearance, self.switch_appearance),
+            (KEYBOARDS.items(), 306, self.keyboard, self.choose_keyboard),
+        ):
+            for i, (key, label) in enumerate(items):
+                chosen = key == active
+                self.button(18 + i % 4 * 84, top + i // 4 * 43, 79, 37, label,
+                            lambda k=key, fn=select: fn(k), BG if chosen else WHITE,
+                            AQUA if chosen else CARD)
+        self.text(19, 386, self.tip or "键盘配列应用于所有桌宠角色", MUTED, 12, limit=330)
 
-    def move_appearance(self, delta):
-        self.appearance_page += delta
-        self.draw()
+    def refresh_usage(self):
+        if not self.read_account or self.usage_pending or time.monotonic() < self.usage_next:
+            return
+        self.usage_pending = True
+
+        def worker():
+            try:
+                result = fetch_usage(self.read_account())
+            except Exception:
+                result = None
+            self.usage_queue.put(result)
+
+        def poll():
+            try:
+                self.usage = self.usage_queue.get_nowait()
+            except queue.Empty:
+                self.root.after(100, poll)
+                return
+            self.usage_pending = False
+            self.usage_next = time.monotonic() + 30
+            if self.tab == "对话":
+                self.draw_usage()
+            self.root.after(30050, self.refresh_if_open)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, poll)
+
+    def refresh_if_open(self):
+        if self.tab == "对话":
+            self.refresh_usage()
+
+    def draw_usage(self):
+        self.canvas.delete("usage")
+        before = set(self.canvas.find_all())
+        values = self.usage or ("—",) * 3
+        for i, label in enumerate(("账户余额", "今日请求", "今日 Token")):
+            x = 18 + 112 * i
+            self.box(x, 103, 107, 54, CARD, 10)
+            self.text(x+10, 119, label, MUTED, 11)
+            self.text(x+10, 140, values[i], AQUA if not i else WHITE, 14, True, limit=89)
+        for item in set(self.canvas.find_all()) - before:
+            self.canvas.addtag_withtag("usage", item)
 
     def _close_native(self, event):
         if event.widget is self.root and self.native:
@@ -1045,7 +1104,11 @@ class Companion:
             self.entry.place_forget()
             self.draw_settings()
             return
-        self.body.place(x=p(20), y=p(108), width=p(328), height=p(228 if self.tab == "对话" else 260))
+        chat = self.tab == "对话"
+        if chat:
+            self.draw_usage()
+            self.refresh_usage()
+        self.body.place(x=p(20), y=p(165 if chat else 108), width=p(328), height=p(171 if chat else 260))
         self.fill_body()
         if self.tab == "历史":
             self.entry.place_forget()
