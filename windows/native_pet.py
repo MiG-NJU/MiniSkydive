@@ -30,6 +30,8 @@ KEYBOARDS = {"65": "65%", "98": "98 键", "108": "108 键", "macbook": "MacBook"
 
 
 class NativePet:
+    STARTUP_TIMEOUT = 15
+
     def __init__(self, executable, skin="black", keyboard="65"):
         self.skin = skin
         self.events = queue.SimpleQueue()
@@ -177,7 +179,7 @@ class NativePet:
             elif kind == "exit":
                 self.ready = False
             events.append(event)
-        if not self.ready and time.monotonic() - self.started > 15:
+        if not self.ready and time.monotonic() - self.started > self.STARTUP_TIMEOUT:
             self.close()
         return events
 

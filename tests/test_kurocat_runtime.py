@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes
 import os
+import subprocess
 import time
 
 import pytest
@@ -33,15 +34,39 @@ def window_dpi(pid):
 @pytest.mark.skipif(os.name != "nt" or (not RENDERER.exists() and not os.getenv("REQUIRE_KUROCAT")), reason="requires Windows renderer")
 @pytest.mark.parametrize("skin", PET_MODELS)
 @pytest.mark.parametrize("keyboard", KEYBOARDS)
-def test_real_pet_lifecycle(skin, keyboard):
+def test_real_pet_lifecycle(skin, keyboard, monkeypatch, tmp_path):
+    # Hosted runners may lack GPU acceleration. Keep the software backend and
+    # disposable WebView2 profile confined to the real renderer smoke test.
+    if os.getenv("REQUIRE_KUROCAT"):
+        launch = subprocess.Popen
+
+        def start_renderer(args, **kwargs):
+            kwargs["env"].update(
+                WEBVIEW2_USER_DATA_FOLDER=str(tmp_path / "webview"),
+                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
+                    "--use-gl=angle --use-angle=swiftshader "
+                    "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+                ),
+            )
+            kwargs["stderr"] = None  # pytest captures native startup diagnostics
+            return launch(args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", start_renderer)
+        monkeypatch.setattr(NativePet, "STARTUP_TIMEOUT", 65)
     child = NativePet.launch(skin, keyboard)
     assert child is not None
     try:
-        deadline = time.monotonic() + 16
-        while not child.ready and not child.closed and time.monotonic() < deadline:
-            child.poll()
+        deadline = child.started + child.STARTUP_TIMEOUT - 1
+        while not child.ready:
+            events = child.poll()
+            rc = child.process.poll()
+            if rc is not None or any(e.get("kind") == "exit" for e in events):
+                pytest.fail(f"Renderer exited before first frame: rc={rc}, rect={child.rect}")
+            if child.closed:
+                pytest.fail("Renderer closed during first-frame handshake")
+            if not child.ready and time.monotonic() >= deadline:
+                pytest.fail(f"Renderer alive but first frame timed out, rect={child.rect}")
             time.sleep(.025)
-        assert child.ready, f"First frame failed, child rc={child.process.poll()}"
         l, t, r, b = child.rect
         dpi = window_dpi(child.process.pid)
         print(skin, keyboard, r - l, b - t, "DPI", dpi)
