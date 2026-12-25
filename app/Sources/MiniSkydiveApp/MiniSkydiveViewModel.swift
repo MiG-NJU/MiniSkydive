@@ -67,6 +67,16 @@ final class MiniSkydiveViewModel: ObservableObject {
             }
         }
     }
+    @Published var keepInkUntilCleared: Bool {
+        didSet {
+            overlay.model.keepInkUntilCleared = keepInkUntilCleared
+            if !isSyncingBackendConfig {
+                defaults.set(keepInkUntilCleared, forKey: "ms.keepInkUntilCleared")
+                syncKeepInkToBackend(keepInkUntilCleared)
+            }
+        }
+    }
+    private var isSyncingBackendConfig: Bool = false
 
     // Vision LLM / Realtime API + ASR API config
     @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
@@ -113,6 +123,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
+        self.keepInkUntilCleared = defaults.bool(forKey: "ms.keepInkUntilCleared")
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
@@ -127,6 +138,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.session.delegate = self
 
         overlay.model.routeRepliesToCaptions = routeRepliesToCaptions
+        overlay.model.keepInkUntilCleared = keepInkUntilCleared
         overlay.virtualCursorEnabled = virtualCursorEnabled
         overlay.model.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -268,16 +280,37 @@ final class MiniSkydiveViewModel: ObservableObject {
     func syncConfigFromBackend() async {
         Task { await syncDeviceFromBackend(scanADB: false) }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
+        isSyncingBackendConfig = true
+        defer { isSyncingBackendConfig = false }
         llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
         virtualCursorEnabled = cfg.virtualCursor
+        if defaults.object(forKey: "ms.keepInkUntilCleared") != nil {
+            if keepInkUntilCleared != cfg.keepInkUntilCleared {
+                syncKeepInkToBackend(keepInkUntilCleared)
+            }
+        } else {
+            keepInkUntilCleared = cfg.keepInkUntilCleared
+        }
         asrMode = cfg.asrMode
         asrEndpoint = cfg.asrEndpoint
         asrModel = cfg.asrModel
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
         session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
+    }
+
+    private func syncKeepInkToBackend(_ enabled: Bool) {
+        let url = backendHTTPBase.appendingPathComponent("v1/config")
+        Task {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 4.0
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["keep_ink_until_cleared": enabled])
+            _ = try? await URLSession.shared.data(for: req)
+        }
     }
 
     private var backendHTTPBase: URL {
@@ -379,6 +412,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
                 virtualCursor: virtualCursorEnabled,
+                keepInkUntilCleared: keepInkUntilCleared,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,

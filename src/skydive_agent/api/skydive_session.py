@@ -1017,9 +1017,15 @@ class SkydiveAppSession:
         if not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
         await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
-        # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
+        # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance,
+        # or when keep_ink_until_cleared is enabled.
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
-        if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
+        if (
+            self._has_emitted_ink
+            and not keep_utterance_ink
+            and not self.runtime.cfg.agent.keep_ink_until_cleared
+            and not match_instant_clear(goal)
+        ):
             await self.emit("ink.draw", shape="clear", params={})
         self._utterance_emitted_ink = False
         # Only wait for App ScreenCaptureKit frame on non-macOS or dry-run; on macOS live drive,
