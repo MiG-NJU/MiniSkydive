@@ -21,13 +21,18 @@ RENDERER = Path(__file__).resolve().parent / "kurocat" / "out" / "MiniSkydiveKur
 
 # Only ship trusted renderers. Settings contain a stable ID, never an executable path.
 # Each child must identify itself with the same ID in its ready handshake.
-PET_MODELS = {"black": ("小黑猫", RENDERER)}
+PET_MODELS = {key: (label, RENDERER) for key, label in (
+    ("black", "小黑猫"), ("ragdoll", "布偶猫"), ("orange-tabby", "大橘猫"),
+    ("calico", "三花猫"), ("tuxedo", "奶牛猫"), ("siamese", "暹罗猫"),
+    ("dafeiyu", "大肥鱼"),
+)}
+KEYBOARDS = {"65": "65%", "98": "98 键", "108": "108 键", "macbook": "MacBook"}
 
 
 class NativePet:
     STARTUP_TIMEOUT = 15
 
-    def __init__(self, executable, skin="black"):
+    def __init__(self, executable, skin="black", keyboard="65"):
         self.skin = skin
         self.events = queue.SimpleQueue()
         self.commands = queue.Queue()
@@ -42,7 +47,7 @@ class NativePet:
         self.started = time.monotonic()
         self.rect = None
         self.process = subprocess.Popen(
-            [str(executable), "--miniskydive"],
+            [str(executable), "--miniskydive", skin, keyboard],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -58,14 +63,14 @@ class NativePet:
         threading.Thread(target=self._write, daemon=True, name="pet-writer").start()
 
     @classmethod
-    def launch(cls, skin="black"):
-        if os.name != "nt" or skin not in PET_MODELS:
+    def launch(cls, skin="black", keyboard="65"):
+        if os.name != "nt" or skin not in PET_MODELS or keyboard not in KEYBOARDS:
             return None
         executable = PET_MODELS[skin][1]
         if not executable.is_file():
             return None
         try:
-            return cls(executable, skin)
+            return cls(executable, skin, keyboard)
         except OSError:
             return None
 

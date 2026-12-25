@@ -6,7 +6,7 @@
 
 ### 打包与正式发布
 
-推送到 main 或 dev 会自动构建测试包。正式发布时进入 GitHub Actions 的 Windows installer，选择 Run workflow，在 main 上勾选 publish。构建通过后会自动创建正式标签、上传安装包、ZIP 和校验文件，并设为最新版本。已有版本不会被覆盖。
+推送到 `dev` 会自动测试并构建 Windows 测试包。Fork 仓库仅构建测试包，不发布正式版。推送到 `luckily268/MiniSkydive` 的 `main` 后，Windows installer 工作流会在测试、打包和校验通过后自动创建正式标签，上传安装程序、ZIP 和 SHA-256 校验文件，并设为最新正式版。已有版本不会被覆盖。也可以在 GitHub Actions 中手动运行该工作流，选择 `main` 并勾选 `publish` 才会发布。
 
 版本取最新正式标签的下一个补丁号和源码版本两者中的较大值，跳过预发布标签。未发布的 CI 重建会沿用同一候选版本，用工作流运行编号区分。打包时只写入暂存副本，不会自动提交源码。若要升级主版本或次版本，请同步调整 pyproject.toml 和 src/skydive_agent/__init__.py。发布说明优先读取 docs/releases/vX.Y.Z.md，缺失时由 GitHub 生成。
 

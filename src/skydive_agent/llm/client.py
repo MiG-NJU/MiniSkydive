@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..deepseek_usage import record
+
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
@@ -280,6 +282,7 @@ class UnifiedDualModeLLM:
                     if resp.status_code >= 400:
                         raise FastActionHTTPError(resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
+                    counted = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -295,6 +298,9 @@ class UnifiedDualModeLLM:
                             raise RuntimeError("Fast action LLM stream error")
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
+                            if not counted and self._is_deepseek_api() and type(self.last_usage.get("total_tokens")) is int:
+                                record(sanitize_api_token(self.cfg.api_key()), self.last_usage)
+                                counted = True
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
@@ -355,6 +361,8 @@ class UnifiedDualModeLLM:
         data = resp.json()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage
+        if self._is_deepseek_api() and usage:
+            record(sanitize_api_token(self.cfg.api_key()), usage)
         choices = data.get("choices") or []
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""

@@ -37,6 +37,7 @@ for file in MiniSkydiveKuro.exe KUROCAT_LICENSE.txt THREE_LICENSE.txt THIRD_PART
 done
 cp "$ROOT/windows/layered.py" "$PKG/windows/layered.py"
 cp "$ROOT/windows/preview.bat" "$PKG/windows/preview.bat"
+cp "$ROOT/windows/account_usage.py" "$PKG/windows/account_usage.py"
 cp "$ROOT/windows/pet_bubbles.py" "$PKG/windows/pet_bubbles.py"
 cp "$ROOT/windows/uninstall.ps1" "$PKG/windows/uninstall.ps1"
 cp "$ROOT/windows/install_windows.bat" "$PKG/windows/install_windows.bat"
