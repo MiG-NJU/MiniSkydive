@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -678,3 +679,430 @@ def test_linux_sync_runtime_config_applies_virtual_cursor(monkeypatch: Any) -> N
     client._sync_runtime_config_from_backend()
 
     assert client.virtual_cursor_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Linux Client Parity (PR #8 Stop Semantics, PR #9 Frame Publisher, PR #10 Reconnect)
+#    & Linux GlobalEscMonitor
+# ---------------------------------------------------------------------------
+def test_linux_offline_enter_keeps_input_without_queuing_it() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    try:
+        client.entry.insert(0, "open browser")
+        client._on_submit_text()
+        assert client.entry.get() == "open browser"
+        assert "disconnected" in client.caption_lbl.get().lower()
+    finally:
+        client._quit_app()
+
+
+def test_linux_cross_thread_send_is_bound_to_its_original_connection_queue() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    try:
+        async def _check() -> None:
+            loop = asyncio.get_running_loop()
+            client.net_loop = loop
+            first_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            second_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            client.out_queue = first_q
+
+            assert client._post_net("json", {"type": "input.text.append", "data": {"text": "old"}}) is True
+            # Simulate reconnect swapping out_queue before the scheduled callback runs
+            client.out_queue = second_q
+            await asyncio.sleep(0)
+
+            assert first_q.qsize() == 1
+            assert second_q.qsize() == 0
+
+            client.out_queue = None
+            assert client._post_net("json", {"type": "input.text.append", "data": {"text": "drop"}}) is False
+
+        asyncio.run(_check())
+    finally:
+        client._quit_app()
+
+
+def test_linux_concurrent_frame_producers_send_distinct_paired_ids() -> None:
+    from linux import miniskydive_linux as mod
+
+    async def _check() -> None:
+        first_binary = asyncio.Event()
+        unblock = asyncio.Event()
+        sent: list[Any] = []
+
+        class _Socket:
+            async def send(self, value: Any) -> None:
+                sent.append(value)
+                if len(sent) == 1:
+                    first_binary.set()
+                    await unblock.wait()
+
+        pub = mod._FramePublisher(_Socket(), time.monotonic())
+        streaming = ScreenFrame(jpeg_bytes=b"ordinary-image", width=4, height=4)
+        requested = ScreenFrame(jpeg_bytes=b"requested-image", width=5, height=5)
+        video_task = asyncio.create_task(pub.publish(streaming, "media.frame.meta", change_ratio=0.1))
+        await first_binary.wait()
+        fresh_task = asyncio.create_task(pub.publish(requested, "media.frame.result", request_id="r1", ok=True))
+        await asyncio.sleep(0)
+        assert len(sent) == 1
+        unblock.set()
+        await asyncio.gather(video_task, fresh_task)
+
+        b1, meta, b2, result = sent
+        assert mod.MEDIA_HEADER.unpack_from(b1)[2] == json.loads(meta)["data"]["seq"] == 1
+        assert mod.MEDIA_HEADER.unpack_from(b2)[2] == json.loads(result)["data"]["seq"] == 2
+        assert b1[mod.MEDIA_HEADER.size :] == streaming.jpeg_bytes
+        assert b2[mod.MEDIA_HEADER.size :] == requested.jpeg_bytes
+        assert pub.latest is not None and pub.latest.seq == 2
+
+    asyncio.run(_check())
+
+
+def test_linux_active_backend_phase_keeps_stop_visible() -> None:
+    import queue as _q
+    from threading import Event
+    from unittest.mock import Mock
+
+    for phase in ("Action", "Planning", "Tool", "Search", "Opening"):
+        client = MiniSkydiveLinuxClient.__new__(MiniSkydiveLinuxClient)
+        client.ui_queue = _q.Queue()
+        client.state_lbl, client.dot_lbl, client.stop_btn = Mock(), Mock(), Mock()
+        client.dpi_scale = 1.0
+        client.entry = Mock()
+        client.task_active = False
+        client.stop_flag = Event()
+        client.stop_flag.set()
+        client._caption_expiry = 0.0
+        client._cursor_visible = False
+
+        client.ui_queue.put(("status", ("Working", phase)))
+        client._ui_tick()
+        client.state_lbl.configure.assert_called_with(text=phase.upper())
+        client.stop_btn.pack.assert_called_once()
+        assert client.task_active is True
+
+        client.ui_queue.put(("status", ("Listening", None)))
+        client._ui_tick()
+        client.stop_btn.pack_forget.assert_called_once()
+        assert client.task_active is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux evdev/X11 Esc monitor")
+def test_linux_evdev_esc_monitor_detects_single_double_and_suppresses_synthetic(monkeypatch: Any) -> None:
+    import os
+    import struct
+    from skydive_agent.actions import esc_monitor, linux_executor
+
+    rfd, wfd = os.pipe()
+    os.set_blocking(rfd, False)
+    monkeypatch.setattr(esc_monitor, "_open_linux_evdev_keyboards", lambda: [rfd])
+    monkeypatch.setattr(linux_executor, "_LAST_SYNTHETIC_ESC_AT", 0.0)
+
+    def _ev(ev_type: int, code: int, value: int) -> bytes:
+        return struct.pack(esc_monitor._LINUX_INPUT_EVENT_FMT, 0, 0, ev_type, code, value)
+
+    async def _check() -> None:
+        loop = asyncio.get_running_loop()
+        events: list[bool] = []
+        ev_flag = asyncio.Event()
+
+        def _on_esc(is_double: bool) -> None:
+            events.append(is_double)
+            ev_flag.set()
+
+        mon = esc_monitor.GlobalEscMonitor(loop, _on_esc, double_window_s=0.65)
+        assert mon.start() is True
+        assert mon.backend_name == "linux_evdev"
+        try:
+            # 1. Non-Esc key + Esc release + Esc repeat are ignored; physical Esc press fires single
+            os.write(wfd, _ev(1, 30, 1) + _ev(1, 1, 0) + _ev(1, 1, 2) + _ev(1, 1, 1))
+            await asyncio.wait_for(ev_flag.wait(), timeout=1.5)
+            assert events == [False]
+
+            # 2. Second physical Esc press within double_window_s fires double=True
+            ev_flag.clear()
+            os.write(wfd, _ev(1, 1, 1))
+            await asyncio.wait_for(ev_flag.wait(), timeout=1.5)
+            assert events == [False, True]
+
+            # 3. Synthetic Esc from LinuxExecutor is suppressed
+            linux_executor.note_synthetic_linux_esc()
+            os.write(wfd, _ev(1, 1, 1))
+            await asyncio.sleep(0.12)
+            assert events == [False, True]
+        finally:
+            mon.stop()
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+
+    asyncio.run(_check())
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux-only Esc monitor")
+def test_linux_esc_monitor_handles_headless_without_display(monkeypatch: Any) -> None:
+    from skydive_agent.actions import esc_monitor
+
+    monkeypatch.setattr(esc_monitor, "_open_linux_evdev_keyboards", lambda: [])
+    monkeypatch.delenv("DISPLAY", raising=False)
+
+    async def _check() -> None:
+        mon = esc_monitor.GlobalEscMonitor(asyncio.get_running_loop(), lambda _d: None)
+        assert mon.start() is False
+        mon.stop()
+
+    asyncio.run(_check())
+
+
+def test_macos_esc_monitor_uses_kcf_runloop_common_modes(monkeypatch: Any) -> None:
+    import types
+    from skydive_agent.actions import esc_monitor
+
+    added_modes: list[object] = []
+    stop_runloop = threading.Event()
+    fake_quartz = types.SimpleNamespace(
+        kCGEventTapDisabledByTimeout=1,
+        kCGEventTapDisabledByUserInput=2,
+        kCGEventKeyDown=10,
+        kCGKeyboardEventKeycode=9,
+        kCGEventSourceUserData=42,
+        kCGSessionEventTap=0,
+        kCGHeadInsertEventTap=0,
+        kCGEventTapOptionListenOnly=1,
+        kCFRunLoopCommonModes="kCFRunLoopCommonModes_sentinel",
+        CGEventMaskBit=lambda x: 1 << x,
+        CGEventTapCreate=lambda *_a: "tap_obj",
+        CFMachPortCreateRunLoopSource=lambda *_a: "src_obj",
+        CFRunLoopGetCurrent=lambda: "rl_obj",
+        CFRunLoopAddSource=lambda _rl, _src, mode: added_modes.append(mode),
+        CGEventTapEnable=lambda *_a: None,
+        CFRunLoopRun=lambda: stop_runloop.wait(timeout=2.0),
+        CFRunLoopStop=lambda _rl: stop_runloop.set(),
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
+    monkeypatch.setattr(esc_monitor.sys, "platform", "darwin")
+
+    async def _check() -> None:
+        mon = esc_monitor.GlobalEscMonitor(asyncio.get_running_loop(), lambda _d: None)
+        try:
+            assert mon.start() is True
+            assert mon.backend_name == "macos_quartz"
+            assert added_modes == ["kCFRunLoopCommonModes_sentinel"]
+        finally:
+            mon.stop()
+
+    asyncio.run(_check())
+
+
+def test_linux_session_request_cmd_suppresses_synthetic_esc_across_processes(monkeypatch: Any) -> None:
+    from skydive_agent.actions import linux_executor
+    from skydive_agent.api import skydive_session
+    from skydive_agent.api.skydive_session import SkydiveAppSession
+
+    assert SkydiveAppSession._command_line_presses_esc("press esc") is True
+    assert SkydiveAppSession._command_line_presses_esc("press ctrl+escape") is True
+    assert SkydiveAppSession._command_line_presses_esc("press cmd+l") is False
+    assert SkydiveAppSession._command_line_presses_esc('type "escape"') is False
+
+    monkeypatch.setattr(skydive_session.sys, "platform", "linux")
+    monkeypatch.setattr(linux_executor, "_LAST_SYNTHETIC_ESC_AT", 0.0)
+    monkeypatch.setattr(linux_executor, "_SYNTHETIC_ESC_INFLIGHT", 0)
+    monkeypatch.setattr(linux_executor, "_SYNTHETIC_ESC_DEADLINE", 0.0)
+
+    sess = object.__new__(SkydiveAppSession)
+    sess._pending = {}
+    observed_while_inflight: list[bool] = []
+
+    async def _fake_emit(etype: str, **data: Any) -> None:
+        assert etype == "computer.commands"
+        observed_while_inflight.append(linux_executor.recent_synthetic_linux_esc(window_s=0.0))
+        cid = data["cmds"][0]["cmd_id"]
+        sess._resolve(cid, {"ok": True})
+
+    sess.emit = _fake_emit  # type: ignore[method-assign]
+
+    async def _check() -> None:
+        assert linux_executor.recent_synthetic_linux_esc() is False
+        # Non-Esc command does NOT suppress physical Esc
+        await sess.request_cmd("c1", {"cmd_id": "c1", "line": "press cmd+l"})
+        assert observed_while_inflight == [False]
+        assert linux_executor.recent_synthetic_linux_esc() is False
+
+        # Esc command suppresses Brain-side monitor while in-flight and during short tail window
+        await sess.request_cmd("c2", {"cmd_id": "c2", "line": "press esc"})
+        assert observed_while_inflight == [False, True]
+        assert linux_executor._SYNTHETIC_ESC_INFLIGHT == 0
+        assert linux_executor.recent_synthetic_linux_esc(window_s=0.25) is True
+
+    asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
+# 7. Linux HUD Ink Overlay (pen / marker / path / positioned label / ripple / clear)
+# ---------------------------------------------------------------------------
+def test_linux_ink_command_parsing_pen_marker_label_caption_and_clear() -> None:
+    from linux.miniskydive_linux import _parse_ink_command
+
+    pen = _parse_ink_command(
+        {
+            "shape": "pen",
+            "color": "coral",
+            "ttl_ms": 12000,
+            "params": {"norm_points": [[0.1, 0.2], [0.5, 0.5]], "width": 6},
+        },
+        1920,
+        1080,
+    )
+    assert pen == {
+        "op": "stroke",
+        "shape": "pen",
+        "points": [[192.0, 216.0], [960.0, 540.0]],
+        "color": "#FF685C",
+        "width": 6.0,
+        "alpha": 0.92,
+        "ttl_s": 12.0,
+    }
+
+    marker = _parse_ink_command(
+        {
+            "shape": "marker",
+            "color": "amber",
+            "params": {"points": [[100, 100], [500, 100]], "frame_w": 1000, "frame_h": 500},
+        },
+        2000,
+        1000,
+    )
+    assert marker is not None
+    assert marker["op"] == "stroke"
+    assert marker["shape"] == "marker"
+    assert marker["color"] == "#FFB547"
+    assert marker["alpha"] == 0.38
+    assert marker["width"] == 22.0
+    assert marker["points"] == [[200.0, 200.0], [1000.0, 200.0]]
+
+    lbl = _parse_ink_command(
+        {
+            "shape": "label",
+            "color": "#22D3EE",
+            "params": {"nx": 0.25, "ny": 0.5, "text": "点这里", "bg": False},
+        },
+        1600,
+        900,
+    )
+    assert lbl is not None
+    assert lbl["op"] == "label"
+    assert (lbl["x"], lbl["y"]) == (400, 450)
+    assert lbl["text"] == "点这里"
+    assert lbl["color"] == "#22D3EE"
+    assert lbl["bg"] is False
+
+    assert _parse_ink_command({"shape": "caption", "params": {"text": "底部字幕"}}, 1600, 900) == {
+        "op": "caption",
+        "text": "底部字幕",
+        "ttl_ms": 10000,
+    }
+    assert _parse_ink_command({"shape": "clear", "params": {}}, 1600, 900) == {"op": "clear"}
+
+
+def test_linux_client_dispatches_ink_strokes_positioned_labels_and_clear() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    try:
+        # 1. With active overlay backend: strokes, labels, ripples, and clear are forwarded
+        sent: list[dict[str, Any]] = []
+        client._ink_overlay.send = lambda cmd: (sent.append(cmd) or True)  # type: ignore[method-assign]
+        client.ui_queue.put(
+            (
+                "ink",
+                {
+                    "shape": "pen",
+                    "color": "sky",
+                    "params": {"norm_points": [[0.2, 0.2], [0.4, 0.4]]},
+                },
+            )
+        )
+        client.ui_queue.put(
+            (
+                "ink",
+                {
+                    "shape": "label",
+                    "color": "emerald",
+                    "params": {"nx": 0.5, "ny": 0.25, "text": "Save button"},
+                },
+            )
+        )
+        client.ui_queue.put(("ripple", (320, 240)))
+        client._ui_tick()
+        assert [c["op"] for c in sent] == ["stroke", "label", "ripple"]
+        assert len(client._active_ink) == 2
+        assert client.caption_lbl.get() == ""  # positioned label did not clobber bottom caption
+
+        # Clear empties ink and notifies overlay
+        client.ui_queue.put(("ink", {"shape": "clear", "params": {}}))
+        client._ui_tick()
+        assert sent[-1] == {"op": "clear"}
+        assert client._active_ink == []
+
+        # 2. Without GTK overlay backend: positioned label falls back to positioned Tk window
+        client._ink_overlay.send = lambda _cmd: False  # type: ignore[method-assign]
+        client.ui_queue.put(
+            (
+                "ink",
+                {
+                    "shape": "label",
+                    "color": "rose",
+                    "params": {"nx": 0.5, "ny": 0.5, "text": "Here"},
+                },
+            )
+        )
+        client._ui_tick()
+        assert len(client._fallback_label_wins) == 1
+        lw, _ = client._fallback_label_wins[0]
+        assert str(lw.config_kwargs.get("geometry", "")).startswith("+")
+        client._on_stop_clicked()
+        assert client._fallback_label_wins == []
+    finally:
+        client._quit_app()
+
+
+def test_linux_ink_overlay_lazy_process_roundtrip(tmp_path: Path, monkeypatch: Any) -> None:
+    from linux.miniskydive_linux import _LinuxInkOverlay
+
+    log_file = tmp_path / "ink_cmds.jsonl"
+    helper = tmp_path / "fake_ink_helper.py"
+    helper.write_text(
+        "import sys\n"
+        "sys.stdout.buffer.write(b'INK_OK\\n')\n"
+        "sys.stdout.buffer.flush()\n"
+        f"out = open({str(log_file)!r}, 'w', encoding='utf-8')\n"
+        "for line in sys.stdin:\n"
+        "    out.write(line)\n"
+        "    out.flush()\n"
+        "out.close()\n"
+    )
+    monkeypatch.setenv("DISPLAY", ":0")
+    ov = _LinuxInkOverlay(origin_x=0, origin_y=0, width=1280, height=720, enabled=True, helper=helper)
+    ov._find_gtk_python = lambda: sys.executable  # type: ignore[method-assign]
+    try:
+        # `clear` before any drawing must be a no-op and never spawn the helper process.
+        assert ov.send({"op": "clear"}) is True
+        assert ov._proc is None
+        assert ov.send({"op": "stroke", "points": [[10, 10], [50, 50]], "color": "#FF685C"}) is True
+        assert ov._proc is not None
+        assert ov.send({"op": "clear"}) is True
+    finally:
+        ov.close()
+    lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert [x["op"] for x in lines] == ["stroke", "clear"]
