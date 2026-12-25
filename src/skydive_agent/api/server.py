@@ -195,6 +195,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                "keep_ink_until_cleared": bool(rt.cfg.agent.keep_ink_until_cleared),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -256,6 +257,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if vcur_in is None and isinstance(body.get("agent"), dict):
             vcur_in = body["agent"].get("virtual_cursor")
 
+        keep_ink_in = body.get("keep_ink_until_cleared")
+        if keep_ink_in is None and isinstance(body.get("agent"), dict):
+            keep_ink_in = body["agent"].get("keep_ink_until_cleared")
+
         cap_in = dict(body.get("capture")) if isinstance(body.get("capture"), dict) else {}
         if "max_edge" not in cap_in and body.get("watch_max_edge") is not None:
             cap_in["max_edge"] = body.get("watch_max_edge")
@@ -266,6 +271,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if isinstance(keep_ink_in, bool):
+                r.cfg.agent.keep_ink_until_cleared = keep_ink_in
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))

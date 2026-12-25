@@ -504,7 +504,10 @@ struct FloatingCompanionView: View {
             Divider()
             HStack(spacing: 10) {
                 Toggle("Captions for Replies", isOn: $vm.routeRepliesToCaptions)
-                    .frame(width: 196)
+                    .fixedSize()
+                Toggle("Keep Ink", isOn: $vm.keepInkUntilCleared)
+                    .fixedSize()
+                    .help("Keep drawn ink and labels visible across turns until manually cleared")
                 Spacer()
                 Button { vm.overlay.clearInk() } label: {
                     Label("Clear Ink", systemImage: "eraser")

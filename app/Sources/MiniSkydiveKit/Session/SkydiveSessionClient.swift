@@ -147,6 +147,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
+                keepInkUntilCleared: (obj["keep_ink_until_cleared"] as? Bool) ?? false,
                 asrMode: (asr["mode"] as? String) ?? "local",
                 asrEndpoint: (asr["endpoint"] as? String) ?? "https://api.siliconflow.cn/v1/audio/transcriptions",
                 asrModel: (asr["model"] as? String) ?? "FunAudioLLM/SenseVoiceSmall",
@@ -167,6 +168,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         llmToken: String?,
         clearLLMToken: Bool,
         virtualCursor: Bool = true,
+        keepInkUntilCleared: Bool? = nil,
         asrMode: String,
         asrEndpoint: String,
         asrModel: String,
@@ -180,6 +182,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
             "virtual_cursor": virtualCursor,
         ]
+        if let keepInkUntilCleared {
+            payload["keep_ink_until_cleared"] = keepInkUntilCleared
+        }
         if clearLLMToken {
             payload["token"] = ""
         } else if let tok = llmToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
@@ -218,6 +223,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: llmModel,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
                 virtualCursor: virtualCursor,
+                keepInkUntilCleared: keepInkUntilCleared ?? false,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,

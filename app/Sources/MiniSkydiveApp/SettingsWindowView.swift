@@ -182,6 +182,7 @@ struct SettingsWindowView: View {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
+                Toggle("Keep drawn ink & labels until manually cleared", isOn: $vm.keepInkUntilCleared)
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
             }
         }
