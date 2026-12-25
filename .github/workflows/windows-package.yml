@@ -16,18 +16,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build pinned KuroCat renderer
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Pillow
+      - name: Build embedded black cat
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File windows/kurocat/build.ps1
+        run: ./windows/kurocat/build.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: MiniSkydive-KuroCat-renderer-${{ github.run_number }}
           retention-days: 14
           if-no-files-found: error
-          path: |
-            windows/kurocat/MiniSkydivePet.exe
-            windows/kurocat/KUROCAT_LICENSE.txt
-            windows/kurocat/KUROCAT_UPSTREAM_README.md
+          path: windows/kurocat/out/
 
   package:
     runs-on: windows-latest
