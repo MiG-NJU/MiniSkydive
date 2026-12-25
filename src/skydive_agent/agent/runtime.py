@@ -41,6 +41,11 @@ from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+# Actions that are legitimately repeated in a row while making progress (scrolling a page, pressing
+# Down/Tab, typing). Repeating one of these twice is NOT a stuck toggle loop.
+_REPEATABLE_GUI_VERBS = frozenset({
+    "scroll", "press", "hotkey", "type", "move", "drag", "stroke", "circle", "ellipse",
+})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -976,17 +981,24 @@ class SkyDiveRuntime:
         pending_fast_summary = ""
         post_action_stale_note = ""
         recent_signatures: list[str] = []
+        recent_repeatable: list[bool] = []
         consecutive_waits = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
 
-        def _detect_cycle(sigs: list[str]) -> int:
+        def _detect_cycle(sigs: list[str], repeatable: list[bool] | None = None) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
             for k in (1, 2, 3):
-                if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
-                    return k
+                if len(sigs) < 2 * k or sigs[-k:] != sigs[-2 * k : -k]:
+                    continue
+                if k == 1 and repeatable and repeatable[-1]:
+                    # Benign repeatable actions need 4 identical steps in a row before counting as a
+                    # stuck loop; the fast-burst cap still bounds longer sequences.
+                    if len(sigs) < 4 or len(set(sigs[-4:])) != 1 or not all(repeatable[-4:]):
+                        continue
+                return k
             return 0
 
         try:
@@ -1426,11 +1438,19 @@ class SkyDiveRuntime:
                         burst_steps = max(1, self.cfg.agent.fast_burst_max_steps - 2)
                 else:
                     consecutive_waits = 0
+                    step_verbs = [
+                        r.command.verb.lower()
+                        for r in step_results
+                        if r.command.verb.lower() not in ("say", "done", "noop", "escalate", "wait", *_OVERLAY_VERBS)
+                    ]
+                    step_repeatable = bool(step_verbs) and all(v in _REPEATABLE_GUI_VERBS for v in step_verbs)
                     if had_gui_action and step_signature:
                         recent_signatures.append(step_signature)
+                        recent_repeatable.append(step_repeatable)
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
-                    cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
+                            recent_repeatable = recent_repeatable[-8:]
+                    cycle_len = _detect_cycle(recent_signatures, recent_repeatable) if had_gui_action else 0
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
@@ -1548,10 +1568,20 @@ class SkyDiveRuntime:
                 #     so real-time dynamic apps/games have ZERO visual blind spots.
                 # ============================================================
                 if cycle_len > 0:
-                    loop_note = (
-                        f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
-                        "Abandon this failing sequence and choose a completely different strategy toward the main goal."
-                    )
+                    if cycle_len == 1 and recent_repeatable and recent_repeatable[-1]:
+                        run_len = 1
+                        while run_len < len(recent_signatures) and recent_signatures[-1 - run_len] == recent_signatures[-1]:
+                            run_len += 1
+                        loop_note = (
+                            f"Fast executor repeated the same action {run_len} times in a row ({recent_signatures[-1]}). "
+                            "Check the latest screenshot: if it is making progress (e.g. scrolling/navigating through content), "
+                            "continue with the next step; otherwise switch to a different strategy."
+                        )
+                    else:
+                        loop_note = (
+                            f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
+                            "Abandon this failing sequence and choose a completely different strategy toward the main goal."
+                        )
                 elif consecutive_waits >= 6:
                     loop_note = (
                         f"Fast executor waited {consecutive_waits} consecutive steps without acting. "
@@ -1626,6 +1656,7 @@ class SkyDiveRuntime:
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()
+                    recent_repeatable.clear()
                     consecutive_waits = 0
                     from_reflect = True
                     if report.evicted_before_call:
