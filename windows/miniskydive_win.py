@@ -377,6 +377,7 @@ class MiniSkydiveWindowsClient:
         self._live_state_event: asyncio.Event | None = None
         self.stop_flag = threading.Event()
 
+        self._mic_deadline: float | None = None
         self.live_on = False
         self.standby = False
         self._want_standby = False
@@ -590,7 +591,10 @@ class MiniSkydiveWindowsClient:
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _send_text(self, txt: str) -> bool:
-        return self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        sent = self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        if sent and txt.strip() and self._mic_enabled:
+            self._reset_mic_deadline()
+        return sent
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink()
@@ -640,9 +644,21 @@ class MiniSkydiveWindowsClient:
     def _mic_enabled(self) -> bool:
         return self.live_on or self.standby
 
+    def _reset_mic_deadline(self) -> None:
+        self._mic_deadline = time.monotonic() + 120.0
+
+    def _check_mic_idle(self, now: float) -> None:
+        if self._mic_enabled and self._mic_deadline is not None and now >= self._mic_deadline:
+            # Stop both capture and wake-word standby, without sending a task cancellation.
+            self._mute_mic(idle=True)
+
     def _apply_live_state(self, on: bool, *, standby: bool = False, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
         self.standby = standby and not on
+        if not self._mic_enabled:
+            self._mic_deadline = None
+        elif self._mic_deadline is None:
+            self._reset_mic_deadline()
         if self.panel:
             self.panel.set_live(self.live_on, standby=self.standby)
             self._apply_status_badge(status_hint or self.status_label)
@@ -662,12 +678,14 @@ class MiniSkydiveWindowsClient:
         else:
             self._want_standby = False
             self._post_net("json", {"type": "live.start", "data": {}})
+            self._reset_mic_deadline()
             self._apply_live_state(True, status_hint="Listening")
 
-    def _mute_mic(self, *, standby: bool = False) -> None:
+    def _mute_mic(self, *, standby: bool = False, idle: bool = False) -> None:
         self._want_standby = standby and self._can_standby()
         self._apply_live_state(False, status_hint="Paused")
-        self._post_net("json", {"type": "live.standby" if self._want_standby else "live.stop", "data": {}})
+        data = {"reason": "idle_timeout"} if idle else {}
+        self._post_net("json", {"type": "live.standby" if self._want_standby else "live.stop", "data": data})
 
     def _receive_live_state(self, data: dict[str, Any]) -> None:
         on = bool(data.get("on"))
@@ -679,6 +697,8 @@ class MiniSkydiveWindowsClient:
             return
         if standby and (not self._want_standby or not self._can_standby()):
             return
+        if data.get("awakened") or ((on or standby) and not self._mic_enabled):
+            self._reset_mic_deadline()
         self.live_on, self.standby = on, standby
         self._want_standby = standby
         if self._live_state_event is not None:
@@ -1410,6 +1430,7 @@ class MiniSkydiveWindowsClient:
         elif self._cursor_item_ids and now >= self._cursor_expiry:
             self._clear_virtual_cursor()
 
+        self._check_mic_idle(time.monotonic())
         if self._caption_ids and now >= self._caption_expiry:
             for cid in self._caption_ids:
                 self.canvas.delete(cid)
@@ -1425,6 +1446,11 @@ class MiniSkydiveWindowsClient:
         # Only task.updated supplies the confirmed prompt. Never enqueue partial speech.
         if data.get("who", data.get("role", "user")) != "user":
             return
+        # Count detected user speech and non-empty transcripts, never raw audio,
+        # assistant responses, screenshots or task progress.
+        if ((kind == "live.activity" and data.get("active"))
+                or (kind == "live.transcript" and (data.get("text") or "").strip())):
+            self._reset_mic_deadline()
         if kind == "live.activity":
             active = bool(data.get("active"))
         else:
@@ -1830,6 +1856,7 @@ class MiniSkydiveWindowsClient:
                     self._want_standby = self._can_standby()
                 self.live_on = False
                 self.standby = False
+                self._mic_deadline = None
                 self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 

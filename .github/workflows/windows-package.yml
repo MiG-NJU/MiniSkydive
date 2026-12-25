@@ -55,7 +55,7 @@ jobs:
           cache: false
       - run: python -m pip install -e ".[dev]" uv mss
       - run: python -m pip install --no-deps silero-vad
-      - run: python -m pytest -q tests/test_windows_capture_consistency.py tests/test_windows_tab_target.py tests/test_windows_duplex_voice.py tests/test_windows_companion.py tests/test_windows_wake_updates.py
+      - run: python -m pytest -q tests/test_windows_capture_consistency.py tests/test_windows_tab_target.py tests/test_windows_duplex_voice.py tests/test_windows_companion.py tests/test_windows_wake_updates.py tests/test_long_tasks.py tests/test_memory_and_history.py
       - uses: actions/download-artifact@v4
         with:
           name: MiniSkydive-KuroCat-renderer-${{ github.run_number }}

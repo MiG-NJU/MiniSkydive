@@ -570,10 +570,10 @@ class RealtimeSessionBridge:
         if self._turn_cancelled:
             return
         self._step_count += 1
-        max_steps = max(1, self._get_max_steps())
+        max_steps = self._get_max_steps()
 
         if self._turn_acted_gui and not self._turn_saw_terminal:
-            if self._step_count >= max_steps:
+            if max_steps > 0 and self._step_count >= max_steps:
                 if self._active_turn_opened_task:
                     self._active_turn_opened_task = False
                     await self._close_task("max_steps", "max_steps")
@@ -589,8 +589,9 @@ class RealtimeSessionBridge:
                 return
             self._reset_turn_state(reset_steps=False)
             await self._set_label("Working", "Action")
+            progress = f"{self._step_count}/{max_steps}" if max_steps > 0 else str(self._step_count)
             cont_prompt = (
-                f"[Step {self._step_count}/{max_steps} executed. Inspect the updated screen above: "
+                f"[Step {progress} executed. Inspect the updated screen above: "
                 'emit the next required action line(s), or `done "completed"` if the goal is achieved.]'
             )
             if self.provider == "openai_realtime":
