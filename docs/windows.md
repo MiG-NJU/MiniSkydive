@@ -33,3 +33,12 @@ In newly written JSONL, use **event_id** for identity, **writer_id** to group
 records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
+
+## Multi-monitor capture & clicks (Windows)
+
+By default MiniSkydive captures and clicks the **primary** display. To point it at another screen on multi-monitor setups, set the display selector (also live-editable via `POST /v1/config` with `{"capture": {"display": ...}}`). The selector applies to local runtime capture, `/v1/session` (web console / headless), the MCP server (`SKYDIVE_WATCH_DISPLAY`, default `primary`) and the Windows companion client (which re-syncs `capture.display` from `/v1/config` on connect):
+
+- `config.toml` → `[agent] watch_display = "primary"` (default) / `"all"` (whole virtual desktop) / `"0"`, `"1"`, … (0-based monitor index in the current `EnumDisplayMonitors` enumeration order; Windows does not document that order and it can change after hot-plug / rearrangement — inspect `GET /v1/config` → `capture.displays` for the current list with bounds, primary flag and device name).
+- `/v1/config` → `capture.display` accepts the same values (`"primary"` | `"all"` | `"0"`, `"1"`, …; integers are accepted too). The GET response also includes `capture.displays` (current Windows monitors; `[]` on other platforms).
+
+Screenshots come from the selected display and model coordinates are always interpreted in that screenshot's pixel space, so a secondary monitor left of / above the primary (negative desktop coordinates) hits the right pixels too. `"all"` stitches the whole virtual desktop (gaps between non-aligned monitors show up black; clicking a gap is undefined) — use it only when the model should see every screen at once. If the selected monitor is missing / out of range, keyboard, app and URL actions still work while coordinate actions fail with a clear error (the Windows client falls back to the primary display). The Windows companion has no UI toggle for `capture.display` yet, its ink / virtual-cursor overlay is still drawn on the primary display, and monitor indices are enumeration-order positions rather than stable IDs across hot-plug.

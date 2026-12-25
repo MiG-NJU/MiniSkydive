@@ -24,3 +24,12 @@ cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
 ```
+
+## 多显示器抓屏与点击（Windows）
+
+默认抓取并点击**主屏**。多显示器环境下可用显示选择器切换目标屏（也可通过 `POST /v1/config` 的 `{"capture": {"display": ...}}` 实时修改）。该选择器对本地 runtime 抓屏、`/v1/session`（Web Console / headless）、MCP 服务器（环境变量 `SKYDIVE_WATCH_DISPLAY`，默认 `primary`）与 Windows 客户端（连接时从 `/v1/config` 重新同步 `capture.display`）都生效：
+
+- `config.toml` → `[agent] watch_display = "primary"`（默认）/ `"all"`（整个虚拟桌面）/ `"0"`、`"1"`…（当前 `EnumDisplayMonitors` 枚举顺序的 0-based 显示器序号；Windows 不保证该顺序，热插拔/重排后可能变化——用 `GET /v1/config` 的 `capture.displays` 查看当前列表，含边界、主屏标志与设备名）。
+- `/v1/config` → `capture.display` 接受同样的值（`"primary"` | `"all"` | `"0"`、`"1"`…；也接受整数）；GET 响应还包含 `capture.displays`（Windows 当前显示器清单，其他平台为空数组）。
+
+截图为所选显示器的画面，模型坐标始终按该截图的像素空间换算，所以副屏在主屏左侧/上方（桌面坐标为负）也能点准。`"all"` 会把整个虚拟桌面拼成一张图（未对齐的显示器之间会露出黑块，点击死区行为未定义），仅在需要模型一次看全屏时使用。若所选显示器缺失/序号越界，键盘、应用与 URL 动作仍可用，坐标动作会给出明确错误（Windows 客户端回退主屏）。Windows 客户端界面暂未提供该开关，其墨迹/虚拟光标覆盖层仍画在主屏上，且显示器序号是枚举位置而非热插拔后稳定的 ID。

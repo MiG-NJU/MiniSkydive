@@ -22,10 +22,11 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image
 
+from ..config import normalize_capture_display
 from ..types import ActionCommand, ActionResult, ScreenFrame
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
@@ -58,6 +59,7 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+MONITORINFOF_PRIMARY = 0x00000001
 
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
@@ -625,6 +627,20 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
+        ("szDevice", ctypes.c_wchar * 32),
+    ]
+
+
 _DPI_INITIALIZED = False
 
 
@@ -687,6 +703,72 @@ def get_windows_virtual_bounds() -> tuple[int, int, int, int]:
     return (vx, vy, vw, vh)
 
 
+def list_windows_monitors() -> list[dict[str, Any]]:
+    """Enumerate physical displays via `EnumDisplayMonitors` in virtual-screen physical pixels.
+
+    Returns dicts with `left`/`top`/`width`/`height`/`is_primary`/`device`, in `EnumDisplayMonitors`
+    callback order (the same order as `mss.monitors[1:]`). Empty list when unavailable (non-Windows
+    or enumeration failure), so callers can fall back to the primary-display bounds.
+    """
+    if sys.platform != "win32":
+        return []
+    enable_windows_dpi_awareness()
+    monitors: list[dict[str, Any]] = []
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        proc_cls = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+        proc_type = proc_cls(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p)
+
+        def _callback(hmonitor: Any, _hdc: Any, lprc: Any, _data: Any) -> int:
+            rect = lprc.contents
+            info = _MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            user32.GetMonitorInfoW(hmonitor, ctypes.byref(info))
+            monitors.append(
+                {
+                    "left": int(rect.left),
+                    "top": int(rect.top),
+                    "width": int(rect.right - rect.left),
+                    "height": int(rect.bottom - rect.top),
+                    "is_primary": bool(info.dwFlags & MONITORINFOF_PRIMARY),
+                    "device": str(info.szDevice),
+                }
+            )
+            return 1
+
+        user32.EnumDisplayMonitors(None, None, proc_type(_callback), 0)
+    except Exception:
+        return []
+    return [m for m in monitors if m["width"] > 0 and m["height"] > 0]
+
+
+def get_windows_display_bounds(display: str = "primary") -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` physical pixels of the selected Windows display.
+
+    `display` accepts `'primary'` (default main display), `'all'` (entire virtual desktop), or a
+    0-based monitor index in `EnumDisplayMonitors` order (e.g. `'0'`, `'1'`). Coordinates can be
+    negative when a secondary display sits left of / above the primary display.
+    """
+    selector = normalize_capture_display(display)
+    if selector == "all":
+        return get_windows_virtual_bounds()
+    monitors = list_windows_monitors()
+    if selector == "primary":
+        for monitor in monitors:
+            if monitor.get("is_primary"):
+                return (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+        return get_windows_primary_bounds()
+    index = int(selector)
+    if not monitors:
+        raise RuntimeError(
+            f"Cannot select Windows display index {index}: monitor enumeration is unavailable (only 'primary' is supported)"
+        )
+    if index >= len(monitors):
+        raise ValueError(f"Windows display index {index} is out of range ({len(monitors)} display(s) available)")
+    monitor = monitors[index]
+    return (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+
+
 def check_windows_permissions() -> dict[str, Any]:
     """Report Windows Win32 availability and primary screen dimensions."""
     info: dict[str, Any] = {
@@ -714,25 +796,27 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0, display: str = "primary") -> ScreenFrame:
+    """Capture the selected Windows display (default: primary) via `mss` (if installed) or native Win32 GDI `BitBlt`.
+
+    `display` accepts `'primary'` (default), `'all'` (the whole virtual desktop), or a 0-based monitor index.
+    """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
+    left, top, w, h = get_windows_display_bounds(display)
 
     rgb: Image.Image | None = None
     try:
         import mss  # type: ignore[import-not-found]
 
         with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(mon)
+            raw = sct.grab({"left": left, "top": top, "width": w, "height": h})
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 
     if rgb is None:
-        _, _, w, h = get_windows_primary_bounds()
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
         hdc_screen = user32.GetDC(0)
@@ -762,7 +846,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             raise RuntimeError("Win32 CreateDIBSection failed")
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
         try:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, left, top, SRCCOPY | CAPTUREBLT)
             if not ok:
                 raise RuntimeError("Win32 BitBlt failed")
             buf_bytes = ctypes.string_at(bits_ptr.value, w * h * 4)
@@ -891,9 +975,20 @@ def _find_windows_shortcut(name: str) -> str | None:
 class WindowsExecutor:
     """Real Windows 10/11 desktop executor via Win32 `SendInput`."""
 
-    def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
+    def __init__(
+        self,
+        *,
+        app_open_wait_ms: int = 200,
+        coord_space: str = "pixel",
+        capture_display: str | Callable[[], str] = "primary",
+    ) -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self.capture_display = capture_display
+
+    def _selected_display(self) -> str:
+        display = self.capture_display
+        return display() if callable(display) else display
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -973,11 +1068,19 @@ class WindowsExecutor:
     def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
-        pbounds = get_windows_primary_bounds()
         vbounds = get_windows_virtual_bounds()
+        pbounds: tuple[int, int, int, int] | None = None
+
+        def _display_bounds() -> tuple[int, int, int, int]:
+            # Resolve lazily so keyboard / app / URL verbs still work when the selected display is missing
+            # (e.g. an out-of-range index or a monitor that was unplugged) and fail coordinate verbs clearly.
+            nonlocal pbounds
+            if pbounds is None:
+                pbounds = get_windows_display_bounds(self._selected_display())
+            return pbounds
 
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
-            return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
+            return map_windows_coords(rx, ry, frame=frame, primary_bounds=_display_bounds(), coord_space=self.coord_space)
 
         def _guard_uipi(tx: int | None = None, ty: int | None = None) -> None:
             allowed, reason = check_windows_uipi_target(tx, ty)

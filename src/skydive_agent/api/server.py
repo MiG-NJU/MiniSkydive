@@ -17,6 +17,7 @@ import json
 import os
 import re
 import signal
+import sys
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -30,7 +31,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig, sanitize_ascii_field
+from ..config import AppConfig, normalize_capture_display, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
@@ -162,6 +163,25 @@ def _is_loopback_request(req: Request) -> bool:
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
+def _capture_display_inventory() -> list[dict[str, Any]]:
+    """Best-effort monitor inventory for `/v1/config` (`capture.displays`); empty on unsupported platforms."""
+    if sys.platform == "win32":
+        try:
+            from ..actions.windows_executor import list_windows_monitors
+
+            return list_windows_monitors()
+        except Exception:
+            return []
+    if sys.platform.startswith("linux"):
+        try:
+            from ..actions.linux_executor import list_linux_monitors
+
+            return list_linux_monitors()
+        except Exception:
+            return []
+    return []
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -212,6 +232,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "capture": {
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
+                    "display": str(rt.cfg.agent.watch_display),
+                    "displays": _capture_display_inventory(),
                 },
             }
         )
@@ -261,6 +283,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             cap_in["max_edge"] = body.get("watch_max_edge")
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
+        if "display" not in cap_in and body.get("watch_display") is not None:
+            cap_in["display"] = body.get("watch_display")
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
@@ -275,6 +299,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 try:
                     r.cfg.agent.jpeg_quality = max(30, min(95, int(cap_in["jpeg_quality"])))
                 except (TypeError, ValueError):
+                    pass
+            if cap_in.get("display") is not None:
+                try:
+                    r.cfg.agent.watch_display = normalize_capture_display(cap_in["display"])
+                except ValueError:
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()

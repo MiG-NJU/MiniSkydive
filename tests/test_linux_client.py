@@ -678,3 +678,106 @@ def test_linux_sync_runtime_config_applies_virtual_cursor(monkeypatch: Any) -> N
     client._sync_runtime_config_from_backend()
 
     assert client.virtual_cursor_enabled is False
+
+
+def test_linux_display_selector_bounds_and_errors(monkeypatch):
+    import pytest
+    from skydive_agent.actions import linux_executor as linux_mod
+
+    monitors = [
+        {"left": -1920, "top": 0, "width": 1920, "height": 1080, "is_primary": False, "device": "display0"},
+        {"left": 0, "top": 0, "width": 2560, "height": 1440, "is_primary": True, "device": "display1"},
+    ]
+    raw = [{"left": -1920, "top": 0, "width": 4480, "height": 1440}] + [
+        {"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]} for m in monitors
+    ]
+    monkeypatch.setattr(linux_mod, "list_linux_monitors", lambda: monitors)
+    monkeypatch.setattr(linux_mod, "_linux_mss_monitors", lambda: raw)
+    monkeypatch.setattr(linux_mod, "get_linux_primary_bounds", lambda: (0, 0, 2560, 1440))
+    assert linux_mod.get_linux_display_bounds("primary") == (0, 0, 2560, 1440)
+    assert linux_mod.get_linux_display_bounds("0") == (-1920, 0, 1920, 1080)
+    assert linux_mod.get_linux_display_bounds("1") == (0, 0, 2560, 1440)
+    assert linux_mod.get_linux_display_bounds("all") == (-1920, 0, 4480, 1440)
+    with pytest.raises(ValueError):
+        linux_mod.get_linux_display_bounds("2")
+    monkeypatch.setattr(linux_mod, "list_linux_monitors", lambda: [])
+    monkeypatch.setattr(linux_mod, "_linux_mss_monitors", lambda: [])
+    monkeypatch.setattr(linux_mod, "get_linux_primary_bounds", lambda: (0, 0, 800, 600))
+    assert linux_mod.get_linux_display_bounds("primary") == (0, 0, 800, 600)
+    with pytest.raises(RuntimeError):
+        linux_mod.get_linux_display_bounds("0")
+
+
+def test_linux_capture_selects_requested_display(monkeypatch):
+    import pytest
+    import types
+    from types import SimpleNamespace
+    from skydive_agent.actions import linux_executor as linux_mod
+
+    grabbed: list[dict[str, Any]] = []
+    raw_monitors = [
+        {"left": -1280, "top": 0, "width": 2560, "height": 720},
+        {"left": 0, "top": 0, "width": 1280, "height": 720},
+        {"left": -1280, "top": 0, "width": 1280, "height": 720},
+    ]
+
+    class _FakeMSS:
+        def __init__(self):
+            self.monitors = raw_monitors
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def grab(self, mon):
+            grabbed.append(dict(mon))
+            w, h = int(mon["width"]), int(mon["height"])
+            return SimpleNamespace(size=(w, h), rgb=bytes(w * h * 3))
+
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr(linux_mod, "detect_linux_session_type", lambda *_a, **_kw: "x11")
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=_FakeMSS))
+
+    secondary = linux_mod.capture_linux_screen(max_edge=640, display="1", seq=3)
+    assert grabbed[-1] == {"left": -1280, "top": 0, "width": 1280, "height": 720}
+    assert (secondary.width, secondary.height, secondary.seq) == (640, 360, 3)
+    primary_idx = linux_mod.capture_linux_screen(max_edge=640, display="0", seq=6)
+    assert grabbed[-1] == {"left": 0, "top": 0, "width": 1280, "height": 720}
+    assert (primary_idx.width, primary_idx.height) == (640, 360)
+    whole = linux_mod.capture_linux_screen(max_edge=1280, display="all", seq=4)
+    assert grabbed[-1] == {"left": -1280, "top": 0, "width": 2560, "height": 720}
+    assert (whole.width, whole.height) == (1280, 360)
+    primary = linux_mod.capture_linux_screen(max_edge=1280, display="primary", seq=5)
+    assert grabbed[-1]["left"] == 0 and grabbed[-1]["width"] == 1280 and (primary.width, primary.height) == (1280, 720)
+    with pytest.raises(ValueError):
+        linux_mod.capture_linux_screen(display="9")
+
+
+def test_linux_executor_capture_display_wiring(monkeypatch):
+    from skydive_agent.actions import executor as executor_mod
+    from skydive_agent.actions import linux_executor as linux_mod
+
+    monkeypatch.setattr(
+        linux_mod, "get_linux_display_bounds", lambda d="primary": (-640, 0, 640, 360) if str(d) == "0" else (0, 0, 800, 600)
+    )
+    monkeypatch.setattr(linux_mod, "get_linux_primary_bounds", lambda: (0, 0, 800, 600))
+    selected = {"v": "0"}
+    ex = linux_mod.LinuxExecutor(coord_space="pixel", capture_display=lambda: selected["v"])
+    frame = ScreenFrame(jpeg_bytes=b"", width=640, height=360, seq=1)
+    assert ex._map_xy(320, 180, frame) == (-320, 180)
+    selected["v"] = "primary"
+    assert ex._map_xy(320, 180, frame) == (400, 300)
+    made = make_platform_executor(target="linux", capture_display="1")
+    assert isinstance(made, LinuxExecutor) and made.capture_display == "1"
+    seen: dict[str, Any] = {}
+
+    def _fake_capture(**kw: Any) -> ScreenFrame:
+        seen.update(kw)
+        return ScreenFrame(jpeg_bytes=b"", width=10, height=10)
+
+    monkeypatch.setattr(linux_mod, "capture_linux_screen", _fake_capture)
+    executor_mod.capture_platform_screen(target="linux", display="1")
+    assert seen.get("display") == "1"

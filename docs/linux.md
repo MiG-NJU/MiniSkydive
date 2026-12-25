@@ -26,3 +26,11 @@ cd MiniSkydive
 ./linux/install_linux.sh
 ./linux/start_linux.sh
 ```
+
+## Multi-monitor capture & clicks (Linux)
+
+By default MiniSkydive captures and clicks the **primary** display. On X11 / XWayland (with `python-mss`) you can point it at another monitor with the same display selector as Windows (`config.toml` → `[agent] watch_display`, or `POST /v1/config` → `capture.display`):
+
+- `"primary"` (default) / `"all"` (whole virtual desktop) / `"0"`, `"1"`, … (0-based monitor index in `mss.monitors[1:]` order; inspect `GET /v1/config` → `capture.displays`, which lists `left`/`top`/`width`/`height`/`is_primary`/`device`).
+- The selector applies to local runtime capture, `/v1/session`, the MCP server (`SKYDIVE_WATCH_DISPLAY`, default `primary`) and the Linux companion client (which re-syncs `capture.display` from `/v1/config` on connect and falls back to the primary display with a warning if the selected monitor is unavailable).
+- Non-primary selection requires `python-mss` on X11/XWayland; on pure Wayland (no X11 `DISPLAY`) or without `mss` it fails with a clear error instead of silently capturing the primary screen. `"all"` gaps between non-aligned monitors show black; clicking a dead zone is undefined. Monitor indices are enumeration positions, not stable IDs across hot-plug.

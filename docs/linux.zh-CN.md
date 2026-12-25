@@ -26,3 +26,11 @@ cd MiniSkydive
 ./linux/install_linux.sh
 ./linux/start_linux.sh
 ```
+
+## 多显示器抓屏与点击（Linux）
+
+默认抓取并点击**主屏**。在 X11 / XWayland（需 `python-mss`）上可用与 Windows 相同的显示选择器切换到其他显示器（`config.toml` → `[agent] watch_display`，或 `POST /v1/config` → `capture.display`）：
+
+- `"primary"`（默认）/ `"all"`（整个虚拟桌面）/ `"0"`、`"1"`…（`mss.monitors[1:]` 顺序的 0-based 显示器序号；`GET /v1/config` 的 `capture.displays` 可查看当前列表，含 `left`/`top`/`width`/`height`/`is_primary`/`device`）。
+- 该选择器对本地 runtime 抓屏、`/v1/session`、MCP 服务器（环境变量 `SKYDIVE_WATCH_DISPLAY`，默认 `primary`）与 Linux 客户端（连接时从 `/v1/config` 同步 `capture.display`，所选屏不可用时回退主屏并打印警告）都生效。
+- 非 primary 选择需要 X11/XWayland 下可用的 `python-mss`；纯 Wayland（无 X11 `DISPLAY`）或缺少 `mss` 时会给出明确错误，而不是悄悄抓主屏。`"all"` 未对齐显示器间的空隙为黑块，点击死区行为未定义；显示器序号是枚举位置，热插拔后不保证稳定。

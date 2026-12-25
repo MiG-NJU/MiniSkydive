@@ -322,6 +322,7 @@ class _SkydiveWireExecutor:
                 coord_space=cfg_a.coord_space,
                 adb_serial=cfg_a.adb_serial,
                 adb_path=cfg_a.adb_path,
+                capture_display=lambda: self._session.runtime.cfg.agent.watch_display,
             )
             self._alt_executors[key] = ex
         return ex
@@ -693,6 +694,7 @@ class SkydiveAppSession:
             seq=seq,
             adb_serial=cfg_a.adb_serial,
             adb_path=cfg_a.adb_path,
+            display=cfg_a.watch_display,
         )
 
     def _provide_latest_frame(self, seq: int) -> ScreenFrame:

@@ -35,6 +35,7 @@ from skydive_agent.actions.windows_executor import (
     WindowsExecutor,
     capture_windows_screen,
     enable_windows_dpi_awareness,
+    get_windows_display_bounds,
     get_windows_primary_bounds,
     is_windows_admin_or_high_integrity,
     relaunch_windows_as_admin,
@@ -392,9 +393,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.live_on = True
         self.task_active = False
         self.status_label = "Connecting"
-        self.executor = WindowsExecutor(coord_space="pixel")
-
-        _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
+        self.capture_display = "primary"
+        self.screen_left = 0
+        self.screen_top = 0
+        self.screen_w = 0
+        self.screen_h = 0
+        self.executor = WindowsExecutor(coord_space="pixel", capture_display=lambda: self.capture_display)
+        self._apply_capture_display("primary")
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
         self.root.overrideredirect(True)
@@ -1234,8 +1239,35 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         except Exception as exc:
             print(f"[WIN-SETTINGS] Startup hydrate warning: {exc}", flush=True)
 
+    def _apply_capture_display(self, display: str) -> None:
+        """Adopt the backend `capture.display` selector for client capture / click mapping."""
+        normalized = str(display or "primary").strip().lower()
+        if normalized not in ("primary", "all") and normalized.isdecimal():
+            normalized = str(int(normalized))
+        elif normalized not in ("primary", "all"):
+            normalized = "primary"
+        try:
+            if normalized == "primary":
+                # Keep `get_windows_primary_bounds()` for the default selector (cheap; respects test/simulation overrides)
+                left, top, width, height = get_windows_primary_bounds()
+            else:
+                left, top, width, height = get_windows_display_bounds(normalized)
+        except Exception as exc:
+            if normalized != "primary":
+                print(f"[WIN-CONFIG] capture.display={normalized!r} unavailable ({exc}); using primary", flush=True)
+            normalized = "primary"
+            try:
+                left, top, width, height = get_windows_primary_bounds()
+            except Exception:
+                left, top, width, height = 0, 0, 1920, 1080
+        self.capture_display = normalized
+        self.screen_left = int(left)
+        self.screen_top = int(top)
+        self.screen_w = int(width)
+        self.screen_h = int(height)
+
     def _sync_runtime_config_from_backend(self) -> None:
-        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality`)."""
+        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality` / `capture.display`)."""
         http_base = self._http_base()
         try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
@@ -1260,6 +1292,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 self.jpeg_quality = max(30, min(95, int(cap["jpeg_quality"])))
         except (TypeError, ValueError):
             pass
+        if cap.get("display") is not None:
+            self._apply_capture_display(str(cap["display"]))
 
     async def _network_main(self) -> None:
         import websockets
@@ -1337,6 +1371,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     max_edge=self.max_edge,
                                     jpeg_quality=self.jpeg_quality,
                                     seq=0,  # Assigned by the publisher if the frame is sent.
+                                    display=self.capture_display,
                                 )
                             except Exception:
                                 continue
@@ -1495,6 +1530,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         max_edge=self.max_edge,
                                         jpeg_quality=self.jpeg_quality,
                                         seq=0,
+                                        display=self.capture_display,
                                     )
                                     await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
                                 except Exception:

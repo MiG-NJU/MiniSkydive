@@ -320,6 +320,7 @@ class SkyDiveRuntime:
             coord_space=self.cfg.agent.coord_space,
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
+            capture_display=lambda: self.cfg.agent.watch_display,
         )
 
     def _check_permissions(self) -> dict[str, Any]:
@@ -343,6 +344,7 @@ class SkyDiveRuntime:
             seq=seq,
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
+            display=self.cfg.agent.watch_display,
         )
 
     @property
