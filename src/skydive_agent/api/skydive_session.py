@@ -1588,7 +1588,7 @@ class SkydiveAppSession:
             print(f"[ASR] Background prewarm warning: {exc}", flush=True)
 
     def _on_global_esc(self, is_double: bool) -> None:
-        """Called on the asyncio loop when the user presses physical Esc on macOS."""
+        """Called on the asyncio loop when the global monitor detects Escape."""
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
         if not busy and not is_double:
             return
