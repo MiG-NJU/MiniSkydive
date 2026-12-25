@@ -616,6 +616,7 @@ final class MetalInkCanvas: MTKView {
     private var dry: [Paint] = []
     private var wet: Paint?
     private var nextExpiry = Double.infinity
+    private var needsRedrawDry = false
 
     // Hold scripted playback while the hand owns the wet plane. Mouse events
     // queue geometry only. All GPU encoding stays on the MTKView render tick.
@@ -647,7 +648,7 @@ final class MetalInkCanvas: MTKView {
     required init(coder: NSCoder) { fatalError("Use init(size:scale:)") }
 
     var hasInk: Bool {
-        !dry.isEmpty || wet != nil || !pending.isEmpty || hand != nil || !handUpdates.isEmpty
+        !dry.isEmpty || wet != nil || head < pending.count || hand != nil || !handUpdates.isEmpty
     }
     var readyIn: Double { max(0, (dissolveEnd ?? 0) - CACurrentMediaTime()) }
 
@@ -674,6 +675,7 @@ final class MetalInkCanvas: MTKView {
         dry.removeAll()
         wet = nil
         nextExpiry = .infinity
+        needsRedrawDry = false
         pending.removeAll()
         head = 0
         motion = nil
@@ -721,18 +723,164 @@ final class MetalInkCanvas: MTKView {
         isPaused = false
     }
 
+    /// True if segment (p1, p2) expanded by `pad` intersects `rect`.
+    private static func segmentIntersectsRect(_ p1: CGPoint, _ p2: CGPoint, pad: CGFloat, rect: CGRect) -> Bool {
+        let expanded = rect.insetBy(dx: -pad, dy: -pad)
+        if expanded.contains(p1) || expanded.contains(p2) { return true }
+        let segBox = CGRect(
+            x: min(p1.x, p2.x),
+            y: min(p1.y, p2.y),
+            width: max(0.001, abs(p2.x - p1.x)),
+            height: max(0.001, abs(p2.y - p1.y))
+        )
+        if !segBox.intersects(expanded) { return false }
+        let dx = p2.x - p1.x
+        let dy = p2.y - p1.y
+        var t0: CGFloat = 0
+        var t1: CGFloat = 1
+        let checks: [(CGFloat, CGFloat)] = [
+            (-dx, p1.x - expanded.minX),
+            (dx, expanded.maxX - p1.x),
+            (-dy, p1.y - expanded.minY),
+            (dy, expanded.maxY - p1.y),
+        ]
+        for (p, q) in checks {
+            if p == 0 {
+                if q < 0 { return false }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > t1 { return false }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return false }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        return t0 <= t1
+    }
+
+    private static func strokeIntersectsRect(_ stroke: InkStroke, rect: CGRect) -> Bool {
+        let pad = stroke.width * 0.5
+        guard !stroke.points.isEmpty else { return false }
+        if stroke.points.count == 1 {
+            return rect.insetBy(dx: -pad, dy: -pad).contains(stroke.points[0])
+        }
+        for i in 0..<(stroke.points.count - 1) {
+            if segmentIntersectsRect(stroke.points[i], stroke.points[i + 1], pad: pad, rect: rect) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Erase any dry, active, or queued strokes intersecting `rect` (display-local top-left points).
+    func erase(in rect: CGRect) {
+        let raw = rect.standardized
+        guard raw.width > 0 || raw.height > 0 else { return }
+        let target = CGRect(
+            x: raw.minX,
+            y: raw.minY,
+            width: max(1, raw.width),
+            height: max(1, raw.height)
+        )
+        var changed = false
+
+        let beforeDry = dry.count
+        dry.removeAll { paint in
+            paint.dabs.contains { dab in
+                let pad = CGFloat(max(dab.a.z, dab.b.z))
+                let p1 = CGPoint(x: CGFloat(dab.a.x), y: CGFloat(dab.a.y))
+                let p2 = CGPoint(x: CGFloat(dab.b.x), y: CGFloat(dab.b.y))
+                return Self.segmentIntersectsRect(p1, p2, pad: pad, rect: target)
+            }
+        }
+        if dry.count != beforeDry { changed = true }
+
+        if head < pending.count {
+            let activeItem = pending[head]
+            let activeHit = Self.strokeIntersectsRect(activeItem.stroke, rect: target)
+            var kept: [(stroke: InkStroke, flight: Double)] = []
+            if activeHit {
+                // Abort the in-flight stroke cleanly so motion/wet never become orphaned.
+                motion = nil
+                wet = nil
+                changed = true
+            } else {
+                kept.append(activeItem)
+            }
+            if head + 1 < pending.count {
+                for item in pending[(head + 1)...] {
+                    if Self.strokeIntersectsRect(item.stroke, rect: target) {
+                        changed = true
+                    } else {
+                        kept.append(item)
+                    }
+                }
+            }
+            pending = kept
+            head = 0
+        }
+
+        if changed {
+            needsRedrawDry = true
+            isPaused = false
+        }
+    }
+
+    /// Undo the last `count` strokes (queued strokes first, then active stroke, then completed dry strokes).
+    func undo(count: Int) {
+        var remaining = max(1, count)
+        var changed = false
+
+        while remaining > 0 && pending.count > head + 1 {
+            pending.removeLast()
+            remaining -= 1
+            changed = true
+        }
+        if remaining > 0 && head < pending.count {
+            pending.removeLast()
+            motion = nil
+            wet = nil
+            remaining -= 1
+            changed = true
+        }
+        if head >= pending.count {
+            pending.removeAll(keepingCapacity: true)
+            head = 0
+        }
+
+        let beforeDry = dry.count
+        while remaining > 0 && !dry.isEmpty {
+            dry.removeLast()
+            remaining -= 1
+        }
+        if dry.count != beforeDry { changed = true }
+
+        if changed {
+            needsRedrawDry = true
+            isPaused = false
+        }
+    }
+
     func expire(at time: Double) {
-        if time >= nextExpiry { isPaused = false }
+        if time >= nextExpiry || needsRedrawDry { isPaused = false }
     }
 
     private func repaintIfExpired(_ now: Double, in cmd: MTLCommandBuffer) {
-        guard now >= nextExpiry else { return }
+        let forced = needsRedrawDry
+        guard forced || now >= nextExpiry else { return }
+        needsRedrawDry = false
         let remaining = dry.filter { $0.expiry > now }
         if remaining.isEmpty && wet == nil && pending.isEmpty && hand == nil {
-            // Gently dissolve the completed drawing away instead of snapping it off abruptly.
             dry.removeAll()
             nextExpiry = .infinity
-            if dissolveEnd == nil {
+            if forced {
+                surface.needsReset = true
+                surface.resetIfNeeded(cmd)
+            } else if dissolveEnd == nil {
+                // Gently dissolve the completed drawing away instead of snapping it off abruptly.
                 dissolveDuration = 1.5
                 dissolveEnd = now + dissolveDuration
             }

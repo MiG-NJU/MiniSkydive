@@ -114,6 +114,9 @@ def _ink_payload(
         payload["ttl_ms"] = int(args["ttl"])
     if shape in ("caption", "label"):
         params["text"] = args["text"]
+    if shape == "undo":
+        params["count"] = int(args.get("count", 1))
+        return payload
     if shape in ("clear", "caption"):
         return payload
 
@@ -800,12 +803,13 @@ class SkydiveAppSession:
 
     async def emit(self, kind: str, **data: Any) -> None:
         if kind == "ink.draw":
-            is_draw = data.get("shape") != "clear"
-            self._has_emitted_ink = is_draw
-            if is_draw:
-                self._utterance_emitted_ink = True
-            else:
+            shape = data.get("shape")
+            if shape == "clear":
+                self._has_emitted_ink = False
                 self._utterance_emitted_ink = False
+            elif shape not in ("erase", "undo"):
+                self._has_emitted_ink = True
+                self._utterance_emitted_ink = True
         payload = json.dumps(
             {
                 "type": kind,

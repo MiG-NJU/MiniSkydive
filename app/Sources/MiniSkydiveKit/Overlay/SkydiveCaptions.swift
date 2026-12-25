@@ -615,6 +615,20 @@ final class SkydiveScreenLabelLayer: NSView {
         annotations.removeAll { $0.expiry <= time }
     }
 
+    func erase(in rect: CGRect) {
+        let raw = rect.standardized
+        guard raw.width > 0 || raw.height > 0 else { return }
+        let target = CGRect(
+            x: raw.minX,
+            y: raw.minY,
+            width: max(1, raw.width),
+            height: max(1, raw.height)
+        )
+        guard annotations.contains(where: { $0.rect.intersects(target) }) else { return }
+        remove(annotations.filter { $0.rect.intersects(target) })
+        annotations.removeAll { $0.rect.intersects(target) }
+    }
+
     func clear() {
         remove(annotations)
         annotations.removeAll()
