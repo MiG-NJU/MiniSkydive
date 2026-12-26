@@ -1482,6 +1482,12 @@ class RichWindowsUIMixin:
             self._label(admin, t("st_elevated"), 12, color="emerald").pack(side="right")
         elif sys.platform == "win32":
             self._button(admin, t("btn_restart_admin"), restart).pack(side="right")
+        if sys.platform == "win32":
+            if __package__:
+                from .control_probe import add_probe
+            else:
+                from control_probe import add_probe
+            add_probe(self, body)
         self._button(body, t("btn_refresh"), self._draw_settings).pack(anchor="e", pady=sp(12))
         notice = self._label(body, "", 12, color="amber")
         notice.pack(anchor="w")
