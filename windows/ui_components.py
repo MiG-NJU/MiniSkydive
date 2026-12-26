@@ -255,6 +255,10 @@ class RichWindowsUIMixin:
 
         def toggle():
             value = not getattr(self, attr)
+            if attr == "drive_mode":
+                self._set_drive_mode(value)
+                draw()
+                return
             setattr(self, attr, value)
             if attr == "virtual_cursor_enabled":
                 if not value:
@@ -449,6 +453,9 @@ class RichWindowsUIMixin:
     def _redraw_rich_bar(self):
         sp, p, w, h = self._sp, self.p, self._bar_w, self._bar_h
         text, accent, busy, wave = self._status_visual(self.status_label)
+        if not self.drive_mode:
+            text = self._t("dry_run") + " · " + text
+            accent = p["amber"]
         focused = self.root.focus_get() == self.entry
         filled = bool(self._draft.get().strip())
         self.task_active = busy
@@ -1444,6 +1451,9 @@ class RichWindowsUIMixin:
         self._label(row, self.ws_url.split("?")[0], 12, color="secondary", mono=True, anchor="w",
                     width=1).pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
         group = self._group(body, "grp_behavior")
+        self._switch(self._row(group, "sw_drive", 42), "drive_mode")
+        self._label(group, t("drive_hint"), 12, color="secondary", wraplength=sp(390),
+                    justify="left").pack(anchor="w", pady=(0, sp(6)))
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
 
