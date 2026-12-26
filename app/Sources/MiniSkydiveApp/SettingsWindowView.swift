@@ -12,6 +12,7 @@ struct SettingsWindowView: View {
         case shortcuts = "Shortcuts"
 
         var id: String { rawValue }
+        var title: String { L10n.t(rawValue) }
         var icon: (String, Color) {
             switch self {
             case .api: return ("key.horizontal.fill", MSDesign.sky)
@@ -23,12 +24,13 @@ struct SettingsWindowView: View {
     }
 
     @State private var selectedTab: SectionTab? = .api
+    @State private var uiLanguage: String = L10n.preference
 
     var body: some View {
         NavigationSplitView {
             List(SectionTab.allCases, selection: $selectedTab) { tab in
                 Label {
-                    Text(tab.rawValue).font(.system(size: 13))
+                    Text(tab.title).font(.system(size: 13))
                 } icon: {
                     Image(systemName: tab.icon.0)
                         .font(.system(size: 10, weight: .semibold))
@@ -53,6 +55,7 @@ struct SettingsWindowView: View {
         }
         .tint(MSDesign.indigo)
         .frame(width: 680, height: 500)
+        .id(vm.languageRevision)
         .onAppear {
             vm.refreshPermissions()
             Task { await vm.syncConfigFromBackend() }
@@ -61,53 +64,53 @@ struct SettingsWindowView: View {
 
     private var apiTab: some View {
         Form {
-            Section("Vision Reasoning LLM & Realtime API") {
-                Picker("Protocol", selection: $vm.llmDialect) {
-                    Text("HTTP VLM").tag("deepseek")
-                    Text("OpenAI Realtime").tag("openai_realtime")
-                    Text("Gemini Live").tag("gemini_live")
+            Section(L10n.t("Vision Reasoning LLM & Realtime API")) {
+                Picker(L10n.t("Protocol"), selection: $vm.llmDialect) {
+                    Text(L10n.t("HTTP VLM")).tag("deepseek")
+                    Text(L10n.t("OpenAI Realtime")).tag("openai_realtime")
+                    Text(L10n.t("Gemini Live")).tag("gemini_live")
                 }
                 .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                TextField(L10n.t(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)"), text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                TextField(L10n.t(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID"), text: $vm.llmModel)
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                        L10n.t(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)"),
                         text: $vm.llmTokenInput
                     )
                     .font(.system(.body, design: .monospaced))
                     if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        Button(L10n.t("Clear")) { vm.applyConfig(clearLLMToken: true) }
                     }
                 }
             }
 
-            Section("Speech Recognition") {
-                Picker("Engine", selection: $vm.asrMode) {
-                    Text("Local").tag("local")
-                    Text("Custom API").tag("http")
+            Section(L10n.t("Speech Recognition")) {
+                Picker(L10n.t("Engine"), selection: $vm.asrMode) {
+                    Text(L10n.t("Local")).tag("local")
+                    Text(L10n.t("Custom API")).tag("http")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.asrMode == "local" {
-                    Text("On-device speech recognition — works offline with no API key required.")
+                    Text(L10n.t("On-device speech recognition — works offline with no API key required."))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    TextField("ASR Endpoint", text: $vm.asrEndpoint)
+                    TextField(L10n.t("ASR Endpoint"), text: $vm.asrEndpoint)
                         .font(.system(.body, design: .monospaced))
-                    TextField("ASR Model", text: $vm.asrModel)
+                    TextField(L10n.t("ASR Model"), text: $vm.asrModel)
                         .font(.system(.body, design: .monospaced))
                     HStack {
                         SecureField(
-                            vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key",
+                            L10n.t(vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key"),
                             text: $vm.asrTokenInput
                         )
                         .font(.system(.body, design: .monospaced))
                         if vm.hasSavedASRToken {
-                            Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                            Button(L10n.t("Clear")) { vm.applyConfig(clearASRToken: true) }
                         }
                     }
                 }
@@ -117,7 +120,7 @@ struct SettingsWindowView: View {
                 HStack {
                     if let banner = vm.configBanner {
                         Text(banner)
-                            .foregroundStyle(banner.hasPrefix("Saved") ? .green : .red)
+                            .foregroundStyle(banner.hasPrefix("Saved") || banner.hasPrefix(L10n.t("Saved")) ? .green : .red)
                     }
                     Spacer()
                     Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
@@ -132,79 +135,139 @@ struct SettingsWindowView: View {
 
     private var generalTab: some View {
         Form {
-            Section("Runtime Connection") {
-                TextField("Backend WebSocket URL", text: $vm.brainWSURL)
-                    .font(.system(.body, design: .monospaced))
+            Section(L10n.t("Only My Voice (Speaker Gate)")) {
+                Toggle(L10n.t("Only act on my voice"), isOn: $vm.speakerEnabled)
                 HStack {
-                    Text("Status: \(vm.connection.rawValue.capitalized)")
-                        .foregroundStyle(.secondary)
+                    Text(L10n.t(vm.speakerHasProfile ? "Status: voice enrolled" : "Status: not enrolled"))
+                        .foregroundStyle(vm.speakerHasProfile ? .green : .secondary)
                     Spacer()
-                    Button("Reconnect") { vm.bootAndConnect() }
+                    if vm.speakerRecording {
+                        Button(L10n.t(vm.speakerEnrolling ? "Uploading…" : "Finish recording")) {
+                            vm.finishSpeakerRecording()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.speakerEnrolling)
+                    } else {
+                        Button(L10n.t("Record my voice (5s)")) {
+                            vm.startSpeakerRecording()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+                                if vm.speakerRecording { vm.finishSpeakerRecording() }
+                            }
+                        }
+                    }
+                }
+                HStack {
+                    Text(L10n.t("Similarity threshold: %.2f", vm.speakerThreshold))
+                        .font(.callout)
+                    Slider(value: $vm.speakerThreshold, in: 0.45...0.85, step: 0.01)
+                }
+                if let err = vm.speakerEnrollError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if !vm.speakerStatusText.isEmpty {
+                    Text(vm.speakerStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(L10n.t("Records one 5-second clip of your voice with the current microphone and stores only a voiceprint (numbers), not the audio. Others' speech is dropped before transcription."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if vm.speakerHasProfile {
+                    Button(L10n.t("Clear voice profile"), role: .destructive) {
+                        vm.clearSpeakerProfile()
+                    }
+                    .font(.caption)
                 }
             }
 
-            Section("Control Target (Desktop & Phone)") {
-                Picker("Target Device", selection: Binding(
+            Section(L10n.t("Language")) {
+                Picker(L10n.t("Interface Language"), selection: $uiLanguage) {
+                    Text(L10n.t("Follow System")).tag("auto")
+                    Text("简体中文").tag("zh")
+                    Text("English").tag("en")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: uiLanguage) { value in
+                    L10n.preference = value
+                    vm.languageRevision += 1
+                    vm.refreshMenus()
+                }
+            }
+
+            Section(L10n.t("Runtime Connection")) {
+                TextField(L10n.t("Backend WebSocket URL"), text: $vm.brainWSURL)
+                    .font(.system(.body, design: .monospaced))
+                HStack {
+                    Text(L10n.t("Status: %@", vm.connection.rawValue.capitalized))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(L10n.t("Reconnect")) { vm.bootAndConnect() }
+                }
+            }
+
+            Section(L10n.t("Control Target (Desktop & Phone)")) {
+                Picker(L10n.t("Target Device"), selection: Binding(
                     get: { vm.deviceTarget },
                     set: { vm.applyDeviceTarget(target: $0) }
                 )) {
-                    Text("macOS Desktop").tag("auto")
-                    Text("Android Phone (ADB)").tag("android")
+                    Text(L10n.t("macOS Desktop")).tag("auto")
+                    Text(L10n.t("Android Phone (ADB)")).tag("android")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.deviceTarget == "android" {
                     HStack {
-                        TextField("ADB Serial (blank = auto first USB/Wi-Fi phone)", text: $vm.adbSerial)
+                        TextField(L10n.t("ADB Serial (blank = auto first USB/Wi-Fi phone)"), text: $vm.adbSerial)
                             .font(.system(.body, design: .monospaced))
                             .onSubmit { vm.applyDeviceTarget() }
-                        Button("Refresh ADB") {
+                        Button(L10n.t("Refresh ADB")) {
                             Task { await vm.syncDeviceFromBackend(scanADB: true) }
                         }
-                        Button("Open Live Phone Mirror") {
+                        Button(L10n.t("Open Live Phone Mirror")) {
                             vm.openPhoneConsole()
                         }
                         .buttonStyle(.borderedProminent)
                     }
                     if !vm.adbDevices.isEmpty {
-                        Text("Detected ADB devices: \(vm.adbDevices.joined(separator: ", "))")
+                        Text(L10n.t("Detected ADB devices: %@", vm.adbDevices.joined(separator: ", ")))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone.")
+                        Text(L10n.t("Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Behavior") {
-                Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
-                Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
-                Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
-                Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
+            Section(L10n.t("Behavior")) {
+                Toggle(L10n.t("Allow desktop control (Drive mode)"), isOn: $vm.driveMode)
+                Toggle(L10n.t("Show virtual AI cursor overlay"), isOn: $vm.virtualCursorEnabled)
+                Toggle(L10n.t("Route short replies & transcripts to bottom captions"), isOn: $vm.routeRepliesToCaptions)
+                Toggle(L10n.t("Let model see MiniSkydive's own windows"), isOn: $vm.letModelSeeOwnWindow)
             }
         }
     }
 
     private var permissionsTab: some View {
         Form {
-            Section("macOS Privacy & Security") {
+            Section(L10n.t("macOS Privacy & Security")) {
                 permissionRow(
-                    title: "Screen Recording",
-                    detail: "Required for live vision context and proactive screen watch.",
+                    title: L10n.t("Screen Recording"),
+                    detail: L10n.t("Required for live vision context and proactive screen watch."),
                     granted: vm.hasScreenPermission,
                     action: { vm.requestScreenPermission() }
                 )
                 permissionRow(
-                    title: "Accessibility",
-                    detail: "Required to click, type, scroll, and execute shortcuts on macOS.",
+                    title: L10n.t("Accessibility"),
+                    detail: L10n.t("Required to click, type, scroll, and execute shortcuts on macOS."),
                     granted: vm.hasAccessibilityPermission,
                     action: { vm.requestAccessibilityPermission() }
                 )
                 permissionRow(
-                    title: "Microphone",
-                    detail: "Required for 7×24 real-time streaming voice input.",
+                    title: L10n.t("Microphone"),
+                    detail: L10n.t("Required for 7×24 real-time streaming voice input."),
                     granted: vm.hasMicPermission,
                     action: { vm.requestMicPermission() }
                 )
@@ -212,14 +275,20 @@ struct SettingsWindowView: View {
 
             Section {
                 HStack(spacing: 12) {
-                    Button("Refresh Status") {
+                    Button(L10n.t("Refresh Status")) {
                         vm.refreshPermissions()
                     }
-                    Button("Relaunch App") {
+                    Button(L10n.t("Relaunch App")) {
                         vm.relaunchApp()
                     }
+                    Button(L10n.t("Reset Permissions & Relaunch")) {
+                        vm.resetPermissionsAndRelaunch()
+                    }
                 }
-                Text("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.")
+                Text(L10n.t("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it."))
+                Text(L10n.t("If the permission switch shows ON but the app still asks for access, click here to clear the stale grant and re-authorize once."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -234,10 +303,10 @@ struct SettingsWindowView: View {
             }
             Spacer()
             if granted {
-                Label("Granted", systemImage: "checkmark.circle.fill")
+                Label(L10n.t("Granted"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Button("Grant…", action: action)
+                Button(L10n.t("Grant…"), action: action)
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -245,12 +314,12 @@ struct SettingsWindowView: View {
 
     private var shortcutsTab: some View {
         Form {
-            Section("Global Shortcuts") {
-                shortcutRow("⌃Space", "Mute / resume 7×24 live voice listening")
-                shortcutRow("⌥Space", "Show or hide the Floating Companion Bar")
-                shortcutRow("⌥D", "Toggle interactive Metal screen drawing mode")
-                shortcutRow("Esc", "Clear screen ink / stop the current task")
-                shortcutRow("Esc × 2", "Pause 7×24 voice & screen watch immediately")
+            Section(L10n.t("Global Shortcuts")) {
+                shortcutRow("⌃Space", L10n.t("Mute / resume 7×24 live voice listening"))
+                shortcutRow("⌥Space", L10n.t("Show or hide the Floating Companion Bar"))
+                shortcutRow("⌥D", L10n.t("Toggle interactive Metal screen drawing mode"))
+                shortcutRow("Esc", L10n.t("Clear screen ink / stop the current task"))
+                shortcutRow("Esc × 2", L10n.t("Pause 7×24 voice & screen watch immediately"))
             }
         }
     }

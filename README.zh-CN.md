@@ -236,6 +236,8 @@ cp .env.example .env.local
 ```
 
 > 首次启动请在 **系统设置 → 隐私与安全性** 中授予 `MiniSkydive` 的 **麦克风**、**辅助功能** 和 **屏幕录制** 权限。（通过 `.dmg` 安装请先拖入 **应用程序**；如首次打开遇到 macOS 未公证安全提示，前往 **系统设置 → 隐私与安全性** 底部点击 **「仍要打开」**，或终端执行 `xattr -cr /Applications/MiniSkydive.app` 即可。）
+>
+> 如果权限开关显示已开启、但 App 仍反复弹窗要求授权，见 [macOS 权限反复弹窗修复方案](docs/macos-permission-fix.zh-CN.md)（`tccutil reset` + 固定签名）。
 
 <br />
 

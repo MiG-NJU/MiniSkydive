@@ -1081,13 +1081,25 @@ class SkydiveAppSession:
                     return
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+                # Enrolled-speaker gate for the speculative path too: a roommate's
+                # partial utterance must never trigger an early action. Only checked
+                # once enough audio exists for a trustworthy voiceprint; before that
+                # the partial is shown live but does NOT drive early execution.
+                partial_is_owner = True
+                if self.runtime.cfg.speaker.enabled:
+                    enough_audio = len(pcm16k) / 32.0 >= self.runtime.cfg.speaker.min_speech_ms
+                    if enough_audio:
+                        partial_is_owner = await self._speaker_check(pcm16k, label="partial")
+                    else:
+                        partial_is_owner = False
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
                 if (
-                    cfg_a.early_action_on_partial
+                    partial_is_owner
+                    and cfg_a.early_action_on_partial
                     and (
                         has_instant
                         or (
@@ -1129,12 +1141,53 @@ class SkydiveAppSession:
         t = asyncio.create_task(_run_partial())
         self._partial_asr_task = t
 
+    def _speaker_gate(self):
+        """Lazily build the enrolled-speaker gate from the current config."""
+        cfg_s = self.runtime.cfg.speaker
+        gate = getattr(self, "_speaker_gate_obj", None)
+        if gate is None:
+            from ..audio.speaker_id import SpeakerGate
+
+            gate = SpeakerGate(cfg_s)
+            self._speaker_gate_obj = gate
+            return gate
+        # Config object is deep-copied per session but mutated in place by /v1/config,
+        # so the gate can just hold a reference to the same dataclass.
+        gate.cfg = cfg_s
+        return gate
+
+    async def _speaker_check(self, pcm16k: bytes, *, label: str) -> bool:
+        """Return True if ``pcm16k`` (16 kHz mono PCM16) belongs to the owner.
+
+        Logs every decision. Never raises: on any internal failure the configured
+        fallback policy decides (default: accept, so a broken model can't deafen the agent).
+        """
+        cfg_s = self.runtime.cfg.speaker
+        if not cfg_s.enabled:
+            return True
+        gate = self._speaker_gate()
+        res = await asyncio.to_thread(gate.verify_policy, pcm16k)
+        if res.ok:
+            if res.reason not in ("match", "disabled", "too_short_accept"):
+                print(f"[SPEAKER] {label}: pass ({res.reason}, score={res.score:.3f}, {res.elapsed_ms:.0f}ms)", flush=True)
+            else:
+                print(f"[SPEAKER] {label}: pass score={res.score:.3f} ({res.elapsed_ms:.0f}ms)", flush=True)
+        else:
+            print(f"[SPEAKER] {label}: DROP ({res.reason}, score={res.score:.3f}, {res.elapsed_ms:.0f}ms)", flush=True)
+        return res.ok
+
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
 
         async def _run() -> None:
             try:
+                if not await self._speaker_check(pcm16k, label="final"):
+                    if cancel_gen == self._speech_cancel_gen:
+                        self.runtime.set_soft_pause(False)
+                        await self.emit("live.transcript", role="user", text="", final=False, dropped="speaker")
+                        await self.set_label("Listening" if self.live_on else "Idle")
+                    return
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if cancel_gen != self._speech_cancel_gen:
                     return

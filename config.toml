@@ -58,6 +58,22 @@ model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
 language = ""
 
+[speaker]
+# Only the enrolled owner's voice may drive the agent (voiceprint gate).
+# Disabled until you enroll: run `python -m skydive_agent enroll-speaker --wav me.wav`
+# or use Settings → Only My Voice → Record my voice.
+enabled = false
+model = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+model_dir = ""
+profile = "me"
+profile_path = ""
+threshold = 0.62
+min_speech_ms = 400
+min_enroll_ms = 4000
+max_enroll_samples = 16
+unknown_policy = "drop"   # drop | accept
+fallback_accept = true
+
 [agent]
 max_steps_per_task = 36
 fast_burst_max_steps = 12

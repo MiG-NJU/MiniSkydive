@@ -236,6 +236,8 @@ cp .env.example .env.local
 ```
 
 > On first launch, grant `MiniSkydive` **Microphone**, **Accessibility**, and **Screen Recording** permissions in *System Settings → Privacy &amp; Security*. (For ad-hoc signed `.dmg` builds, drag `MiniSkydive.app` to **Applications** first; if macOS Gatekeeper blocks first launch, click **Open Anyway** in *System Settings → Privacy &amp; Security* or run `xattr -cr /Applications/MiniSkydive.app`.)
+>
+> If the permission switch shows ON but the app keeps asking for access, see [macOS Permission Prompt Loop — Fix](docs/macos-permission-fix.md) (`tccutil reset` + pinned signing identity).
 
 <br />
 

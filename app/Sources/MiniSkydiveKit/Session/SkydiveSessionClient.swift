@@ -141,6 +141,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             let llm = obj["llm"] as? [String: Any] ?? [:]
             let asr = obj["asr"] as? [String: Any] ?? [:]
             let cap = obj["capture"] as? [String: Any] ?? [:]
+            let spk = obj["speaker"] as? [String: Any] ?? [:]
+            let spkStatus = await fetchSpeakerStatus(wsURL: wsURL)
             return BackendRuntimeConfig(
                 llmDialect: (llm["dialect"] as? String) ?? "deepseek",
                 llmBaseURL: (llm["base_url"] as? String) ?? (obj["url"] as? String) ?? "",
@@ -152,7 +154,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 asrModel: (asr["model"] as? String) ?? "FunAudioLLM/SenseVoiceSmall",
                 asrHasToken: (asr["has_api_key"] as? Bool) ?? (obj["asr_has_token"] as? Bool) ?? false,
                 captureMaxEdge: (cap["max_edge"] as? Int) ?? 1280,
-                captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58
+                captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58,
+                speakerEnabled: (spk["enabled"] as? Bool) ?? false,
+                speakerProfile: (spk["profile"] as? String) ?? "me",
+                speakerThreshold: (spk["threshold"] as? Double) ?? 0.62,
+                speakerHasProfile: spkStatus?.hasProfile ?? false
             )
         } catch {
             return nil
@@ -171,7 +177,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         asrEndpoint: String,
         asrModel: String,
         asrToken: String?,
-        clearASRToken: Bool
+        clearASRToken: Bool,
+        speakerEnabled: Bool? = nil,
+        speakerThreshold: Double? = nil
     ) async -> Result<BackendRuntimeConfig, Error> {
         let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/config")
         var payload: [String: Any] = [
@@ -197,6 +205,13 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             asrPayload["token"] = atok
         }
         payload["asr"] = asrPayload
+
+        if speakerEnabled != nil || speakerThreshold != nil {
+            var speakerPayload: [String: Any] = [:]
+            if let spkEnabled = speakerEnabled { speakerPayload["enabled"] = spkEnabled }
+            if let spkThreshold = speakerThreshold { speakerPayload["threshold"] = spkThreshold }
+            payload["speaker"] = speakerPayload
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -225,6 +240,74 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             ))
         } catch {
             return .failure(error)
+        }
+    }
+
+
+    // MARK: - Enrolled Speaker (voiceprint) API
+
+    public struct SpeakerStatus: Sendable {
+        public var enabled: Bool
+        public var profile: String
+        public var threshold: Double
+        public var hasProfile: Bool
+    }
+
+    public static func fetchSpeakerStatus(wsURL: URL) async -> SpeakerStatus? {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/speaker")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            return SpeakerStatus(
+                enabled: (obj["enabled"] as? Bool) ?? false,
+                profile: (obj["profile"] as? String) ?? "me",
+                threshold: (obj["threshold"] as? Double) ?? 0.62,
+                hasProfile: (obj["has_profile"] as? Bool) ?? false
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Enroll the owner's voice from one 24 kHz mono PCM16 clip (base64).
+    public static func enrollSpeakerSample(wsURL: URL, pcm24kBase64: String) async -> Result<Int, Error> {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/speaker/enroll")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 30.0
+        do {
+            let payload: [String: Any] = ["pcm16_base64": pcm24kBase64, "sample_rate": 24000]
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP error"
+                return .failure(NSError(domain: "MiniSkydive", code: 11, userInfo: [NSLocalizedDescriptionKey: msg]))
+            }
+            let enrolled = obj["enrolled"] as? [String: Any] ?? [:]
+            let total = (enrolled["total_samples"] as? Int) ?? (enrolled["samples"] as? Int) ?? 0
+            return .success(total)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public static func clearSpeakerProfile(wsURL: URL) async -> Bool {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/speaker/clear")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 6.0
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        } catch {
+            return false
         }
     }
 
@@ -382,6 +465,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 self.notifyMain { $0.sessionDidReceiveError(code: "screen", message: msg) }
             }
         }
+    }
+
+    /// Drop a stale "screen recording denied" flag once the system reports the permission is present.
+    public func clearScreenCapturePermissionDenied() {
+        screenCapture.clearPermissionDenied()
     }
 
     public func retryScreenCaptureIfNeeded() async {

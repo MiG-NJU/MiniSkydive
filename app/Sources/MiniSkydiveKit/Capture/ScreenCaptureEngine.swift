@@ -157,6 +157,11 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     public private(set) var isCapturing: Bool = false
     public private(set) var permissionDenied: Bool = false
 
+    /// Clear a stale permission-denied flag after the user granted Screen Recording.
+    public func clearPermissionDenied() {
+        permissionDenied = false
+    }
+
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let diffEstimator = FrameDiffEstimator()

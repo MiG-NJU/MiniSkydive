@@ -7,11 +7,11 @@ struct HistoryWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Session Runs (\(vm.tasks.count))")
+                Text(L10n.t("Session Runs (%d)", vm.tasks.count))
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if vm.tasks.contains(where: { !$0.isActive }) {
-                    Button("Clear Finished") {
+                    Button(L10n.t("Clear Finished")) {
                         vm.clearCompletedTasks()
                     }
                     .buttonStyle(MSSecondaryButtonStyle())
@@ -26,9 +26,9 @@ struct HistoryWindowView: View {
 #if swift(>=5.9)
                 if #available(macOS 14.0, *) {
                     ContentUnavailableView(
-                        "No Session History Yet",
+                        L10n.t("No Session History Yet"),
                         systemImage: "clock.arrow.circlepath",
-                        description: Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
+                        description: Text(L10n.t("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here."))
                     )
                 } else {
                     historyEmptyStateFallback
@@ -45,17 +45,17 @@ struct HistoryWindowView: View {
                                 .lineLimit(2)
                             Spacer()
                             if task.isActive {
-                                Button("Stop") { vm.dismissTask(task) }
+                                Button(L10n.t("Stop")) { vm.dismissTask(task) }
                                     .buttonStyle(.borderless)
                                     .foregroundStyle(MSDesign.rose)
                                     .font(.caption.weight(.semibold))
                             } else {
-                                Button("Run Again") { vm.rerunTask(task) }
+                                Button(L10n.t("Run Again")) { vm.rerunTask(task) }
                                     .buttonStyle(.borderless)
                                     .foregroundStyle(MSDesign.indigo)
                                     .font(.caption.weight(.semibold))
                             }
-                            Text(task.state.uppercased())
+                            Text(L10n.t(task.state.uppercased()))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
@@ -86,9 +86,9 @@ struct HistoryWindowView: View {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 34))
                 .foregroundStyle(.secondary)
-            Text("No Session History Yet")
+            Text(L10n.t("No Session History Yet"))
                 .font(.system(size: 15, weight: .semibold))
-            Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
+            Text(L10n.t("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

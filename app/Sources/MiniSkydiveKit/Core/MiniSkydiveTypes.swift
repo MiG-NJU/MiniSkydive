@@ -244,6 +244,10 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var asrHasToken: Bool
     public var captureMaxEdge: Int
     public var captureJpegQuality: Int
+    public var speakerEnabled: Bool
+    public var speakerProfile: String
+    public var speakerThreshold: Double
+    public var speakerHasProfile: Bool
 
     public init(
         llmDialect: String = "deepseek",
@@ -256,7 +260,11 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         asrModel: String = "FunAudioLLM/SenseVoiceSmall",
         asrHasToken: Bool = false,
         captureMaxEdge: Int = 1280,
-        captureJpegQuality: Int = 58
+        captureJpegQuality: Int = 58,
+        speakerEnabled: Bool = false,
+        speakerProfile: String = "me",
+        speakerThreshold: Double = 0.62,
+        speakerHasProfile: Bool = false
     ) {
         self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
@@ -269,6 +277,10 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.asrHasToken = asrHasToken
         self.captureMaxEdge = captureMaxEdge
         self.captureJpegQuality = captureJpegQuality
+        self.speakerEnabled = speakerEnabled
+        self.speakerProfile = speakerProfile
+        self.speakerThreshold = speakerThreshold
+        self.speakerHasProfile = speakerHasProfile
     }
 }
 
