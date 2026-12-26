@@ -16,17 +16,20 @@ import io
 import math
 import os
 import re
-import shutil
+import shutil as shutil  # Backwards-compatible module alias for launcher hooks.
 import subprocess
 import sys
 import time
 import webbrowser
-from pathlib import Path
+from functools import lru_cache
 from typing import Any
 
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .windows_app_catalog import AppNotFound, AppSelectionError
+from .windows_apps import WINDOWS_APP_ALIASES as WINDOWS_APP_ALIASES, WindowsAppWindow, open_windows_app
+from .windows_display import capture_target, check_frame_target, check_pointer, exclude_client_ui, physical_pixels
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -148,62 +151,6 @@ WINDOWS_VK: dict[str, int] = {
 
 EXTENDED_VKS = {
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D,
-}
-
-WINDOWS_APP_ALIASES: dict[str, str] = {
-    "chrome": "chrome",
-    "google chrome": "chrome",
-    "谷歌浏览器": "chrome",
-    "浏览器": "msedge",
-    "edge": "msedge",
-    "microsoft edge": "msedge",
-    "firefox": "firefox",
-    "notepad": "notepad.exe",
-    "记事本": "notepad.exe",
-    "备忘录": "notepad.exe",
-    "notes": "notepad.exe",
-    "calculator": "calc.exe",
-    "calc": "calc.exe",
-    "计算器": "calc.exe",
-    "paint": "mspaint.exe",
-    "mspaint": "mspaint.exe",
-    "画图": "mspaint.exe",
-    "画板": "mspaint.exe",
-    "白板": "mspaint.exe",
-    "freeform": "mspaint.exe",
-    "explorer": "explorer.exe",
-    "finder": "explorer.exe",
-    "访达": "explorer.exe",
-    "文件资源管理器": "explorer.exe",
-    "文件管理器": "explorer.exe",
-    "cmd": "cmd.exe",
-    "command prompt": "cmd.exe",
-    "powershell": "powershell.exe",
-    "terminal": "wt.exe",
-    "windows terminal": "wt.exe",
-    "终端": "wt.exe",
-    "vscode": "code",
-    "vs code": "code",
-    "visual studio code": "code",
-    "code": "code",
-    "task manager": "taskmgr.exe",
-    "任务管理器": "taskmgr.exe",
-    "settings": "ms-settings:",
-    "system settings": "ms-settings:",
-    "系统设置": "ms-settings:",
-    "设置": "ms-settings:",
-    "control panel": "control.exe",
-    "控制面板": "control.exe",
-    "wechat": "WeChat",
-    "微信": "WeChat",
-    "qq": "QQ",
-    "feishu": "Feishu",
-    "lark": "Feishu",
-    "飞书": "Feishu",
-    "dingtalk": "DingTalk",
-    "钉钉": "DingTalk",
-    "网易云音乐": "cloudmusic",
-    "netease music": "cloudmusic",
 }
 
 _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -584,14 +531,8 @@ def check_windows_uipi_target(px: int | None = None, py: int | None = None) -> t
         t_rid, _, err, exe_name = get_process_integrity_info(pid)
         blocked = (err == ERROR_ACCESS_DENIED) or (t_rid is not None and t_rid > self_rid)
         if blocked:
-            title = ""
-            if hasattr(user32, "GetWindowTextW"):
-                tbuf = ctypes.create_unicode_buffer(128)
-                if user32.GetWindowTextW(hwnd, tbuf, 128) > 0:
-                    title = tbuf.value.strip()
-            target_desc = exe_name or title or f"pid={pid}"
-            if exe_name and title and exe_name.lower() not in title.lower():
-                target_desc = f"{exe_name} ({title})"
+            # Errors can become model context. Never include chat or document titles.
+            target_desc = exe_name or f"pid={pid}"
             t_lbl = "High/Admin (access denied)" if err == ERROR_ACCESS_DENIED and t_rid is None else _integrity_label(t_rid)
             return (
                 False,
@@ -714,31 +655,79 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+def capture_windows_screen(
+    *, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0, ui_thread_id: int | None = None,
+) -> ScreenFrame:
+    """Capture the display containing the active application, once, in physical pixels."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
+    with physical_pixels():
+        primary = get_windows_primary_bounds()
+        bounds, hwnd = capture_target(primary)
+        with exclude_client_ui(ui_thread_id, bounds) as masks:
+            rgb = _grab_display(*bounds)
+        for rectangle in masks:
+            rgb.paste((30, 30, 30), rectangle)
+        if capture_target(primary) != (bounds, hwnd):
+            raise RuntimeError("stale_frame: active display changed during capture")
+    pw, ph = rgb.size
+    if (pw, ph) != bounds[2:]:
+        raise RuntimeError("stale_frame: capture dimensions changed")
+    longest = max(pw, ph)
+    if max_edge > 0 and longest > max_edge:
+        scale = max_edge / float(longest)
+        size = max(2, int(round(pw * scale))), max(2, int(round(ph * scale)))
+        rgb = rgb.resize(size, Image.Resampling.BILINEAR)
 
-    rgb: Image.Image | None = None
+    out_buf = io.BytesIO()
+    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
+    return ScreenFrame(
+        jpeg_bytes=out_buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq,
+        capture_bounds=bounds, capture_hwnd=hwnd,
+    )
+
+
+@lru_cache(maxsize=1)
+def _native_capture_dlls() -> tuple[Any, Any]:
+    """Keep 64-bit GDI handles intact without changing another library's prototypes."""
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+    p, i, d = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32
+    user.GetDC.argtypes, user.GetDC.restype = [p], p
+    user.ReleaseDC.argtypes = [p, p]
+    gdi.CreateCompatibleDC.argtypes, gdi.CreateCompatibleDC.restype = [p], p
+    gdi.CreateDIBSection.argtypes = [p, ctypes.POINTER(_BITMAPINFO), d, ctypes.POINTER(p), p, d]
+    gdi.CreateDIBSection.restype = p
+    gdi.SelectObject.argtypes, gdi.SelectObject.restype = [p, p], p
+    gdi.BitBlt.argtypes = [p, i, i, i, i, p, i, i, d]
+    gdi.DeleteObject.argtypes = gdi.DeleteDC.argtypes = [p]
+    return user, gdi
+
+
+def _grab_display(left: int, top: int, w: int, h: int) -> Image.Image:
+    """Both capture paths use the same rectangle, including negative origins."""
     try:
         import mss  # type: ignore[import-not-found]
 
-        with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(mon)
-            rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        with (mss.MSS if hasattr(mss, "MSS") else mss.mss)() as sct:
+            raw = sct.grab({"left": left, "top": top, "width": w, "height": h})
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
-        rgb = None
-
-    if rgb is None:
-        _, _, w, h = get_windows_primary_bounds()
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+        if sys.platform != "win32":
+            raise
+        loader = ctypes.windll  # type: ignore[attr-defined]
+        if isinstance(loader, ctypes.LibraryLoader):
+            user32, gdi32 = _native_capture_dlls()
+        else:
+            user32, gdi32 = loader.user32, loader.gdi32
         hdc_screen = user32.GetDC(0)
         if not hdc_screen:
             raise RuntimeError("Win32 GetDC(0) failed (desktop may be locked / UAC secure desktop active)")
         hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            user32.ReleaseDC(0, hdc_screen)
+            raise RuntimeError("Win32 CreateCompatibleDC failed")
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -756,36 +745,28 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             0,
         )
         if not hbmp or not bits_ptr.value:
-            if hdc_mem:
-                gdi32.DeleteDC(hdc_mem)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(0, hdc_screen)
             raise RuntimeError("Win32 CreateDIBSection failed")
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
         try:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+            if not old_obj:
+                raise RuntimeError("Win32 SelectObject failed")
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, left, top, SRCCOPY | CAPTUREBLT)
             if not ok:
                 raise RuntimeError("Win32 BitBlt failed")
+            if hasattr(gdi32, "GdiFlush") and not gdi32.GdiFlush():
+                raise RuntimeError("Win32 GdiFlush failed")
             buf_bytes = ctypes.string_at(bits_ptr.value, w * h * 4)
-            rgb = Image.frombuffer("RGBA", (w, h), buf_bytes, "raw", "BGRA", 0, 1).convert("RGB")
+            return Image.frombytes("RGB", (w, h), buf_bytes, "raw", "BGRX")
         finally:
-            gdi32.SelectObject(hdc_mem, old_obj)
+            if old_obj:
+                gdi32.SelectObject(hdc_mem, old_obj)
             gdi32.DeleteObject(hbmp)
             gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(0, hdc_screen)
-
-    pw, ph = rgb.size
-    longest = max(pw, ph)
-    if max_edge > 0 and longest > max_edge:
-        scale = max_edge / float(longest)
-        out_w = max(2, int(round(pw * scale)))
-        out_h = max(2, int(round(ph * scale)))
-        rgb = rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
-    else:
-        out_w, out_h = pw, ph
-
-    out_buf = io.BytesIO()
-    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
 
 
 def map_windows_coords(
@@ -796,8 +777,8 @@ def map_windows_coords(
     primary_bounds: tuple[int, int, int, int],
     coord_space: str = "pixel",
 ) -> tuple[int, int]:
-    """Map model coordinates (`0..frame.width` or `0..1000`) to primary Windows display pixels."""
-    ox, oy, pw, ph = primary_bounds
+    """Map model coordinates through the exact display the frame came from."""
+    ox, oy, pw, ph = (frame.capture_bounds if frame else None) or primary_bounds
     pw, ph = max(1, pw), max(1, ph)
     if coord_space == "pixel" and frame is not None and frame.width > 0 and frame.height > 0:
         # The wire protocol maps 1000 to the last pixel, not the frame extent.
@@ -826,8 +807,10 @@ def normalize_to_win32_absolute(
     """Convert virtual-desktop pixel `(px, py)` into `0..65535` `MOUSEEVENTF_VIRTUALDESK` coordinates."""
     vx, vy, vw, vh = virtual_bounds
     vw, vh = max(2, vw), max(2, vh)
-    ax = int(round(((px - vx) * 65535.0) / float(vw - 1)))
-    ay = int(round(((py - vy) * 65535.0) / float(vh - 1)))
+    # Aim inside the pixel's interval, not a rounding boundary that can put
+    # the pointer a pixel away or even on the adjacent display at a seam.
+    ax = ((px - vx) * 65536 + 32768) // vw
+    ay = ((py - vy) * 65536 + 32768) // vh
     return (max(0, min(65535, ax)), max(0, min(65535, ay)))
 
 
@@ -862,38 +845,13 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
-def _find_windows_shortcut(name: str) -> str | None:
-    """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
-    target_low = name.strip().lower()
-    if not target_low:
-        return None
-    roots = [
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
-    ]
-    best_partial: str | None = None
-    for root in roots:
-        if not str(root) or not root.is_dir():
-            continue
-        try:
-            for lnk in root.rglob("*.lnk"):
-                stem = lnk.stem.lower()
-                if stem == target_low:
-                    return str(lnk)
-                if best_partial is None and target_low in stem:
-                    best_partial = str(lnk)
-        except OSError:
-            continue
-    return best_partial
-
-
 class WindowsExecutor:
     """Real Windows 10/11 desktop executor via Win32 `SendInput`."""
 
     def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self._left_held = False
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -902,6 +860,13 @@ class WindowsExecutor:
         sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))  # type: ignore[attr-defined]
         if sent == 0:
             raise RuntimeError("Win32 SendInput returned 0 (target window may be running elevated as Administrator)")
+        if sent < len(items):
+            # A partially delivered click or Unicode pair can leave the key held.
+            tail = items[sent]
+            if (tail.type == INPUT_MOUSE and tail.u.mi.dwFlags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)
+                    or tail.type == INPUT_KEYBOARD and tail.u.ki.dwFlags & KEYEVENTF_KEYUP):
+                self._send_inputs([tail])
+            raise RuntimeError(f"Win32 SendInput delivered only {sent}/{len(items)} events")
 
     def _mouse_input(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
         inp = _INPUT()
@@ -966,15 +931,36 @@ class WindowsExecutor:
                 events.extend((down, up))
         return events
 
-    def _move_abs(self, px: int, py: int) -> None:
+    def _move_abs(self, px: int, py: int, *, dwell: float = 0.0) -> bool:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
+        if dwell:
+            time.sleep(dwell)
+        return check_pointer(px, py)
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def release_mouse(self) -> None:
+        """Do not leave our synthetic button down after cancellation or failure."""
+        if self._left_held:
+            with physical_pixels():
+                self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
+            self._left_held = False
+
+    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> bool | None:
         enable_windows_dpi_awareness()
+        with physical_pixels():
+            try:
+                return self._execute_input(cmd, frame)
+            except Exception:
+                self.release_mouse()
+                raise
+
+    def _execute_input(self, cmd: ActionCommand, frame: ScreenFrame | None) -> bool | None:
+        """Return True only when the native cursor position was verified."""
         verb = cmd.verb.lower()
         pbounds = get_windows_primary_bounds()
         vbounds = get_windows_virtual_bounds()
+        if frame is not None:
+            check_frame_target(frame, pbounds, keyboard=verb in ("type", "press", "hotkey"))
 
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
             return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
@@ -986,14 +972,12 @@ class WindowsExecutor:
 
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
-            self._move_abs(px, py)
-            return
+            return self._move_abs(px, py)
 
         if verb in ("click", "right_click", "double_click"):
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
-            self._move_abs(px, py)
-            time.sleep(0.01)
+            verified = self._move_abs(px, py, dwell=0.01)
             btn = "right" if verb == "right_click" else str(cmd.args.get("button", "left")).lower()
             if btn == "right":
                 down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
@@ -1004,30 +988,36 @@ class WindowsExecutor:
             self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
             if verb == "double_click":
                 time.sleep(0.035)
+                try:
+                    check_pointer(px, py)
+                except RuntimeError as exc:
+                    raise RuntimeError("partial_action: pointer moved after the first click") from exc
                 self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
-            return
+            return verified
 
         if verb == "mouse_down":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
-            self._move_abs(px, py)
+            verified = self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
-            return
+            self._left_held = True
+            return verified
 
         if verb == "mouse_up":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
-            self._move_abs(px, py)
+            verified = self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
-            return
+            self._left_held = False
+            return verified
 
         if verb == "drag":
             x1, y1 = _pt(cmd.args["x1"], cmd.args["y1"])
             x2, y2 = _pt(cmd.args["x2"], cmd.args["y2"])
             _guard_uipi(x1, y1)
-            self._move_abs(x1, y1)
-            time.sleep(0.015)
+            self._move_abs(x1, y1, dwell=0.015)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+            self._left_held = True
             try:
                 steps = 14
                 for i in range(1, steps + 1):
@@ -1037,9 +1027,11 @@ class WindowsExecutor:
                     ax, ay = normalize_to_win32_absolute(ix, iy, vbounds)
                     self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                     time.sleep(0.01)
+                return check_pointer(x2, y2)
+            except RuntimeError as exc:
+                raise RuntimeError("partial_action: drag interrupted") from exc
             finally:
-                self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
-            return
+                self.release_mouse()
 
         if verb in ("stroke", "circle", "ellipse"):
             from .executor import _catmull_rom_smooth
@@ -1067,23 +1059,30 @@ class WindowsExecutor:
                     lx, ly = rx * math.cos(th), ry * math.sin(th)
                     pts.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
             if len(pts) >= 2:
+                # Curves can overshoot their control points. Keep the entire
+                # stroke on the observed display even if the next one touches it.
+                left, top, width, height = (frame.capture_bounds if frame else None) or pbounds
+                pts = [(max(left, min(left + width - 1, x)), max(top, min(top + height - 1, y))) for x, y in pts]
                 _guard_uipi(int(round(pts[0][0])), int(round(pts[0][1])))
-                self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])))
-                time.sleep(0.015)
+                self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])), dwell=0.015)
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+                self._left_held = True
                 try:
                     for fx, fy in pts[1:]:
                         ax, ay = normalize_to_win32_absolute(int(round(fx)), int(round(fy)), vbounds)
                         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                         time.sleep(0.006)
+                    return check_pointer(round(pts[-1][0]), round(pts[-1][1]))
+                except RuntimeError as exc:
+                    raise RuntimeError("partial_action: stroke interrupted") from exc
                 finally:
-                    self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
-            return
+                    self.release_mouse()
+            raise ValueError("invalid_command: stroke needs at least two points")
 
         if verb == "scroll":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
-            self._move_abs(px, py)
+            verified = self._move_abs(px, py)
             dx = int(cmd.args.get("dx", 0))
             dy = int(cmd.args.get("dy", 0))
             events: list[_INPUT] = []
@@ -1098,7 +1097,7 @@ class WindowsExecutor:
                 events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
                 self._send_inputs(events)
-            return
+            return verified
 
         if verb == "type":
             _guard_uipi(None, None)
@@ -1106,6 +1105,11 @@ class WindowsExecutor:
             events = self._unicode_inputs(text)
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
+                if idx and frame is not None:
+                    try:
+                        check_frame_target(frame, pbounds, keyboard=True)
+                    except RuntimeError as exc:
+                        raise RuntimeError("partial_action: keyboard focus changed during typing") from exc
                 self._send_inputs(events[idx : idx + 64])
                 if idx + 64 < len(events):
                     time.sleep(0.008)
@@ -1115,16 +1119,18 @@ class WindowsExecutor:
             _guard_uipi(None, None)
             raw_keys = [str(k).strip() for k in cmd.args.get("keys", []) if str(k).strip()]
             if not raw_keys:
-                return
+                raise ValueError("invalid_command: missing key")
             in_combo = len(raw_keys) >= 2
             vks: list[int] = []
             for k in raw_keys:
                 vk = resolve_windows_vk(k, in_combo=in_combo)
                 if vk is not None:
                     vks.append(vk)
-            if not vks and len(raw_keys) == 1:
+            if not vks and len(raw_keys) == 1 and len(raw_keys[0]) == 1:
                 self._send_inputs(self._unicode_inputs(raw_keys[0]))
                 return
+            if len(vks) != len(raw_keys):
+                raise ValueError("invalid_command: unsupported Windows shortcut")
             pressed: list[int] = []
             try:
                 for vk in vks:
@@ -1132,39 +1138,20 @@ class WindowsExecutor:
                     pressed.append(vk)
                     time.sleep(0.006)
             finally:
+                release_error = None
                 for vk in reversed(pressed):
-                    self._send_inputs([self._vk_input(vk, up=True)])
+                    try:
+                        self._send_inputs([self._vk_input(vk, up=True)])
+                    except RuntimeError as exc:
+                        release_error = exc
+                if release_error:
+                    raise release_error
             return
 
-    async def _open_app(self, raw_name: str) -> None:
-        cleaned = raw_name.strip().strip('"').strip("'")
-        if not cleaned:
-            return
-        if any(ch in cleaned for ch in "&|<>^;`\r\n\x00"):
-            raise ValueError(f"Unsafe Windows application name: {raw_name!r}")
-        mapped = WINDOWS_APP_ALIASES.get(cleaned.lower(), WINDOWS_APP_ALIASES.get(cleaned, cleaned))
-        if any(ch in mapped for ch in "&|<>^;`\r\n\x00"):
-            raise ValueError(f"Unsafe Windows application target: {mapped!r}")
-        # Direct URI scheme (e.g. `ms-settings:` or `ms-settings:privacy-microphone`, excluding `C:\...` drive paths)
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", mapped) and not re.match(r"^[a-zA-Z]:[\\/]", mapped):
-            os.startfile(mapped)  # type: ignore[attr-defined]
-            if self.app_open_wait_ms > 0:
-                await asyncio.sleep(self.app_open_wait_ms / 1000.0)
-            return
+        raise ValueError(f"Unsupported Windows command: {verb}")
 
-        target: str | None = shutil.which(mapped)
-        if not target and not mapped.lower().endswith(".exe"):
-            target = shutil.which(mapped + ".exe")
-        if not target:
-            target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
-
-        launch_target = target or mapped
-        if hasattr(os, "startfile"):
-            os.startfile(launch_target)  # type: ignore[attr-defined]
-        else:
-            raise RuntimeError(f"Failed to open Windows application {raw_name!r}: os.startfile unavailable")
-        if self.app_open_wait_ms > 0:
-            await asyncio.sleep(self.app_open_wait_ms / 1000.0)
+    async def _open_app(self, raw_name: str) -> WindowsAppWindow | None:
+        return await open_windows_app(raw_name, wait_ms=self.app_open_wait_ms)
 
     async def _open_url(self, raw_url: str) -> None:
         url = raw_url.strip()
@@ -1198,17 +1185,34 @@ class WindowsExecutor:
                 await asyncio.sleep(ms / 1000.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             if verb == "open_app":
-                await self._open_app(str(cmd.args.get("text", "")))
-                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                window = await self._open_app(str(cmd.args.get("text", "")))
+                confirmation = bool(window and window.needs_user_confirmation)
+                stage = ""
+                if window and window.exe.casefold() == "wegame.exe":
+                    stage = "wegame_login" if confirmation else "wegame_launcher"
+                elif window and window.via_launcher and not confirmation:
+                    stage = "launcher_only"
+                return ActionResult(
+                    command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    needs_user_confirmation=confirmation, app_stage=stage,
+                )
             if verb == "open_url":
                 await self._open_url(str(cmd.args.get("text", "")))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
-            return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            verified = await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            return ActionResult(
+                command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                pointer_verified=bool(verified),
+            )
+        except (AppNotFound, AppSelectionError) as exc:
+            return ActionResult(
+                command=cmd, ok=False, error=str(exc), app_choices=exc.choices,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
         except Exception as exc:
             return ActionResult(
                 command=cmd,
                 ok=False,
-                error=str(exc),
+                error="app_launch_error" if verb == "open_app" and isinstance(exc, OSError) else str(exc),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )

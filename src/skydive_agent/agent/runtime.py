@@ -9,8 +9,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import json
 import math
+import re
 import time
+from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageDraw
@@ -28,7 +31,10 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.parser import (
+    LineActionParser, match_instant_clear, match_instant_partial_prep,
+    match_windows_app_request, parse_action_line,
+)
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
@@ -36,7 +42,8 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
-from .prompts import build_system_prompt
+from .prompts import build_system_prompt, build_windows_interaction_prompt
+from .windows_interaction import GUI_VERBS, WindowsInteraction, app_pause_notice, describe_result
 from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
@@ -61,6 +68,7 @@ class SkyDiveRuntime:
         history: HistoryStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
+        text_frame_provider: Callable[[int, str, bool], Awaitable[ScreenFrame | None]] | None = None,
     ):
         self.cfg = cfg or AppConfig()
         if history is not None:
@@ -82,8 +90,11 @@ class SkyDiveRuntime:
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
+        self.bound_frame_client = False
+        self._normalized_windows = False
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
+        self._text_frame_provider = text_frame_provider
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
@@ -103,6 +114,7 @@ class SkyDiveRuntime:
         self._prefill_task: asyncio.Task[None] | None = None
         self._server_len_checked: bool = False
         self._current_goal: str | None = None
+        self._app_choices: tuple[float, tuple[str, ...]] | None = None
         self._state: str = "idle"
         self._cancel_event = asyncio.Event()
         self._resume_event = asyncio.Event()
@@ -212,14 +224,7 @@ class SkyDiveRuntime:
                     draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 32, 32))
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=65)
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=w,
-                    height=h,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                ), pt
+                return replace(frame, jpeg_bytes=buf.getvalue(), width=w, height=h, mime_type="image/jpeg"), pt
         except Exception:
             return frame, pt
 
@@ -237,14 +242,7 @@ class SkyDiveRuntime:
                 im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=jpeg_quality)
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=im.width,
-                    height=im.height,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                )
+                return replace(frame, jpeg_bytes=buf.getvalue(), width=im.width, height=im.height, mime_type="image/jpeg")
         except Exception:
             return frame
 
@@ -304,8 +302,23 @@ class SkyDiveRuntime:
     def _resolved_target(self) -> str:
         return normalize_device_target(self.cfg.agent.device_target)
 
+    @property
+    def windows_interactive(self) -> bool:
+        return self._resolved_target() == "windows" and not self.cfg.agent.dry_run and (
+            self.bound_frame_client or (not self._custom_executor and self.cfg.agent.auto_capture_screen)
+        )
+
+    @property
+    def action_coord_space(self) -> str:
+        if self.windows_interactive and self._normalized_windows:
+            return "normalized"
+        return self.cfg.agent.coord_space
+
     def sync_target_prompt(self) -> bool:
         """Keep Message 0 aligned with the active resolved device target."""
+        if not self.windows_interactive:
+            self.memory.desktop_mode = False
+            self._normalized_windows = False
         return self.memory.set_system_prompt(build_system_prompt(self._resolved_target()))
 
     def _build_default_executor(self) -> ActionExecutor:
@@ -443,14 +456,7 @@ class SkyDiveRuntime:
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
         self._frame_seq += 1
-        sequenced = ScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
-            seq=self._frame_seq,
-            ts=frame.ts,
-            mime_type=frame.mime_type,
-        )
+        sequenced = replace(frame, seq=self._frame_seq, saved_path=None)
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
         self._notify_frame_sync(saved, label)
@@ -461,6 +467,8 @@ class SkyDiveRuntime:
         label: str,
         *,
         fresh_after: float,
+        find_label: str = "",
+        require_video: bool = False,
     ) -> tuple[ScreenFrame | None, bool]:
         """Obtain a post-action confirmation frame that is guaranteed to postdate `fresh_after`.
 
@@ -472,14 +480,28 @@ class SkyDiveRuntime:
         """
         if self._fresh_frame_provider is not None:
             try:
-                cand = self._fresh_frame_provider(self._frame_seq + 1)
+                if find_label and self._text_frame_provider is not None:
+                    cand = self._text_frame_provider(self._frame_seq + 1, find_label, require_video)
+                else:
+                    cand = self._fresh_frame_provider(self._frame_seq + 1)
                 if inspect.isawaitable(cand):
                     cand = await cand
+                if cand is not None and self.windows_interactive and self.bound_frame_client:
+                    # Windows wall-clock readings can tie. Source IDs are
+                    # strictly ordered for this connection, unlike archive IDs.
+                    prior = self._latest_frame.source_seq if self._latest_frame else None
+                    if cand.ts < fresh_after or cand.source_seq is None or (prior is not None and cand.source_seq <= prior):
+                        return None, False
+                    cand = self._downscale_frame(cand, self.cfg.agent.watch_max_edge)
+                    return self._store_captured_frame(cand, label), True
                 if cand is not None and cand.ts > fresh_after:
                     return self._store_captured_frame(cand, label), True
             except Exception as exc:
                 print(f"[SCREEN] Fresh post-action capture failed ({label}): {exc}", flush=True)
 
+        if self.windows_interactive and self.bound_frame_client:
+            # No cached fallback or synthetic black frame on this connection.
+            return None, False
         if self._frame_provider is not None:
             timeout_s = max(0.0, self.cfg.agent.post_action_fresh_timeout_ms / 1000.0)
             deadline = time.monotonic() + timeout_s
@@ -579,6 +601,7 @@ class SkyDiveRuntime:
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
+        self._app_choices = None
         if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
             self._active_watch_items.clear()
         self._state = "idle"
@@ -651,6 +674,10 @@ class SkyDiveRuntime:
             if allow_instant_match
             else None
         )
+        if self.windows_interactive and (instant_cmd is None or instant_cmd.verb != "clear"):
+            # A partial transcript may still be negated. Activate once the final
+            # utterance arrives, never type/click under speculative speech.
+            return {"status": "skipped", "reason": "waiting_for_final_speech"}
         if instant_cmd is not None:
             sig = instant_cmd.raw.lower()
             if sig in self._early_instant_history:
@@ -707,17 +734,14 @@ class SkyDiveRuntime:
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
         compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge)
-        if self._latest_frame is not None and compact.jpeg_bytes == self._latest_frame.jpeg_bytes:
+        if (
+            self._latest_frame is not None
+            and compact.jpeg_bytes == self._latest_frame.jpeg_bytes
+            and compact.source_seq == self._latest_frame.source_seq
+        ):
             return self._latest_frame
         self._frame_seq += 1
-        sequenced = ScreenFrame(
-            jpeg_bytes=compact.jpeg_bytes,
-            width=compact.width,
-            height=compact.height,
-            seq=self._frame_seq,
-            ts=compact.ts,
-            mime_type=compact.mime_type,
-        )
+        sequenced = replace(compact, seq=self._frame_seq, saved_path=None)
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
         return saved
@@ -769,17 +793,7 @@ class SkyDiveRuntime:
         compacted: list[ScreenFrame] = []
         for fr in picked[:-1]:
             c = cls._downscale_frame(fr, 640, jpeg_quality=50)
-            compacted.append(
-                ScreenFrame(
-                    jpeg_bytes=c.jpeg_bytes,
-                    width=c.width,
-                    height=c.height,
-                    seq=fr.seq,
-                    ts=fr.ts,
-                    mime_type=c.mime_type,
-                    saved_path=fr.saved_path,
-                )
-            )
+            compacted.append(c)
         compacted.append(picked[-1])
         return compacted[0], compacted[1:]
 
@@ -871,7 +885,7 @@ class SkyDiveRuntime:
         self._prefill_task = asyncio.create_task(_run_prefill())
 
     @staticmethod
-    def _visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
+    def _visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes, *, mask_overlays: bool = True) -> float:
         """True changed-tile fraction (0.0..1.0) masking macOS menu bar & bottom Floating Bar."""
         if prev_jpg is None:
             return 1.0
@@ -883,18 +897,134 @@ class SkyDiveRuntime:
                 a = np.asarray(im_a.convert("L").resize((64, 36), Image.Resampling.BILINEAR), dtype=np.int16)
                 b = np.asarray(im_b.convert("L").resize((64, 36), Image.Resampling.BILINEAR), dtype=np.int16)
             diff = np.abs(a - b)
-            diff[0, :] = 0  # mask menu-bar clock / network meter
-            diff[int(36 * 0.76):, int(64 * 0.22):int(64 * 0.78)] = 0  # mask floating bar
-            return float(np.count_nonzero(diff >= 15)) / float(35 * 64)
+            if mask_overlays:
+                diff[0, :] = 0  # mask menu-bar clock / network meter
+                diff[int(36 * 0.76):, int(64 * 0.22):int(64 * 0.78)] = 0  # mask floating bar
+            return float(np.count_nonzero(diff >= 15)) / float((35 if mask_overlays else 36) * 64)
         except Exception:
             return 1.0
 
     # ------------------------------------------------------------ core loop
-    async def _run_goal(
+    async def _windows_notice(self, text: str, step: int, *, clarification: bool = False) -> ActionResult:
+        args: dict[str, Any] = {"text": text}
+        if clarification:
+            args["clarification"] = True
+        say = ActionCommand(verb="say", args=args, raw="say " + json.dumps(text, ensure_ascii=False))
+        await self._emit("assistant.reply", step=step, text=text)
+        await self._emit("action.emit", step=step, raw=say.raw, verb=say.verb, args=say.args)
+        result = await self.executor.execute(say, None)
+        await self._emit("action.result", step=step, **result.to_dict())
+        self.history.log_actions(step, say.raw, [result])
+        return result
+
+    async def _run_goal(self, goal: str, *, source: str, **kwargs: Any) -> dict[str, Any]:
+        if not self.windows_interactive:
+            return await self._run_steps(goal, source=source, **kwargs)
+        watch = bool(kwargs.get("proactive_watch"))
+        desktop = WindowsInteraction.for_goal(goal, shell_enabled=self.cfg.agent.allow_slow_bash and not watch)
+        status = "stopped"
+        self._last_reflection = None
+        try:
+            if not watch:
+                self.memory.begin_desktop_task()
+                self._tasks_processed += 1
+                self._user_request_count += 1
+                await self._emit("task.started", goal=goal, source=source)
+                # A standalone launch has a native success condition. Do not
+                # wait on /models, upload the desktop, or ask an LLM to verify.
+                # A visible title is content, not a program name. Avoid a
+                # cold Start-menu/Store inventory scan before matching it.
+                # A numbered answer is valid only for the immediate, unexpired
+                # local question. Re-resolve the selected name before dispatch.
+                pending, self._app_choices = self._app_choices, None
+                launch = None
+                if pending:
+                    if re.fullmatch(r"(?:取消|算了|不用了|都不是|都不要|停止|cancel|nevermind)[。！! ]*", goal, re.I):
+                        status = "stopped"
+                        desktop.last_reply = "已取消选择，没有启动应用。"
+                        await self._windows_notice(desktop.last_reply, 0)
+                        await self._emit("task.completed", status=status, goal=goal, total_steps=0)
+                        return {"status": status, "goal": goal, "total_steps": 0, "reason": "choice_cancelled"}
+                    selection = re.fullmatch(r"(?:打开|选择|就选|选)?\s*第?([一二三四五六七八九十\d]+)个?[。！! ]*", goal)
+                    choices = pending[1]
+                    expired = time.monotonic() > pending[0]
+                    name = next((v for v in choices if v.casefold() == goal.casefold()), "")
+                    if selection and not expired and selection[1] in ("一", "二", "三", "1", "2", "3"):
+                        pos = "一二三123".index(selection[1]) % 3
+                        if pos < len(choices):
+                            name = choices[pos]
+                    if (selection or name) and (not name or expired):
+                        if not expired:
+                            self._app_choices = pending
+                        desktop.last_reply = ("选择已过期，请重新说要打开哪个应用。" if expired
+                                              else f"没有这个选项，请选择 1 到 {len(choices)}。")
+                        status = "paused"
+                        await self._windows_notice(desktop.last_reply, 0)
+                        await self._emit("task.completed", status=status, goal=goal, total_steps=0)
+                        return {"status": status, "goal": goal, "total_steps": 0, "reason": "invalid_choice"}
+                    if name:
+                        launch = ActionCommand(verb="open_app", args={"text": name},
+                                               raw="open_app " + json.dumps(name, ensure_ascii=False))
+                if launch is None and desktop.prefer_app_lookup():
+                    launch = await asyncio.to_thread(
+                        match_windows_app_request, goal, include_unresolved=not desktop.visual_only,
+                    )
+                if launch:
+                    await self._emit("action.emit", step=1, raw=launch.raw, verb=launch.verb, args=launch.args)
+                    result = await self.executor.execute(launch, None)
+                    await self._emit("action.result", step=1, **result.to_dict())
+                    self.history.log_actions(1, launch.raw, [result], ttft_ms=0.0)
+                    self._latest_frame = None
+                    name = str(launch.args["text"])
+                    pause = app_pause_notice(result)
+                    desktop.last_reply = pause or f"已打开 {name}。"
+                    status = "paused" if pause else "completed"
+                    notice = await self._windows_notice(desktop.last_reply, 1, clarification=bool(result.app_choices))
+                    self.memory.append_user(goal, tag="windows_app_request")
+                    if result.app_choices:
+                        self._app_choices = (time.monotonic() + 60, result.app_choices)
+                    self.memory.append_assistant(
+                        "等待用户确认应用名称。" if result.app_choices else desktop.last_reply, tag="windows_app_result",
+                    )
+                    await self._emit("task.completed", status=status, goal=goal, total_steps=1)
+                    return {
+                        "status": status, "goal": goal, "total_steps": 1,
+                        "steps": [{"step": 1, "actions": [result.to_dict(), notice.to_dict()],
+                                   "fast_ttft_ms": 0.0, "fast_usage": {}, "reflection": None}],
+                        "history_file": str(self.history.history_path), "context": self.memory.stats(),
+                        "last_reflection": None,
+                    }
+            # Cap a single user interaction even if a backend continuously
+            # streams low-value tokens or proposes different but cyclic plans.
+            async with asyncio.timeout(90):
+                response = await self._run_steps(goal, source=source, desktop=desktop, **kwargs)
+                status = response["status"]
+                return response
+        except TimeoutError:
+            status = "paused"
+            desktop.last_reply = "响应超时，已暂停。请确认当前窗口后再试。"
+            if not watch:
+                await self._windows_notice(desktop.last_reply, 0)
+            await self._emit("task.completed", status=status, goal=goal, total_steps=len(desktop.actions))
+            return {"status": status, "goal": goal, "total_steps": len(desktop.actions), "reason": "timeout"}
+        except Exception as exc:
+            status = "error"
+            await self._emit("error", message=str(exc), goal=goal, step=0)
+            await self._emit("task.completed", status=status, goal=goal, total_steps=0)
+            return {"status": status, "goal": goal, "total_steps": 0, "error": str(exc)}
+        finally:
+            if not watch:
+                self.memory.remember_desktop_outcome(goal, status, desktop.last_reply)
+                self.last_action_finished_at = time.monotonic()
+            self._state = "idle"
+            self._current_goal = None
+
+    async def _run_steps(
         self,
         goal: str,
         *,
         source: str,
+        desktop: WindowsInteraction | None = None,
         proactive_watch: bool = False,
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
@@ -915,7 +1045,16 @@ class SkyDiveRuntime:
                         flush=True,
                     )
 
-        if not proactive_watch and not early_partial:
+        if desktop:
+            self._normalized_windows = self.bound_frame_client and bool(
+                getattr(self.llm, "prefers_normalized_coordinates", False)
+            )
+            self.memory.desktop_mode = True
+            self.memory.set_system_prompt(build_windows_interaction_prompt(
+                normalized=self.action_coord_space == "normalized",
+                shell=desktop.allow_bash, recall=desktop.allow_recall,
+            ))
+        elif not proactive_watch and not early_partial:
             self._tasks_processed += 1
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
@@ -926,16 +1065,17 @@ class SkyDiveRuntime:
         elif proactive_watch and watch_frame is not None:
             compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
             self._frame_seq += 1
-            compact = ScreenFrame(
-                jpeg_bytes=compact.jpeg_bytes,
-                width=compact.width,
-                height=compact.height,
-                seq=self._frame_seq,
-                ts=compact.ts,
-                mime_type=compact.mime_type,
-            )
+            compact = replace(compact, seq=self._frame_seq)
             initial_frame = self.history.save_frame(compact, label="watch")
             self._latest_frame = initial_frame
+        elif desktop:
+            initial_frame, fresh = await self._capture_post_action_frame(
+                "initial", fresh_after=time.time(), find_label=desktop.title, require_video=desktop.single_video_request(),
+            )
+            if not fresh or initial_frame is None:
+                await self._windows_notice("未获取到当前窗口的新画面，已暂停操作。", 0)
+                await self._emit("task.completed", status="paused", goal=goal, total_steps=0)
+                return {"status": "paused", "reason": "missing_fresh_frame", "goal": goal, "total_steps": 0, "steps": []}
         elif early_partial:
             # Reuse the fresh cached frame (< 3.0s old) for zero synchronous capture latency and 100% KV-cache hit!
             # Only refresh when no frame exists yet or the cached frame is stale.
@@ -1014,8 +1154,8 @@ class SkyDiveRuntime:
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
                         return ""
-                    if self.cfg.agent.coord_space == "pixel":
-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
+                    if self.action_coord_space == "pixel":
+                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width - 1}, Y in 0..{fr.height - 1}).\n"
                     return "Coordinates: normalized 0..1000.\n"
 
                 if step == 1 and instant_clear:
@@ -1053,6 +1193,42 @@ class SkyDiveRuntime:
                         "The screen visually changed while you are observing live. Compare this new screenshot against the previous screenshot(s) in the conversation.\n"
                         "If the user asked you to monitor, watch, or report/narrate screen changes (or if an active interaction/condition calls for a response), immediately report what changed via `say \"...\"` (plus `done`) or take ONE action; output `noop` ONLY when no watch/narration is active and no proactive assistance is needed."
                     )
+                elif desktop:
+                    # Live frames are observations, never an implicit replacement
+                    # for the action-specific frame requested from the client.
+                    self._live_stream_frames.clear()
+                    if step == 1:
+                        attach_frame = initial_frame
+                    elif from_reflect:
+                        attach_frame, fresh = await self._capture_post_action_frame(
+                            f"after_think_{step}", fresh_after=time.time()
+                        )
+                        if not fresh or attach_frame is None:
+                            desktop.paused = "规划后未取得新画面，已暂停操作。"
+                            final_status = "paused"
+                            break
+                        from_reflect = False
+                    else:
+                        attach_frame = pending_fast_frame
+                    detail = ""
+                    if pending_fast_summary:
+                        detail += f"Last input: {pending_fast_summary}\n"
+                    if active_plan:
+                        detail += f"Check this suggestion against the new screenshot: {active_plan[:500]}\n"
+                    if desktop.visual_only:
+                        detail += "Only select a unique matching item on screen. Do not type or navigate away.\n"
+                    if desktop.selected_title and desktop.video_click_confirmed:
+                        detail += (
+                            "A unique matching video title was selected. Check this fresh image for playback or the "
+                            "new matching page. If confirmed, done with a short summary. Never click the title again.\n"
+                        )
+                    fast_user_text = (
+                        f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}\n"
+                        f"{_res_note(attach_frame)}Step {step}. {detail}" + _FAST_OUTPUT
+                    )
+                    pending_fast_frame, pending_fast_summary, active_plan = None, "", ""
+                    self._live_stream_notes.clear()
+                    self._live_speech_event.clear()
                 elif step == 1 and not self._initial_frame_recorded:
                     attach_frame = initial_frame
                     pin_turn = True
@@ -1179,6 +1355,35 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                local_command = instant_clear if step == 1 else None
+                if desktop and desktop.title and latest_attached and step == 1 and not proactive_watch:
+                    from ..actions.windows_visible_text import locate_visible_text
+                    exact_video = desktop.single_video_request()
+                    center = latest_attached.label_center
+                    if not latest_attached.label_checked:
+                        # Older clients and in-process executors still get the
+                        # same conservative match on the model-sized JPEG.
+                        rect = await locate_visible_text(latest_attached, desktop.title, require_video=exact_video)
+                        if rect:
+                            center = (
+                                ((rect[0] + rect[2]) // 2) / max(1, latest_attached.width - 1),
+                                ((rect[1] + rect[3]) // 2) / max(1, latest_attached.height - 1),
+                            )
+                    if center:
+                        x = round(center[0] * (latest_attached.width - 1))
+                        y = round(center[1] * (latest_attached.height - 1))
+                        if self.action_coord_space == "normalized":
+                            x = round(1000 * x / max(1, latest_attached.width - 1))
+                            y = round(1000 * y / max(1, latest_attached.height - 1))
+                        if exact_video:
+                            # A literal title on a video page is a local target.
+                            # Verify the resulting page with a new observation.
+                            local_command = ActionCommand(verb="click", args={"x": x, "y": y}, raw=f"click {x} {y}")
+                            desktop.selected_title = True
+                        else:
+                            fast_user_text += (
+                                f"\nLocal OCR found a unique label at ({x}, {y}). Check the picture before selecting."
+                            )
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1204,7 +1409,7 @@ class SkyDiveRuntime:
                     if evicted_fast:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-                    action_messages = self.memory.messages()
+                    action_messages = [] if local_command else self.memory.messages()
 
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1223,6 +1428,23 @@ class SkyDiveRuntime:
                                 self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
+                        if desktop:
+                            if desktop.paused or any(r.command.verb in GUI_VERBS | {"done", "escalate"} for r in step_results):
+                                continue
+                            if cmd.verb in {"say", "done"} and desktop.single_video_request() and not desktop.video_click_confirmed:
+                                # A model sometimes declares playback before it has even clicked.
+                                # Drop speculative narration, but allow a following real action.
+                                if cmd.verb == "done":
+                                    desktop.paused = "没有确认选中目标视频，已停止。"
+                                continue
+                            if cmd.verb in GUI_VERBS:
+                                if proactive_watch:
+                                    continue
+                                desktop.paused = desktop.before_input(
+                                    cmd, latest_attached, pixels=self.action_coord_space == "pixel",
+                                )
+                                if desktop.paused:
+                                    continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
                                 command=cmd,
@@ -1266,27 +1488,30 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
-                            res = await self.executor.execute(cmd, self._latest_frame)
+                            res = await self.executor.execute(cmd, latest_attached if desktop else self._latest_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
+                            if desktop:
+                                desktop.last_reply = str(cmd.args["text"]).strip()
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
 
                 worker = asyncio.create_task(executor_worker())
                 try:
-                    if step == 1 and instant_clear:
-                        raw_chunks.append(instant_clear.raw)
-                        cmd_queue.put_nowait(instant_clear)
+                    if local_command:
+                        raw_chunks.append(local_command.raw)
+                        cmd_queue.put_nowait(local_command)
                     else:
-                        async for delta in self.llm.stream_fast_action(action_messages):
-                            if self._cancel_event.is_set():
-                                break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set():
-                            for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                        async with asyncio.timeout(18.0 if desktop else None):
+                            async for delta in self.llm.stream_fast_action(action_messages):
+                                if self._cancel_event.is_set():
+                                    break
+                                raw_chunks.append(delta)
+                                for cmd in parser.feed(delta):
+                                    cmd_queue.put_nowait(cmd)
+                            if not self._cancel_event.is_set():
+                                for cmd in parser.flush():
+                                    cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1310,10 +1535,14 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
-                fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
-                ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
+                fast_usage = {} if local_command else dict(self.llm.last_usage)
+                ttft_ms = 0.0 if local_command else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if desktop:
+                    # Never store skipped suffixes such as "click; type; done"
+                    # as actions that have actually happened.
+                    raw_action_text = "\n".join(r.command.raw for r in step_results) or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
@@ -1379,6 +1608,16 @@ class SkyDiveRuntime:
                 had_gui_action = any(
                     r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
+                if desktop:
+                    # For a planned open_app inside a longer task, a native
+                    # refusal or login prompt is already conclusive. Do not
+                    # capture the prompt, upload it, or continue with typing.
+                    opened = next((r for r in step_results if r.command.verb == "open_app"), None)
+                    if opened and (notice := app_pause_notice(opened)):
+                        desktop.paused = notice
+                        had_gui_action = False
+                        if opened.app_choices and not proactive_watch:
+                            self._app_choices = (time.monotonic() + 60, opened.app_choices)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
@@ -1390,8 +1629,8 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
-                if had_gui_action and not (is_pure_wait and self._live_stream_frames):
-                    if is_pure_wait:
+                if had_gui_action and (desktop or not (is_pure_wait and self._live_stream_frames)):
+                    if is_pure_wait and not desktop:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
@@ -1405,12 +1644,44 @@ class SkyDiveRuntime:
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
                 marker_pt: tuple[int, int] | None = None
-                if post_frame is not None and had_gui_action and not is_pure_wait:
+                if not desktop and post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
                         coord_space=self.cfg.agent.coord_space,
                     )
+                if desktop and had_gui_action:
+                    last_input = next(r for r in step_results if r.command.verb in GUI_VERBS)
+                    def changed_view() -> bool:
+                        # The Windows client already excludes its own overlays. A
+                        # macOS bar mask would hide changes near the bottom.
+                        return bool(latest_attached and post_frame and self._visual_diff_ratio(
+                            latest_attached.jpeg_bytes, post_frame.jpeg_bytes, mask_overlays=False,
+                        ) >= 0.001)
+
+                    if (last_input.ok and last_input.command.verb in {"click", "double_click"}
+                            and desktop.single_video_request() and post_frame_fresh and post_frame
+                            and not changed_view()):
+                        # Slow page transitions get one extra local observation.
+                        # Never resend the click or upload both screenshots.
+                        await asyncio.sleep(0.4)
+                        post_frame, post_frame_fresh = await self._capture_post_action_frame(
+                            f"after_navigation_{step}", fresh_after=time.time(),
+                        )
+                    if post_frame is None or not post_frame_fresh or latest_attached is None:
+                        desktop.paused = "操作后没有取得新画面，已停止，避免重复输入。"
+                    else:
+                        changed = changed_view()
+                        desktop.paused = desktop.observe(last_input, changed=changed)
+                        if not changed and last_input.command.verb != "wait":
+                            post_action_stale_note = "The new screenshot looks unchanged. Do not repeat the same input.\n"
+                if desktop and desktop.paused:
+                    all_steps.append({
+                        "step": step, "fast_ttft_ms": ttft_ms, "fast_usage": fast_usage,
+                        "actions": [r.to_dict() for r in step_results], "reflection": None,
+                    })
+                    final_status = "paused"
+                    break
                 burst_action_results.extend(step_results)
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
@@ -1452,6 +1723,8 @@ class SkyDiveRuntime:
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                    if desktop:
+                        summary = " ".join(describe_result(r) for r in step_results) + " " + post_action_stale_note
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({
@@ -1529,7 +1802,22 @@ class SkyDiveRuntime:
                         )
                     needs_reflect = False
 
+                if desktop and not had_error and not fast_escalated and not had_gui_action:
+                    said = any(r.command.verb == "say" for r in step_results)
+                    if said or fast_emitted_done:
+                        # A separate fast turn already saw the post-action image.
+                        # Avoid a second verifier for simple answers and confirmed outcomes.
+                        needs_reflect = bool(
+                            desktop.no_change and desktop.actions
+                            and desktop.actions[-1].verb not in {"move", "wait", "open_app"}
+                        )
                 if not needs_reflect:
+                    if desktop and fast_emitted_done and not desktop.last_reply:
+                        text = next((str(r.command.args.get("text", "")).strip()
+                                     for r in step_results if r.command.verb == "done"), "")
+                        if text and text.lower() not in {"ok", "done", "answered", "verified"}:
+                            desktop.last_reply = text
+                            await self._windows_notice(text[:240], step)
                     all_steps.append({
                         "step": step,
                         "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
@@ -1565,7 +1853,14 @@ class SkyDiveRuntime:
                 else:
                     loop_note = ""
 
-                if post_frame is None and self._live_stream_frames:
+                if desktop:
+                    if desktop.planning_rounds >= 2:
+                        desktop.paused = "暂时没找到可执行的下一步，已停止重复规划。"
+                        final_status = "paused"
+                        break
+                    desktop.planning_rounds += 1
+                    post_frame = post_frame or latest_attached
+                elif post_frame is None and self._live_stream_frames:
                     drained_pre_reflect = self._drain_live_frames(label=f"pre_reflect_{step}")
                     if drained_pre_reflect:
                         post_frame = drained_pre_reflect[-1]
@@ -1574,6 +1869,9 @@ class SkyDiveRuntime:
                 think_stop = asyncio.Event()
 
                 async def _record_frames_during_think() -> None:
+                    if desktop:
+                        # The next step pulls one fresh frame after planning.
+                        return
                     interval_s = max(0.18, self.cfg.agent.think_frame_interval_ms / 1000.0)
                     last_raw_bytes: bytes | None = self._latest_frame.jpeg_bytes if self._latest_frame is not None else None
                     while not think_stop.is_set() and not self._cancel_event.is_set():
@@ -1620,8 +1918,8 @@ class SkyDiveRuntime:
                         history_path=str(self.history.history_path),
                         loop_note=loop_note,
                         frame_warning=post_action_stale_note,
-                        history_bounds=self.history.time_bounds(),
-                        session_index=self.history.session_index(),
+                        history_bounds=None if desktop else self.history.time_bounds(),
+                        session_index="" if desktop else self.history.session_index(),
                     )
                     burst_action_results = []
                     burst_steps = 0
@@ -1647,6 +1945,17 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
+                        if desktop:
+                            directive = decision.next_action_plan.strip()
+                            runs_shell = parse_bash_directive(directive) is not None
+                            if (runs_shell and not desktop.allow_bash) or (recall_req and not desktop.allow_recall):
+                                desktop.paused = "这条指令没有要求使用终端或查询历史，已停止。"
+                                break
+                            if runs_shell or recall_req:
+                                if len(desktop.tool_calls) >= 2 or directive in desktop.tool_calls:
+                                    desktop.paused = "没有取得新的操作依据，已停止重复调用工具。"
+                                    break
+                                desktop.tool_calls.append(directive)
                         bash_cmd = (
                             parse_bash_directive(decision.next_action_plan)
                             if (recall_req is None and self.cfg.agent.allow_slow_bash)
@@ -1665,6 +1974,7 @@ class SkyDiveRuntime:
                                 range_kind=recall_req.get("range_kind"),
                                 range_start=recall_req.get("range_start"),
                                 range_end=recall_req.get("range_end"),
+                                max_images=1 if desktop else 4,
                             )
                             self.history.log_recall(recalled)
                             await self._emit(
@@ -1732,7 +2042,9 @@ class SkyDiveRuntime:
                     await asyncio.gather(think_recorder, return_exceptions=True)
 
                 # Grab any final post-think frames if the screen actually changed meaningfully while thinking
-                if self._live_stream_frames:
+                if desktop:
+                    self._live_stream_frames.clear()
+                elif self._live_stream_frames:
                     for saved_end in self._drain_live_frames(label="during_think"):
                         if not think_captured_frames or saved_end.seq != think_captured_frames[-1].seq:
                             think_captured_frames.append(saved_end)
@@ -1776,7 +2088,14 @@ class SkyDiveRuntime:
                     "reflection_usage": report.usage,
                 })
 
+                if desktop and desktop.paused:
+                    final_status = "paused"
+                    break
                 if decision.task_completed:
+                    if desktop and desktop.single_video_request() and not desktop.video_click_confirmed:
+                        desktop.paused = "没有确认选中目标视频，已停止。"
+                        final_status = "paused"
+                        break
                     # If the slow model returned `task_completed=true` WITH a user-facing `say "..."` in
                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
                     # bubble directly to the user so the answer is never silently dropped!
@@ -1798,7 +2117,10 @@ class SkyDiveRuntime:
                 active_plan = decision.next_action_plan
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
-            if final_status != "stopped":
+            if desktop and not proactive_watch and final_status in ("paused", "max_steps"):
+                desktop.last_reply = desktop.paused or "未能确认任务完成，已停止。"
+                await self._windows_notice(desktop.last_reply, step, clarification=bool(self._app_choices))
+            if not desktop and final_status != "stopped":
                 llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
                 is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
                 if (
@@ -1830,6 +2152,8 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if desktop and isinstance(exc, TimeoutError):
+                raise
             await self._emit("error", message=str(exc), goal=goal, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)

@@ -48,6 +48,10 @@ _WIN_START = r"(?:^|[;&|({]\s*)"
 # Windows cmd.exe / PowerShell destructive equivalents; switches and the target may appear in any order.
 _WINDOWS_DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
+        re.compile(r"\b(?:stop-process\b[^;&|\r\n]*?\s-force\b|taskkill(?:\.exe)?\b[^;&|\r\n]*?\s/f\b)", re.IGNORECASE),
+        "force-terminating another process can discard unsaved work",
+    ),
+    (
         re.compile(_WIN_START + rf"(?:rd|rmdir)\b(?={_WIN_SEG}/s\b)(?={_WIN_SEG}{_WIN_TARGET})", re.IGNORECASE),
         "recursive delete on a drive root / user profile",
     ),

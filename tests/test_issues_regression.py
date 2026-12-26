@@ -194,6 +194,8 @@ def test_issue15_shutdown_respects_other_sessions_and_windows_ownership(tmp_path
 # Issue #16: Live state sync, physical mic release, and muted reconnect safety
 # ---------------------------------------------------------------------------
 def test_issue16_windows_live_state_sync_mic_close_and_muted_reconnect(tmp_path, monkeypatch):
+    # Test first-run defaults, independent of a real user's saved mute state.
+    monkeypatch.setattr("windows.miniskydive_win._win_settings_path", lambda: tmp_path / "settings.json")
     win_client = MiniSkydiveWindowsClient(
         "ws://127.0.0.1:8790/v1/session",
         tk_module=_HeadlessTkStub,
@@ -562,7 +564,7 @@ def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(mo
     from pathlib import Path
     from skydive_agent.actions.executor import ScreenFrame
     from skydive_agent.actions.parser import ActionCommand, parse_action_line
-    from skydive_agent.actions import windows_executor as win_mod
+    from skydive_agent.actions import windows_apps as apps, windows_executor as win_mod
     from skydive_agent.actions.windows_executor import WindowsExecutor
 
     started: list[str] = []
@@ -571,7 +573,9 @@ def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(mo
     monkeypatch.setattr(win_mod, "sys", types.SimpleNamespace(platform="win32"))
     monkeypatch.setattr("os.startfile", lambda p: started.append(str(p)), raising=False)
     monkeypatch.setattr(win_mod.shutil, "which", lambda _cmd: None)
-    monkeypatch.setattr(win_mod, "_find_windows_shortcut", lambda _name: None)
+    monkeypatch.setattr(apps, "_index", lambda **_: apps.AppIndex())
+    monkeypatch.setattr(apps, "_registered_exe", lambda exe: r"C:\Apps\WeChat.exe" if exe == "WeChat.exe" else None)
+    monkeypatch.setattr(apps, "launch_executable", lambda path, **kwargs: started.append(path))
 
     async def _forbid_subprocess(*args: Any, **_kwargs: Any) -> Any:
         spawned.append(args)
@@ -583,7 +587,7 @@ def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(mo
     frame = ScreenFrame(jpeg_bytes=_make_jpeg(320, 180), width=320, height=180, seq=1)
 
     async def _run() -> None:
-        # Unresolved App Paths names and sub-page ms-settings URIs launch directly via ShellExecute (os.startfile)
+        # Use the registered App Paths target and the Settings URI, never a shell command.
         for ok_line in ('open_app "WeChat"', 'open_app "ms-settings:privacy-microphone"'):
             cmd = parse_action_line(ok_line)
             assert cmd is not None
@@ -591,13 +595,16 @@ def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(mo
             assert res.ok, res.error
 
         # Shell metacharacters must be rejected cleanly without invoking cmd.exe or os.startfile
-        for bad_name in ("notepad & calc", "chrome | whoami", "app;del /q *", "foo>bar", "line1\nline2"):
+        for bad_name in (
+            "notepad & calc", "chrome | whoami", "app;del /q *", "foo>bar", "line1\nline2", "foo^bar",
+            "ms-settings:privacy-microphone&calc", "ms-settings:privacy?arg=x", "ms-settings:\n",
+        ):
             res = await ex.execute(ActionCommand(verb="open_app", args={"text": bad_name}, raw=f"open_app {bad_name}"), frame)
             assert not res.ok
             assert "Unsafe Windows application" in (res.error or "")
 
     asyncio.run(_run())
-    assert started == ["WeChat", "ms-settings:privacy-microphone"]
+    assert started == [r"C:\Apps\WeChat.exe", "ms-settings:privacy-microphone"]
     assert spawned == []
 
     # Verify Windows .bat scripts contain no unescaped `>` redirection on `echo` lines (Issue #71 Item 7)
