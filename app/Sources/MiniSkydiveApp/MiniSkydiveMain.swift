@@ -49,6 +49,10 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         vm.onToggleBarRequested = { [weak self] in
             self?.toggleFloatingPanel(focus: true)
         }
+        vm.onRefreshMenus = { [weak self] in
+            self?.setupMainMenu()
+            self?.rebuildStatusMenu()
+        }
 
         // Keep the Floating Bar clickable above the full-screen Metal ink canvas during Draw mode (⌥D)
         vm.overlay.model.$drawModeActive
@@ -65,7 +69,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] phase in
                 self?.statusItem?.button?.setAccessibilityLabel(
-                    phase == .idle ? "MiniSkydive" : "MiniSkydive, \(phase.displayTitle)"
+                    phase == .idle ? "MiniSkydive" : L10n.t("MiniSkydive, %@", L10n.t(phase.displayTitle))
                 )
             }
             .store(in: &cancellables)
@@ -97,23 +101,23 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: L10n.t("Settings…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L10n.t("Quit MiniSkydive"), action: #selector(menuQuit), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: L10n.t("Edit"))
+        editMenu.addItem(withTitle: L10n.t("Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: L10n.t("Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: L10n.t("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L10n.t("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L10n.t("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L10n.t("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
@@ -152,7 +156,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupMenuBar() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = item.button {
             if let img = loadBrandMenuIcon() {
                 btn.image = img
@@ -166,36 +170,43 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        let toggleBar = NSMenuItem(title: "Show / Hide Floating Bar (⌥Space)", action: #selector(menuToggleBar), keyEquivalent: "")
+        let toggleBar = NSMenuItem(title: L10n.t("Show / Hide Floating Bar (⌥Space)"), action: #selector(menuToggleBar), keyEquivalent: "")
         toggleBar.target = self
         menu.addItem(toggleBar)
 
-        let toggleLive = NSMenuItem(title: "Toggle Live Voice (⌃Space)", action: #selector(menuToggleLive), keyEquivalent: "")
+        let toggleLive = NSMenuItem(title: L10n.t("Toggle Live Voice (⌃Space)"), action: #selector(menuToggleLive), keyEquivalent: "")
         toggleLive.target = self
         menu.addItem(toggleLive)
 
-        let toggleDraw = NSMenuItem(title: "Draw on Screen (⌥D)", action: #selector(menuToggleDraw), keyEquivalent: "")
+        let toggleDraw = NSMenuItem(title: L10n.t("Draw on Screen (⌥D)"), action: #selector(menuToggleDraw), keyEquivalent: "")
         toggleDraw.target = self
         menu.addItem(toggleDraw)
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings & API…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: L10n.t("Settings & API…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let historyItem = NSMenuItem(title: "Task History…", action: #selector(menuOpenHistory), keyEquivalent: "")
+        let historyItem = NSMenuItem(title: L10n.t("Task History…"), action: #selector(menuOpenHistory), keyEquivalent: "")
         historyItem.target = self
         menu.addItem(historyItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: L10n.t("Quit MiniSkydive"), action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         self.statusMenu = menu
         self.statusItem = item
+    }
+
+    /// Rebuild the menu-bar dropdown after a UI language switch.
+    private func rebuildStatusMenu() {
+        guard let item = statusItem else { return }
+        item.menu = nil
+        setupMenuBar()
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -281,6 +292,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     func openSettingsWindow() {
         if let win = settingsWindow {
+            win.title = L10n.t("MiniSkydive Settings")
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -291,7 +303,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Settings"
+        win.title = L10n.t("MiniSkydive Settings")
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: SettingsWindowView(vm: vm))
@@ -302,6 +314,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     func openHistoryWindow() {
         if let win = historyWindow {
+            win.title = L10n.t("MiniSkydive Task History")
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -312,7 +325,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Task History"
+        win.title = L10n.t("MiniSkydive Task History")
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: HistoryWindowView(vm: vm))

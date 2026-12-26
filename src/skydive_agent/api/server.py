@@ -213,6 +213,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
                 },
+                "speaker": {
+                    "enabled": bool(rt.cfg.speaker.enabled),
+                    "profile": rt.cfg.speaker.profile,
+                    "threshold": float(rt.cfg.speaker.threshold),
+                    "min_speech_ms": int(rt.cfg.speaker.min_speech_ms),
+                    "unknown_policy": rt.cfg.speaker.unknown_policy,
+                    "fallback_accept": bool(rt.cfg.speaker.fallback_accept),
+                },
             }
         )
 
@@ -261,6 +269,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             cap_in["max_edge"] = body.get("watch_max_edge")
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
+        speaker_in = dict(body.get("speaker")) if isinstance(body.get("speaker"), dict) else {}
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
@@ -300,6 +309,28 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+            if isinstance(speaker_in.get("enabled"), bool):
+                r.cfg.speaker.enabled = speaker_in["enabled"]
+            if isinstance(speaker_in.get("profile"), str) and speaker_in["profile"].strip():
+                r.cfg.speaker.profile = speaker_in["profile"].strip()
+            if speaker_in.get("threshold") is not None:
+                try:
+                    r.cfg.speaker.threshold = max(0.05, min(0.99, float(speaker_in["threshold"])))
+                except (TypeError, ValueError):
+                    pass
+            if speaker_in.get("min_speech_ms") is not None:
+                try:
+                    r.cfg.speaker.min_speech_ms = max(0, int(speaker_in["min_speech_ms"]))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(speaker_in.get("unknown_policy"), str) and speaker_in["unknown_policy"] in ("drop", "accept"):
+                r.cfg.speaker.unknown_policy = speaker_in["unknown_policy"]
+            if isinstance(speaker_in.get("fallback_accept"), bool):
+                r.cfg.speaker.fallback_accept = speaker_in["fallback_accept"]
+        gate_obj = getattr(app.state, "speaker_gate", None)
+        if gate_obj is not None:
+            gate_obj.cfg = rt.cfg.speaker
+            gate_obj.reload()
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
@@ -308,6 +339,98 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
+
+    # ------------------------------------------------------- enrolled speaker
+    def _speaker_gate() -> Any:
+        from ..audio.speaker_id import SpeakerGate
+
+        gate = getattr(app.state, "speaker_gate", None)
+        if gate is None:
+            gate = SpeakerGate(rt.cfg.speaker)
+            app.state.speaker_gate = gate
+        else:
+            gate.cfg = rt.cfg.speaker
+        return gate
+
+    async def speaker_status(_req: Request) -> JSONResponse:
+        gate = _speaker_gate()
+        try:
+            has_profile = await asyncio.to_thread(lambda: gate.has_profile)
+        except Exception:
+            has_profile = False
+        return JSONResponse(
+            {
+                "enabled": bool(rt.cfg.speaker.enabled),
+                "profile": rt.cfg.speaker.profile,
+                "threshold": float(rt.cfg.speaker.threshold),
+                "has_profile": has_profile,
+                "min_speech_ms": int(rt.cfg.speaker.min_speech_ms),
+            }
+        )
+
+    async def speaker_enroll(req: Request) -> JSONResponse:
+        """Enroll the owner's voice. Body: {"pcm16_base64": "...", "sample_rate": 16000}
+        or {"samples": ["<b64>", ...]}. Any rate != 16k is resampled server-side."""
+        body = await req.json()
+        samples_in: list[str] = []
+        if isinstance(body.get("samples"), list):
+            samples_in = [s for s in body["samples"] if isinstance(s, str) and s]
+        elif isinstance(body.get("pcm16_base64"), str) and body["pcm16_base64"]:
+            samples_in = [body["pcm16_base64"]]
+        rate = int(body.get("sample_rate") or 16000)
+        if not samples_in:
+            return JSONResponse({"ok": False, "error": "no audio provided"}, status_code=400)
+        try:
+            from .skydive_session import resample_pcm16
+
+            chunks: list[bytes] = []
+            for b64 in samples_in:
+                pcm = base64.b64decode(b64)
+                if rate != 16000:
+                    pcm = resample_pcm16(pcm, rate, 16000)
+                if len(pcm) >= 2:
+                    chunks.append(pcm)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"decode: {exc}"}, status_code=400)
+        gate = _speaker_gate()
+        try:
+            res = await asyncio.to_thread(gate.enroll, chunks)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "enrolled": res, "profile": rt.cfg.speaker.profile})
+
+    async def speaker_clear(_req: Request) -> JSONResponse:
+        gate = _speaker_gate()
+        await asyncio.to_thread(gate.clear_profile)
+        return JSONResponse({"ok": True, "profile": rt.cfg.speaker.profile})
+
+    async def speaker_verify(req: Request) -> JSONResponse:
+        """Test-only endpoint: score a PCM sample against the enrolled profile."""
+        body = await req.json()
+        b64 = body.get("pcm16_base64")
+        if not isinstance(b64, str) or not b64:
+            return JSONResponse({"ok": False, "error": "no audio provided"}, status_code=400)
+        rate = int(body.get("sample_rate") or 16000)
+        try:
+            from .skydive_session import resample_pcm16
+
+            pcm = base64.b64decode(b64)
+            if rate != 16000:
+                pcm = resample_pcm16(pcm, rate, 16000)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"decode: {exc}"}, status_code=400)
+        gate = _speaker_gate()
+        res = await asyncio.to_thread(gate.verify, pcm)
+        return JSONResponse(
+            {
+                "ok": True,
+                "owner": res.ok,
+                "score": res.score,
+                "reason": res.reason,
+                "elapsed_ms": res.elapsed_ms,
+                "threshold": float(rt.cfg.speaker.threshold),
+            }
+        )
 
     async def delete_session(req: Request) -> JSONResponse:
         sid = req.path_params.get("session_id", "")
@@ -603,6 +726,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
+            Route("/v1/speaker", speaker_status, methods=["GET"]),
+            Route("/v1/speaker/enroll", speaker_enroll, methods=["POST"]),
+            Route("/v1/speaker/clear", speaker_clear, methods=["POST"]),
+            Route("/v1/speaker/verify", speaker_verify, methods=["POST"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),
             Route("/v1/context/clear", context_clear, methods=["POST"]),

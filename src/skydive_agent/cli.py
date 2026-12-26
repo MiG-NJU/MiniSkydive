@@ -76,7 +76,60 @@ def main(argv: list[str] | None = None) -> None:
     sm.add_argument("--text", default="Click the Search Box and type hello world")
     sm.add_argument("--max-steps", type=int, default=2)
 
+    es = sub.add_parser("enroll-speaker", help="Enroll your voice (WAV files) as the owner voiceprint")
+    es.add_argument("--wav", action="append", required=True, help="WAV file(s) of your voice, 16-bit PCM mono/stereo")
+    es.add_argument("--config", default="config.toml")
+    es.add_argument("--profile", default="")
+    vs = sub.add_parser("verify-speaker", help="Score WAV files against the enrolled voiceprint")
+    vs.add_argument("--wav", action="append", required=True, help="WAV file(s) to score")
+    vs.add_argument("--config", default="config.toml")
+
     args = parser.parse_args(argv)
+
+    if args.cmd in ("enroll-speaker", "verify-speaker"):
+        from pathlib import Path as _P
+
+        import wave as _wave
+
+        from .audio.speaker_id import SpeakerGate
+
+        cfg_arg = args.config if (_P(args.config).is_file()) else None
+        cfg = load_config(cfg_arg)
+        if getattr(args, "profile", ""):
+            cfg.speaker.profile = args.profile
+        gate = SpeakerGate(cfg.speaker)
+
+        def _read_wav(path: str) -> bytes:
+            with _wave.open(path, "rb") as w:
+                if w.getsampwidth() != 2:
+                    raise SystemExit(f"{path}: only 16-bit PCM WAV is supported")
+                raw = w.readframes(w.getnframes())
+                ch = w.getnchannels()
+                rate = w.getframerate()
+            import numpy as _np
+
+            arr = _np.frombuffer(raw, dtype=_np.int16)
+            if ch > 1:
+                arr = arr.reshape(-1, ch).mean(axis=1).astype(_np.int16)
+            if rate != 16000:
+                n = max(1, int(round(len(arr) * 16000.0 / rate)))
+                arr = _np.interp(_np.linspace(0, len(arr) - 1, n), _np.arange(len(arr)), arr).astype(_np.int16)
+            return arr.tobytes()
+
+        if args.cmd == "enroll-speaker":
+            chunks = [_read_wav(p) for p in args.wav]
+            res = gate.enroll(chunks)
+            print(f"[SPEAKER] enrolled {res['samples']} sample(s), total stored: {res['total_samples']}", flush=True)
+            print("Enable it with: python -m skydive_agent ... (or Settings → Only My Voice)", flush=True)
+            return
+        chunks = [_read_wav(p) for p in args.wav]
+        gate.cfg = cfg.speaker
+        gate.cfg.enabled = True
+        for path, pcm in zip(args.wav, chunks):
+            r = gate.verify_policy(pcm)
+            verdict = "OWNER" if r.ok else "OTHER"
+            print(f"{path}: {verdict} score={r.score:.4f} reason={r.reason} ({r.elapsed_ms:.0f}ms)", flush=True)
+        return
 
     if args.cmd == "serve":
         from pathlib import Path

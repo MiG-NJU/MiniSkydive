@@ -518,6 +518,36 @@ class SkyDiveRuntime:
         return self._latest_frame, True
 
     # ----------------------------------------------------------------- intake
+    def _speaker_gate_obj(self):
+        gate = getattr(self, "_speaker_gate_cache", None)
+        if gate is None:
+            from ..audio.speaker_id import SpeakerGate
+
+            gate = SpeakerGate(self.cfg.speaker)
+            self._speaker_gate_cache = gate
+        return gate
+
+    async def _speaker_ok(self, pcm16: bytes, rate: int) -> bool:
+        """Enrolled-speaker gate for the raw API/CLI audio path (non-App)."""
+        import asyncio as _asyncio
+
+        if not self.cfg.speaker.enabled:
+            return True
+        gate = self._speaker_gate_obj()
+        gate.cfg = self.cfg.speaker
+        pcm = pcm16
+        if rate != 16000:
+            try:
+                from ..audio.asr import resample_pcm16 as _rs
+            except Exception:
+                from ..api.skydive_session import resample_pcm16 as _rs
+            pcm = _rs(pcm16, rate, 16000)
+        res = await _asyncio.to_thread(gate.verify_policy, pcm)
+        if not res.ok:
+            await self._emit("asr.final", text="", dropped="speaker", reason=res.reason)
+            return False
+        return True
+
     async def feed_audio_pcm(self, pcm16: bytes, sample_rate: int | None = None) -> list[dict[str, Any]]:
         rate = sample_rate or self.cfg.vad.sample_rate
         triggered: list[dict[str, Any]] = []
@@ -526,6 +556,8 @@ class SkyDiveRuntime:
                 await self._emit("vad.speech_start", duration_ms=round(ev.duration_ms, 1), prob=ev.speech_prob)
             elif ev.kind == "speech_end":
                 await self._emit("vad.speech_end", duration_ms=round(ev.duration_ms, 1))
+                if not await self._speaker_ok(ev.pcm, rate):
+                    continue
                 try:
                     asr_ev = await self.asr.transcribe(ev.pcm, rate)
                 except Exception as exc:
@@ -543,6 +575,8 @@ class SkyDiveRuntime:
         for ev in self.vad.flush():
             if ev.kind == "speech_end":
                 await self._emit("vad.speech_end", duration_ms=round(ev.duration_ms, 1))
+                if not await self._speaker_ok(ev.pcm, rate):
+                    continue
                 try:
                     asr_ev = await self.asr.transcribe(ev.pcm, rate)
                 except Exception as exc:

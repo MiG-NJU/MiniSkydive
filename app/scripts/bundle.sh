@@ -8,8 +8,14 @@ CONFIG="${SKYDIVE_CONFIG:-release}"
 ARCH="${SKYDIVE_ARCH:-$(uname -m)}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
+  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds.
+  # NOTE: `find-identity -v` only lists *trusted* identities; a freshly created self-signed cert
+  # appears as CSSMERR_TP_NOT_TRUSTED. Look for it without -v and trust-check separately, then
+  # fall back to it so the designated requirement (and thus TCC grant matching) stays stable.
   if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+    SIGN_ID="Skydive-Agent Dev"
+  elif security find-identity -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+    echo "==> Using local dev signing identity 'Skydive-Agent Dev' (untrusted self-signed; TCC grant is pinned to its certificate)."
     SIGN_ID="Skydive-Agent Dev"
   fi
 fi
@@ -83,7 +89,13 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  # A self-signed cert has no timestamp authority, so --timestamp would hang/fail; only
+  # use it for real Developer ID identities.
+  if [[ "$SIGN_ID" == "Skydive-Agent Dev" ]]; then
+    codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  else
+    codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  fi
 else
   codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign - "$APP"
 fi

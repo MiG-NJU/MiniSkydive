@@ -84,6 +84,19 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var configBanner: String? = nil
     @Published var isSavingConfig: Bool = false
 
+    // Enrolled speaker (voiceprint) gate
+    @Published var speakerEnabled: Bool = false
+    @Published var speakerThreshold: Double = 0.62
+    @Published var speakerHasProfile: Bool = false
+    @Published var speakerStatusText: String = ""
+    /// Bumped when the user switches the UI language so SwiftUI re-renders localized text.
+    @Published var languageRevision: Int = 0
+    @Published var speakerRecording: Bool = false
+    @Published var speakerEnrolling: Bool = false
+    @Published var speakerEnrollError: String? = nil
+    private var speakerPcmBuffer = Data()
+    private var speakerRecorder: MicCaptureEngine? = nil
+
     // Multi-device target (macOS Desktop vs Android Phone via ADB)
     @Published var deviceTarget: String = "auto"
     @Published var adbSerial: String = ""
@@ -103,8 +116,18 @@ final class MiniSkydiveViewModel: ObservableObject {
     private var bubbleDismissWork: DispatchWorkItem?
     private var permissionTimer: Timer?
     private var lastScreenRetryAt: Date = .distantPast
+    private var screenRetryFailures: Int = 0
+    private var currentScreenRetryDelay: TimeInterval {
+        // 4s, 8s, 16s, 32s, 64s, 128s, 256s — capped at 5 min.
+        min(300.0, 4.0 * pow(2.0, Double(min(screenRetryFailures, 6))))
+    }
     private var cancellables = Set<AnyCancellable>()
     var onToggleBarRequested: (() -> Void)?
+    var onRefreshMenus: (() -> Void)?
+
+    func refreshMenus() {
+        onRefreshMenus?()
+    }
 
     init() {
         let savedWS = defaults.string(forKey: "ms.brainWSURL") ?? MiniSkydiveConstants.defaultBrainWSURL
@@ -136,6 +159,7 @@ final class MiniSkydiveViewModel: ObservableObject {
             .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    self?.probeScreenPermission()
                     self?.pollPermissionsAndRecover()
                 }
             }
@@ -154,6 +178,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         overlay.install()
         overlay.setVisibleToCapture(letModelSeeOwnWindow)
         hotkeys.start()
+        probeScreenPermission()
         refreshPermissions()
         proactivelyRequestMicIfNeeded()
         proactivelyRequestAccessibilityIfNeeded()
@@ -207,7 +232,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         let wsURL = parsedWSURL
         session.updateEndpoint(wsURL)
         connection = .connecting
-        connectionNote = "Starting local runtime..."
+        connectionNote = L10n.t("Starting local runtime...")
 
         var env: [String: String] = [:]
         if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
@@ -277,7 +302,79 @@ final class MiniSkydiveViewModel: ObservableObject {
         asrEndpoint = cfg.asrEndpoint
         asrModel = cfg.asrModel
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
+        speakerEnabled = cfg.speakerEnabled
+        speakerThreshold = cfg.speakerThreshold
+        speakerHasProfile = cfg.speakerHasProfile
         session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
+    }
+
+
+    // MARK: - Enrolled Speaker (voiceprint)
+
+    /// Start capturing the user's voice for enrollment (writes into speakerPcmBuffer).
+    func startSpeakerRecording() {
+        let mic = MicCaptureEngine()
+        mic.echoCancellation = false
+        speakerPcmBuffer = Data()
+        speakerRecorder = mic
+        speakerRecording = true
+        speakerEnrollError = nil
+        mic.onPCMChunk = { [weak self] pcm, _ in
+            DispatchQueue.main.async {
+                guard let self, self.speakerRecording else { return }
+                self.speakerPcmBuffer.append(pcm)
+            }
+        }
+        mic.onError = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.speakerRecording = false
+                self?.speakerEnrollError = msg
+            }
+        }
+        mic.start()
+    }
+
+    /// Stop recording and upload the clip as an enrollment sample.
+    func finishSpeakerRecording() {
+        let pcm = speakerPcmBuffer
+        speakerPcmBuffer = Data()
+        speakerRecording = false
+        speakerRecorder?.stop()
+        speakerRecorder = nil
+        guard !pcm.isEmpty else {
+            speakerEnrollError = L10n.t("Nothing recorded — check microphone permission.")
+            return
+        }
+        speakerEnrolling = true
+        speakerEnrollError = nil
+        Task {
+            let result = await SkydiveSessionClient.enrollSpeakerSample(
+                wsURL: parsedWSURL,
+                pcm24kBase64: pcm.base64EncodedString()
+            )
+            self.speakerEnrolling = false
+            switch result {
+            case .success(let total):
+                self.speakerHasProfile = true
+                self.speakerEnabled = true
+                self.speakerStatusText = L10n.t(total == 1 ? "Voice enrolled (%d sample)" : "Voice enrolled (%d samples)", total)
+                self.applyConfig()
+            case .failure(let err):
+                self.speakerEnrollError = L10n.t("Enroll failed: %@", err.localizedDescription)
+            }
+        }
+    }
+
+    func clearSpeakerProfile() {
+        Task {
+            let ok = await SkydiveSessionClient.clearSpeakerProfile(wsURL: parsedWSURL)
+            if ok {
+                self.speakerHasProfile = false
+                self.speakerStatusText = L10n.t("Voice profile cleared")
+            } else {
+                self.speakerEnrollError = L10n.t("Clear failed")
+            }
+        }
     }
 
     private var backendHTTPBase: URL {
@@ -383,7 +480,9 @@ final class MiniSkydiveViewModel: ObservableObject {
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
                 asrToken: effectiveASRTok,
-                clearASRToken: clearASRToken
+                clearASRToken: clearASRToken,
+                speakerEnabled: speakerEnabled,
+                speakerThreshold: speakerThreshold
             )
             self.isSavingConfig = false
             switch result {
@@ -397,15 +496,18 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.asrModel = updated.asrModel
                 self.hasSavedLLMToken = updated.llmHasToken
                 self.hasSavedASRToken = updated.asrHasToken
+                self.speakerEnabled = updated.speakerEnabled
+                self.speakerThreshold = updated.speakerThreshold
+                self.speakerHasProfile = updated.speakerHasProfile
                 self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrEndpoint")
                 self.defaults.set(updated.asrModel, forKey: "ms.saved.asrModel")
-                self.configBanner = "Saved & applied"
+                self.configBanner = L10n.t("Saved & applied")
             case .failure(let err):
-                self.configBanner = "Save failed: \(err.localizedDescription)"
+                self.configBanner = L10n.t("Save failed: %@", err.localizedDescription)
             }
         }
     }
@@ -458,22 +560,66 @@ final class MiniSkydiveViewModel: ObservableObject {
         tasks.removeAll { !$0.isActive }
     }
 
+    /// `CGPreflightScreenCaptureAccess()` is NOT side-effect free on every macOS
+    /// version: when the permission is missing it can surface the system
+    /// "wants to record the screen" prompt. That is fine once (user clicked
+    /// something / app just launched), but calling it from the 2.5 s permission
+    /// watchdog made macOS re-prompt forever. So:
+    ///   - `refreshPermissions()` reads the cached value only,
+    ///   - `probeScreenPermission()` is the explicit, user-visible probe.
+    private var screenPermissionCheckedAt: Date = .distantPast
+
+    /// Explicit probe. Call on launch, app activation and from a button — never on a timer.
+    func probeScreenPermission() {
+        screenPermissionCheckedAt = Date()
+        let granted = CGPreflightScreenCaptureAccess()
+        if granted != hasScreenPermission {
+            hasScreenPermission = granted
+            if granted {
+                let wasDenied = session.screenCapture.permissionDenied
+                session.clearScreenCapturePermissionDenied()
+                if wasDenied {
+                    Task { await session.retryScreenCaptureIfNeeded() }
+                }
+            }
+        }
+    }
+
     func refreshPermissions() {
-        hasScreenPermission = CGPreflightScreenCaptureAccess()
+        if screenPermissionCheckedAt == .distantPast {
+            probeScreenPermission()
+        }
         hasAccessibilityPermission = AXIsProcessTrusted()
         micAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         hasMicPermission = (micAuthStatus == .authorized)
+        // `permissionDenied` is a stale "capture failed earlier" flag from ScreenCaptureKit.
+        // Once the system permission is actually granted (CGPreflight true), do not keep
+        // showing the banner because of an old failure — clear it and let capture retry.
+        if hasScreenPermission {
+            let wasDenied = session.screenCapture.permissionDenied
+            session.clearScreenCapturePermissionDenied()
+            if wasDenied {
+                Task { await session.retryScreenCaptureIfNeeded() }
+            }
+        }
         screenCaptureBlocked = !hasScreenPermission || session.screenCapture.permissionDenied
         micCaptureBlocked = liveEnabled && !hasMicPermission
         micSilentWarning = liveEnabled && hasMicPermission && session.micCapture.isDeliveringZeroSilence
         accessibilityBlocked = driveMode && !hasAccessibilityPermission
-        if !screenCaptureBlocked && !micCaptureBlocked && !micSilentWarning && !accessibilityBlocked {
-            permissionBannerDismissed = false
-        }
+        // Once dismissed, keep it dismissed for this session; the user can still see
+        // real problems in Settings → Permissions. (Previously this line reset the
+        // dismissal on every 2.5s poll, so the strip reappeared forever.)
+
     }
 
     func dismissPermissionBanner() {
         permissionBannerDismissed = true
+    }
+
+    /// Called when the user clicks the banner's action buttons (grant / settings / retry):
+    /// re-show the strip because the user is actively resolving the issue.
+    func reopenPermissionBanner() {
+        permissionBannerDismissed = false
     }
 
     func retryMicCapture() {
@@ -499,12 +645,21 @@ final class MiniSkydiveViewModel: ObservableObject {
 
         // Only auto-start ScreenCaptureKit when preflight says authorized AND it did not already fail with TCC -3801,
         // so macOS never repeatedly pops the system Screen Recording modal while the user is opening System Settings.
+        // Back off: every failed attempt grows the retry interval (4s -> 8s -> 16s ... max 5 min),
+        // because SCShareableContent/SCStream.start() re-triggers the system prompt on failure.
         if hasScreenPermission && !session.screenCapture.permissionDenied && !session.screenCapture.isCapturing &&
-            Date().timeIntervalSince(lastScreenRetryAt) >= 4.0 {
+            Date().timeIntervalSince(lastScreenRetryAt) >= currentScreenRetryDelay {
             lastScreenRetryAt = Date()
             Task {
                 await session.retryScreenCaptureIfNeeded()
-                await MainActor.run { self.refreshPermissions() }
+                await MainActor.run {
+                    if self.session.screenCapture.isCapturing {
+                        self.screenRetryFailures = 0
+                    } else {
+                        self.screenRetryFailures += 1
+                    }
+                    self.refreshPermissions()
+                }
             }
         }
         if liveEnabled && hasMicPermission && !session.micCapture.isRunning && !session.micCapture.isRestarting {
@@ -518,6 +673,28 @@ final class MiniSkydiveViewModel: ObservableObject {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = ["-c", "sleep 0.65 && /usr/bin/open -n \"$1\"", "--", bundlePath]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+
+    /// Repair a stale TCC grant. macOS pins Screen Recording / Accessibility
+    /// grants to the code signature; after the app is rebuilt (new signature)
+    /// the Settings toggle can show ON while tccd refuses the old grant, and
+    /// the prompt loops forever. `tccutil reset` clears the stale row so the
+    /// next prompt creates a fresh, matching grant.
+    func resetPermissionsAndRelaunch() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "ai.miniskydive.app"
+        let bundlePath = Bundle.main.bundleURL.path
+        shutdown()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [
+            "-c",
+            "/usr/bin/tccutil reset ScreenCapture \"$1\"; /usr/bin/tccutil reset Accessibility \"$1\"; sleep 0.5; /usr/bin/open -n \"$2\"",
+            "--",
+            bundleID,
+            bundlePath,
+        ]
         try? proc.run()
         NSApp.terminate(nil)
     }

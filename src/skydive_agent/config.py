@@ -152,6 +152,31 @@ class ASRConfig:
 
 
 @dataclass
+class SpeakerConfig:
+    """Enrolled-speaker gate: only the owner's voice drives the agent.
+
+    ``enabled`` defaults to False so an install without an enrolled voiceprint
+    behaves exactly as before. Once the user enrolls their voice the gate can
+    be switched on (config / API / App settings).
+    """
+
+    enabled: bool = False
+    model: str = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+    model_dir: str = ""
+    profile: str = "me"
+    profile_path: str = ""
+    threshold: float = 0.62
+    min_speech_ms: int = 400  # shorter utterances are not trustworthy for speaker ID
+    min_enroll_ms: int = 4000
+    max_enroll_samples: int = 16
+    # "drop": uncertain / unrecognisable audio is discarded (never executes).
+    # "accept": uncertain audio is allowed through (only explicit mismatches drop).
+    unknown_policy: str = "drop"
+    # When a check cannot run at all (no model / no profile / error), what to do.
+    fallback_accept: bool = True
+
+
+@dataclass
 class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
@@ -192,6 +217,7 @@ class AppConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     vad: VADConfig = field(default_factory=VADConfig)
     asr: ASRConfig = field(default_factory=ASRConfig)
+    speaker: SpeakerConfig = field(default_factory=SpeakerConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
 
 
@@ -235,7 +261,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         _load_local_env(p.parent / ".env.local")
         with p.open("rb") as fh:
             raw = tomllib.load(fh)
-        for sec in ("server", "llm", "context", "vad", "asr", "agent"):
+        for sec in ("server", "llm", "context", "vad", "asr", "speaker", "agent"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])
         # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or read-only DMG!
