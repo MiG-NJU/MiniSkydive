@@ -1546,11 +1546,21 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
+        if sys.platform == "win32" and self._rich_ui:
+            if __package__:
+                from .global_keys import Hotkeys
+            else:
+                from global_keys import Hotkeys
+            self.hotkeys = Hotkeys(self)
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self.root.after(40, self._ui_tick)
-        self.root.mainloop()
-        self.stop_flag.set()
+        try:
+            self.root.mainloop()
+        finally:
+            self.stop_flag.set()
+            if hasattr(self, "hotkeys"):
+                self.hotkeys.worker.join(timeout=1)
 
 
 class _HeadlessTkStub:
