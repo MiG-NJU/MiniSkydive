@@ -555,7 +555,10 @@ class _SkydiveWireExecutor:
         )
 
 
-class SkydiveAppSession:
+from ..agent.tasks import TaskControl, TaskShelf
+
+
+class SkydiveAppSession(TaskControl):
     """One connected `Skydive-Agent.app` WebSocket session backed by `SkyDiveRuntime`."""
 
     def __init__(self, ws: WebSocket, base_runtime: SkyDiveRuntime) -> None:
@@ -604,6 +607,10 @@ class SkydiveAppSession:
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
         self.reasoning_mode = None
+        self.saved_tasks = []
+        self.ending = False
+        self.pump = None
+        self.dispatch_lock = asyncio.Lock()
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
         self._local_watch_seq: int = 0
@@ -946,6 +953,8 @@ class SkydiveAppSession:
         self._active_task_id = None
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
+        if self.runtime.shelf and ev.type == "task.plan":
+            self.runtime.shelf.snapshot(self.runtime.plan, self.runtime.policy)
         try:
             if ev.type == "task.started":
                 self._step_fast_said = False
@@ -957,6 +966,8 @@ class SkydiveAppSession:
                     self._tasks[tid] = rec
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
+            elif ev.type == "queue.changed":
+                await self.publish_tasks(ev.data["note"])
             elif ev.type == "say.preview":
                 if "pet_subtitles" in self.client_capabilities:
                     await self.emit("say.preview", text=ev.data["text"])
@@ -1028,6 +1039,7 @@ class SkydiveAppSession:
                     "stopped": "cancelled",
                 }
                 mapped_outcome = outcome_map.get(status, status)
+                await self.terminal(mapped_outcome, ev.data.get("detail") or status)
                 await self._close_active_tasks(
                     "done" if status == "completed" else "stopped",
                     outcome=mapped_outcome,
@@ -1041,6 +1053,10 @@ class SkydiveAppSession:
                     if stop_reason in ("superseded_by_new_input", "superseded_by_partial_speech", "superseded_by_instant_partial")
                     else "cancelled"
                 )
+                if stop_reason == "checkpoint":
+                    stop_outcome = "paused"
+                    stop_reason = "已手动保存，任务页可继续执行"
+                await self.terminal(stop_outcome, stop_reason)
                 await self._close_active_tasks("stopped", outcome=stop_outcome, reason=stop_reason)
                 if stop_reason not in ("superseded_by_new_input", "superseded_by_partial_speech"):
                     await self.set_label("Listening" if self.live_on else "Paused")
@@ -1050,6 +1066,8 @@ class SkydiveAppSession:
                 print(f"[ERROR] {stage}: {msg}", flush=True)
                 await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
+                    await self.terminal("error", {"timeout": "模型超时", "network": "网络连接中断",
+                                        "rate_limit": "模型限流", "context_length": "上下文超限"}.get(stage, "执行异常，请核对现场"))
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
                     await self.set_label("Listening" if self.live_on else "Idle")
         except Exception:
@@ -1070,7 +1088,26 @@ class SkydiveAppSession:
         from ..windows_skills import match
         return match(text, partial=partial)
 
-    async def _start_task(self, text: str, *, source: str, prepared_voice: dict[str, ActionResult] | None = None) -> None:
+    async def _start_task(self, text, *, source, prepared_voice=None, restored=None, queued=None):
+        async with self.dispatch_lock:
+            shelf = self.runtime.shelf
+            if self.ending:
+                return
+            if shelf and self._skills_allowed() and self._active_task_id and not self.runtime.is_idle:
+                if restored:
+                    await self.publish_tasks("请先完成当前任务")
+                elif queued:
+                    shelf.queue.appendleft(queued)
+                else:
+                    await self.enqueue(text)
+                return
+            if restored and (not shelf or not any(j["id"] == restored["id"] for j in shelf.available())):
+                return
+            if (restored or queued) and not self._skills_allowed():
+                return
+            await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored, queued=queued)
+
+    async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None):
         goal = text.strip()
         if not goal:
             return
@@ -1092,6 +1129,15 @@ class SkydiveAppSession:
             skill = None
         if setup:
             skill = setup
+        if restored and (restored["steps"] or restored.get("executed") or restored["actions"]):
+            if self.reasoning_mode == "speed":
+                await self.publish_tasks("请切换至自动、标准或深度模式以恢复计划")
+                return
+            planned = True
+            skill = None
+            local = None
+            if policy and policy.key == "speed":
+                policy = TaskPolicy("standard", goal, True)
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1142,8 +1188,20 @@ class SkydiveAppSession:
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
+        if shelf := (self.runtime.shelf if eligible else None):
+            if restored or queued:
+                shelf.claim(restored or queued)
+            elif not local and not skill:
+                shelf.make(goal, self.reasoning_mode)
         await self.runtime.begin_policy(policy, goal)
         self.runtime.plan = Plan(goal) if planned else None
+        if shelf and restored and planned:
+            self.runtime.plan.restore(restored)
+            self.runtime.plan.recovery.append("从检查点恢复，先核验当前窗口与已有结果，不重复已完成操作")
+            policy.tool_limit += restored["calls"]
+            if policy.tool_ceiling:
+                policy.tool_ceiling += restored["calls"]
+            goal += "\n" + "\n".join(restored["updates"]) + "\n恢复任务，请先核验现场，不要重复已执行的操作。"
         if isinstance(skill, Package):
             self.runtime.plan = Plan(goal)
             self.runtime.plan.direct = True
@@ -1159,6 +1217,8 @@ class SkydiveAppSession:
             rec["skill"] = True
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
+        if shelf:
+            await self.publish_tasks()
         await self.set_label("Working", detail="Action")
         if skill is not None:
             await self.runtime.submit_text(goal, source=source, wait=False, skill=skill)
@@ -1186,6 +1246,16 @@ class SkydiveAppSession:
                 self.runtime.set_soft_pause(False)
                 await self.emit("say", text="请说出任务面板的授权码，或说拒绝。")
                 return
+        if (self.runtime.shelf and self._skills_allowed() and self._active_task_id and
+                self.runtime._state == "running" and self.runtime.shelf.current):
+            shortcut = self.runtime.local_command(transcript, "voice")
+            if shortcut and shortcut.verb in ("open_app", "open_url"):
+                await self.enqueue(transcript, priority=True)
+                self.runtime.set_soft_pause(False)
+                return
+        if await self.task_command(transcript):
+            self.runtime.set_soft_pause(False)
+            return
         if not self._windows_duplex():
             await self._start_task(transcript, source="voice")
             return
@@ -1249,6 +1319,9 @@ class SkydiveAppSession:
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
+                if self.runtime.shelf and (self.runtime._state == "running" or
+                        re.match(r"排队|插队|加入队列|继续|恢复|已核对", partial)):
+                    return
                 if self._windows_duplex():
                     if self.runtime._state == "running":
                         # Keep receiving the changing transcript while the old
@@ -1523,7 +1596,7 @@ class SkydiveAppSession:
         if etype in ("session.create", "task.mode"):
             from ..agent.policy import MODES as profiles
             mode = d.get("reasoning_mode")
-            if isinstance(mode, str) and mode in profiles:
+            if isinstance(mode, str) and (mode in profiles or mode == "auto"):
                 self.reasoning_mode = mode
             if etype == "task.mode":
                 return
@@ -1559,6 +1632,32 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            if ("task_shelf_v1" in self.client_capabilities and self._skills_allowed()
+                    and "task_plan_v1" in self.client_capabilities and not self.runtime.shelf):
+                self.reasoning_mode = self.reasoning_mode or "auto"
+                path = self.runtime.history.session_dir / "tasks.sqlite3"
+                self.runtime.shelf = TaskShelf(path if self.runtime.cfg.context.persistent_desktop_memory else None)
+                await self.publish_tasks()
+            return
+
+        if etype in ("task.resume", "task.discard", "task.queue", "task.checkpoint"):
+            shelf = self.runtime.shelf
+            if not shelf or not self._skills_allowed():
+                return
+            ident = d.get("id")
+            if etype == "task.checkpoint":
+                if shelf.current and self._active_task_id == d.get("task_id"):
+                    await self.runtime.stop_current(reason="checkpoint")
+            elif etype == "task.resume":
+                await self.resume_job(ident, d.get("checked") is True)
+            elif etype == "task.discard":
+                if any(j["id"] == ident for j in [*shelf.available(), *shelf.queue]):
+                    shelf.remove(ident)
+                await self.publish_tasks()
+            else:
+                goal = str(d.get("text", "")).strip()
+                if goal:
+                    await self._start_task(goal, source="text")
             return
 
         if etype == "media.frame.meta":
@@ -1616,7 +1715,7 @@ class SkydiveAppSession:
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
-            if text:
+            if text and not await self.task_command(text):
                 await self._start_task(text, source="text")
             return
 
@@ -1926,6 +2025,10 @@ class SkydiveAppSession:
         except WebSocketDisconnect:
             pass
         finally:
+            self.ending = True
+            if self.pump and not self.pump.done():
+                self.pump.cancel()
+                await asyncio.gather(self.pump, return_exceptions=True)
             if self._local_watch_task is not None:
                 self._local_watch_task.cancel()
                 await asyncio.gather(self._local_watch_task, return_exceptions=True)

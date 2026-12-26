@@ -113,9 +113,19 @@ def test_boxes_and_drag(monkeypatch):
     assert vision.annotate("手选 名称", "")["regions"] == [{"box": [.2, .3, .7, .8], "text": "名称"}]
     assert vision.rectangle([(150, 35), (-10, 90)], 100, 70) == [0, 35, 100, 70]
     line = {"text": "A B", "chars": [[0, 0, 5, 10], [10, 0, 20, 10]], "box": [0, 0, 20, 10]}
-    assert vision.keyword_boxes([line]*8, "b", (20, 10)) == [[.5, 0, 1, 1]]*6
+    assert vision.keyword_regions([line]*8, "b", (20, 10)) == [{"box": [.5, 0, 1, 1]}]*6
     line["chars"] = []
-    assert vision.keyword_boxes([line], "b", (20, 10)) == [[0, 0, 1, 1]]
+    assert vision.keyword_regions([line], "b", (20, 10)) == [{"box": [0, 0, 1, 1]}]
+
+
+def test_wrapped_phrase():
+    def row(text, y):
+        return dict(text=text, box=[0, y, len(text)*10, y+10],
+                    chars=[[i*10, y, i*10+10, y+10] for i in range(len(text))])
+    rows = [row("Use clean", 0), row("energy now", 15)]
+    assert vision.keyword_regions(rows, "clean energy", (100, 100)) == [
+        {"box": [0, 0, .9, .25], "line_boxes": [[.4, 0, .9, .1], [0, .15, .6, .25]]}]
+    assert not vision.keyword_regions([rows[0], row("energy", 40)], "clean energy", (100, 100))
 
 
 def test_hold_and_hand_poses():

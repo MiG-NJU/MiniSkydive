@@ -250,6 +250,9 @@ class Companion:
         self.standby = False
         self.restart, self.mirror = restart, mirror
         self.plan, self.task_control = {}, task_control
+        self.saved_tasks, self.queued_tasks = [], []
+        self.confirm_resume = None
+        self.shelf_note = ""
         self.version, self.update_callback = version, check_updates
         self.download_update, self.install_update = download_update, install_update
         self.downloaded = None
@@ -274,7 +277,7 @@ class Companion:
         self.usage = None
         self.save_appearance = save_appearance
         self.save_reasoning = save_reasoning
-        self.reasoning_mode = (initial or {}).get("reasoning_mode", "standard")
+        self.reasoning_mode = (initial or {}).get("reasoning_mode", "auto")
         self.pet = PetMotion()
         self.task_paused = False
         self.pet_timer = None
@@ -769,6 +772,10 @@ class Companion:
             if self.task_control and self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]}):
                 self.entry.delete(0, "end")
             return
+        if text and self.chat.active and self.task_control and not self.preview:
+            if self.task_control("input.text.append", {"text": text}):
+                self.entry.delete(0, "end")
+            return
         if not text or self.chat.active:
             return
         if not self.ready:
@@ -778,12 +785,33 @@ class Companion:
             self.ready = False
             self.chat.notice = "连接已断开，文字已保留，请重连后发送。"
         else:
+            if not self.preview and self.task_control and text.startswith(("继续","恢复","已核对","插队","排队","加入队列")):
+                self.entry.delete(0, "end")
+                return
             self.chat.begin(text)
             self.pet.begin()
             self.entry.delete(0, "end")
             if self.preview:
                 self.send(text)
         self.draw()
+
+    def manage_task(self, ident, discard=False):
+        if not self.task_control:
+            return
+        if discard:
+            self.task_control("task.discard", {"id": ident})
+            return
+        if self.chat.active:
+            return
+        item = next((t for t in self.saved_tasks if t["id"] == ident), None)
+        if not item:
+            return
+        if item["inflight"] and self.confirm_resume != ident:
+            self.confirm_resume = ident
+            self.draw()
+            return
+        self.task_control("task.resume", {"id": ident, "checked": self.confirm_resume == ident})
+        self.confirm_resume = None
 
     def reply_permission(self, allow):
         if self.task_control and self.plan.get("code"):
@@ -793,6 +821,19 @@ class Companion:
                 self.draw()
 
     def receive(self, kind, value):
+        if kind == "task.shelf":
+            previous = self.saved_tasks
+            self.saved_tasks, self.queued_tasks = value["saved"], value["queue"]
+            self.shelf_note = value.get("note", "")
+            if not self.chat.active:
+                notice = self.shelf_note
+                if self.saved_tasks and not notice and not previous:
+                    notice = f"有 {len(self.saved_tasks)} 个未完成任务 · 打开任务面板或说「恢复任务一」"
+                if notice:
+                    self.chat.notice = notice
+                    self.bubbles.update("say", notice, time.monotonic())
+            self.draw()
+            return
         if not self.preview and not (kind == "error" and value == "audio"):
             event = "offline" if kind == "status" and value == "Offline" else kind
             self.bubbles.update(event, TASK_ERRORS.get(value, "") if kind == "error" else value, time.monotonic())
@@ -813,6 +854,8 @@ class Companion:
             self.plan = {}
         if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             self.plan.pop("code", None)
+            if value.get("outcome") == "paused" and value.get("reason"):
+                self.plan["status"] = value["reason"]
             if value.get("outcome") not in ("completed", "paused"):
                 if value.get("outcome") == "max_steps":
                     self.plan["status"] = value.get("reason") or "已达到步数上限"
@@ -866,6 +909,9 @@ class Companion:
             for key in ("token", "asr_api_key"):
                 self.vars[key].set("")
         if kind == "connected":
+            self.plan = {}
+            self.saved_tasks, self.queued_tasks = [], []
+            self.confirm_resume = None
             self.ready = True
             self.chat.notice = ""
         elif kind == "status" and value == "Offline":
@@ -1074,11 +1120,16 @@ class Companion:
         self.button(319, 12, 34, 30, "—", self.layout, MUTED)
         for i, name in enumerate(("对话", "历史", "设置", "任务")):
             x = 14 + i * 56
+            if name == "任务" and (self.saved_tasks or self.queued_tasks):
+                self.box(x+42, 58, 6, 6, AQUA, 3)
             self.text(x + 22, 72, name, WHITE if self.tab == name else MUTED, 14, True, "center")
             self.targets.append((x - 6, 52, 60, 38, lambda n=name: self.layout(n)))
             if name == self.tab:
                 self.box(x + 6, 89, 32, 3, AQUA, 1)
         if busy and self.tab != "对话":
+            if self.tab == "任务" and self.task_control and self.plan.get("steps") and not self.plan.get("code"):
+                self.button(238, 56, 45, 29, "暂存", lambda: self.task_control(
+                    "task.checkpoint", {"task_id": self.plan["task_id"]}), AQUA)
             self.button(286, 56, 66, 29, "停止", self.stop, RED, "#402836")
         elif self.update_callback and not self.preview:
             self.button(244, 56, 108, 29, "发现新版本" if self.new_version else "检查更新",
@@ -1124,7 +1175,8 @@ class Companion:
             self.text(
                 20,
                 353,
-                ("●  " + stage) if self.chat.turns or self.chat.notice else "Enter 发送",
+                ("Enter 加入队列 · 任务页可补充要求" if busy and self.task_control else
+                 ("●  " + stage) if self.chat.turns or self.chat.notice else "Enter 发送"),
                 color,
                 12,
                 limit=224,
@@ -1379,16 +1431,18 @@ class Companion:
     def draw_reasoning(self):
         self.text(19, 158, self.tip or "下个任务生效 · 思考总开关优先", MUTED, 12)
         for i, (key, name, detail) in enumerate((
+            ("auto", "自动", "按任务选择极速、标准或深度 · 默认"),
             ("speed", "极速", "16K · 最多 10 步 · 关闭推理和检索"),
             ("standard", "标准", "64K · 最多 50 步 · 低强度，按需规划"),
             ("deep", "深度", "128K · 最多 150 步 · 高强度，始终规划"),
             ("autonomous", "自主", "256K+ · 不限步数 · 动态调整，注意费用"),
         )):
-            y = 176 + 52*i
+            y = 172 + 47*i
             active = key == self.reasoning_mode
-            self.box(18, y, 332, 46, "#203F49" if active else CARD, 10)
-            self.button(25, y+7, 61, 32, name, lambda k=key: self.choose_reasoning(k),
-                        AQUA if active else LILAC, BG)
+            self.box(18, y, 332, 44, "#203F49" if active else CARD, 10)
+            self.box(25, y+7, 61, 32, BG, 10)
+            self.text(55.5, y+23, name, AQUA if active else LILAC, 13, True, "center")
+            self.targets.append((18, y, 332, 44, lambda k=key: self.choose_reasoning(k)))
             self.text(94, y+23, detail, WHITE if active else MUTED, 12, limit=248)
 
     def draw_settings(self):
@@ -1518,7 +1572,34 @@ class Companion:
             data = self.plan
             steps = data.get("steps", [])
             count = data.get("completed", 0)
-            line(data.get("status", "暂无复杂任务") + (f"   {count} / {len(steps)}" if steps else ""), "ai", "gap")
+            if self.shelf_note:
+                line(self.shelf_note, "ai", "space")
+            if self.chat.active and data:
+                line(data.get("status", "正在执行") + (f"   {count} / {len(steps)}" if steps else ""), "ai", "gap")
+                if count < len(steps):
+                    line("▶ " + steps[count], "ai", "space")
+            if not data.get("code"):
+                for title, rows in (("排队中", self.queued_tasks), ("待恢复 · 保留 7 天", self.saved_tasks)):
+                    if not rows:
+                        continue
+                    line(title, "heading", "space")
+                    for i, row in enumerate(rows, 1):
+                        key = row["id"]
+                        line(f"{i}. {row['goal'][:100]}", "usertext", "space")
+                        if row.get("update"):
+                            line("补充 · " + row["update"][:80], "detail")
+                        if rows is self.saved_tasks:
+                            line(f"{row['completed']}/{row['total']}  {row['reason']}", "detail")
+                            if row["inflight"]:
+                                line("请先核对上次操作 · " + row["inflight"], "detail")
+                            if not self.chat.active:
+                                label = "已核对，确认恢复" if self.confirm_resume == key else "继续执行"
+                                b.insert("end", label + "     ", ("ai", "resume"+key))
+                                b.tag_bind("resume"+key, "<Button-1>", lambda e,k=key: self.manage_task(k))
+                        line("移除", "detail", "remove"+key)
+                        b.tag_bind("remove"+key, "<Button-1>", lambda e,k=key: self.manage_task(k, True))
+            if not self.chat.active and data:
+                line(data.get("status", "") + (f"   {count} / {len(steps)}" if steps else ""), "ai", "gap")
             if data.get("code"):
                 line(data["permission"], "heading", "space")
                 line("仅授权本次调用，60 秒未确认将停止。", "detail", "gap")

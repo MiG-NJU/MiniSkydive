@@ -93,18 +93,22 @@ def group(data, gray):
         x, y, r, b = min(xs), min(ys), max(rs), max(bs)
         x, r = refine(gray, x, y, r, b)
         h = max(1, b - y)
+        line_box = [x/width, y/height, r/width, b/height]
         for p in reversed(paragraphs):
             l, t, right, bottom = p["box"]
             if (-.15*h <= y-bottom <= 1.05*h and abs(l-x) < 2*h
-                    and .62*h <= p["h"] <= 1.6*h and len(p["text"]) + len(text) < 3600):
+                    and .62*h <= p["h"] <= 1.6*h and len(p["line_boxes"]) < 128
+                    and len(p["text"]) + len(text) < 3600):
+                p["line_boxes"].append(line_box)
                 p.update(box=[min(l, x), t, max(right, r), b], text=p["text"] + " " + text, h=h)
                 break
         else:
-            paragraphs.append({"box": [x, y, r, b], "text": text, "h": h})
+            paragraphs.append({"box": [x, y, r, b], "text": text, "h": h, "line_boxes": [line_box]})
     regions = []
     for p in paragraphs[:80]:
         x, y, r, b = p["box"]
-        regions.append({"box": [x/width, y/height, r/width, b/height], "text": p["text"]})
+        regions.append({"box": [x/width, y/height, r/width, b/height], "text": p["text"],
+                        "line_boxes": p["line_boxes"]})
     return {"regions": regions}
 
 

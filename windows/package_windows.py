@@ -73,7 +73,7 @@ def build(uv: Path, models: Path) -> None:
                      "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
                      "windows/voice_wave.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
                      "windows/install_windows.bat", "windows/uninstall.ps1", "windows/pet_bubbles.py", "windows/account_usage.py", "src/skydive_agent/agent/planner.py",
-                     "src/skydive_agent/agent/policy.py", "src/skydive_agent/context/layers.py",
+                     "src/skydive_agent/agent/tasks.py", "src/skydive_agent/agent/policy.py", "src/skydive_agent/context/layers.py",
                      "src/skydive_agent/skill_install.py"):
             copy(ROOT / name, pkg / name)
         for feature in ("ocr", "annotate", "clipboard", "hands", "multiclick"):

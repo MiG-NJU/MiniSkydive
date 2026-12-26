@@ -366,7 +366,7 @@ class MiniSkydiveWindowsClient:
         self.owns_backend = bool(owns_backend)
         self.backend_id = backend_id
         saved_init = _load_saved_win_settings()
-        self.reasoning_mode = saved_init.get("reasoning_mode", "standard")
+        self.reasoning_mode = saved_init.get("reasoning_mode", "auto")
         self.wake_word = (saved_init.get("wake_word", True) and saved_init.get("asr_mode", "local") == "local"
                           and saved_init.get("dialect") not in ("openai_realtime", "gemini_live"))
         self.auto_update_check = saved_init.get("auto_update_check", True)
@@ -1274,8 +1274,12 @@ class MiniSkydiveWindowsClient:
         x, y = max(2, round(nx * sw) - p(3)), max(2, round(ny * sh) - p(3))
         r, b = min(sw - 2, round(nr * sw) + p(3)), min(sh - 2, round(nb * sh) + p(3))
         aqua, bg = "#5EEAD4", "#112337"
-        ids = [c.create_rectangle(x, y, r, b, width=p(3), outline=bg),
-               c.create_rectangle(x, y, r, b, width=p(1), outline=aqua)]
+        ids = []
+        for l, t, right, bottom in note.get("line_boxes", [note["box"]]):
+            bounds = (max(2, round(l*sw) - p(2)), max(2, round(t*sh) - 1),
+                      min(sw-2, round(right*sw) + p(2)), min(sh-2, round(bottom*sh) + 1))
+            ids.extend([c.create_rectangle(*bounds, width=p(3), outline=bg),
+                        c.create_rectangle(*bounds, width=p(1), outline=aqua)])
         gap = p(14)
         space = max(x, sw - r) - 2 * gap
         side = space >= p(195)
@@ -1302,32 +1306,41 @@ class MiniSkydiveWindowsClient:
         h = height()
         bounds = c.bbox(body)
         width = min(width, max(p(62), bounds[2] - bounds[0] + 2 * pad))
-        if side:
-            left = r + gap if sw - r >= x else x - gap - width
-            top = max(gap, min(y, sh - gap - h))
+        # Prefer a nearby side, then try above/below and stack repeated labels.
+        aligned = max(gap, min(x, sw - gap - width))
+        top = max(gap, min(y, sh - gap - h))
+        sides = [l for l in (r + gap, x - gap - width) if gap <= l <= sw - gap - width]
+
+        if x > sw - r:
+            sides.reverse()
+
+        def positions():
+            step = h + p(5)
+            for l in sides:
+                yield l, top
+                for distance in range(step, sh, step):
+                    for t in (top + distance, top - distance):
+                        if gap <= t <= sh - gap - h:
+                            yield l, t
+            for distance in range(0, sh, step):
+                for t in (b + gap + distance, y - gap - h - distance):
+                    if gap <= t <= sh - gap - h:
+                        yield aligned, t
+
+        fallback = None
+        for l, t in positions():
+            if fallback is None:
+                fallback = l, t
+            if not any(i != body for i in c.find_overlapping(l, t, l + width, t + h)):
+                left, top = l, t
+                break
         else:
-            left = max(gap, min(x, sw - gap - width))
-            top = b + gap if sh - b >= y else y - gap - h
-            top = max(gap, min(top, sh - gap - h))
-        # Repeated keyword matches can share a line. Stack nearby labels in
-        # free space, keeping the short labels close to their highlights.
-        for distance in range(0, sh, h + p(5)):
-            for candidate in (top + distance, top - distance):
-                if candidate < gap or candidate + h > sh - gap:
-                    continue
-                if not side and candidate < b and candidate + h > y:
-                    continue
-                if not any(i != body for i in c.find_overlapping(left, candidate, left + width, candidate + h)):
-                    top = candidate
-                    break
-            else:
-                continue
-            break
+            left, top = fallback or (aligned, gap if y >= sh - b else sh - gap - h)
         ids.append(c.create_rectangle(left, top, left + width, top + h, fill=bg, outline="#37556B"))
         ids.append(c.create_rectangle(left, top, left + p(3), top + h, fill=aqua, outline=""))
         c.coords(body, left + pad, top + pad)
         c.tag_raise(body)
-        self._extend_and_record([*ids, body], expiry)
+        self._ink_items.append(([*ids, body], expiry))
 
     def _apply_ink(self, data: dict[str, Any]) -> None:
         shape = str(data.get("shape", "")).lower()
@@ -1423,7 +1436,7 @@ class MiniSkydiveWindowsClient:
                 self.wake_word = bool(payload)
                 if changed and not self.live_on:
                     self._mute_mic(standby=self.wake_word)
-            elif self.panel and kind in ("connected", "say.preview", "task.plan", "task.updated", "task.outcome", "error", "action", "hearing",
+            elif self.panel and kind in ("connected", "say.preview", "task.shelf", "task.plan", "task.updated", "task.outcome", "error", "action", "hearing",
                                          "pet_action", "pet_action_end",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 previous = self.panel.new_version
@@ -1612,7 +1625,7 @@ class MiniSkydiveWindowsClient:
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "pet_subtitles"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1775,7 +1788,7 @@ class MiniSkydiveWindowsClient:
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
                                     threading.Thread(target=self._read_panel_settings, daemon=True).start()
-                            elif etype == "task.plan":
+                            elif etype in ("task.plan", "task.shelf"):
                                 self.ui_queue.put((etype, d))
                             elif etype in ("task.updated", "task.outcome"):
                                 task_running = etype == "task.updated" and d.get("state") == "active" and not d.get("skill")

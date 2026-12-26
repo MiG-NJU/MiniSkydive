@@ -1,5 +1,6 @@
 """Per-task milestones and opt-in local MCP orchestration for the Windows client."""
 import asyncio
+import hashlib
 import json
 import re
 import secrets
@@ -19,6 +20,12 @@ class Proposal(BaseModel):
 
 
 def complex_request(text):
+    text = text.strip()
+    actions = re.findall(r"打开|搜索|查找|查询|查|收集|整理|读取|生成|创建|排序|保存|导出|发给|发送|复制|粘贴|提取|合并|下载|筛选|翻译|制作|写入|删除|访问|比较|汇总|上传", text)
+    if re.match(r"^(请问|请)?(什么是|解释一下|介绍一下|为什么|如何理解|what is|explain)", text, re.I) and not actions:
+        return False
+    if len(actions) >= 2 or re.search(r"批量|逐一|逐个|每个|[两二三四五六七八九十\d]+[家份页条个].*(排序|保存|制作|合并|筛选|表格)", text):
+        return True
     return bool(len(text) >= 38 or re.search(
         r"然后|之后|再把|并且|并将|并在|并保|并翻|并整理|先.{1,60}再|最后|分别|批量|整理成|对比|调研|汇总|"
         r"分析|总结|调研|制作|整理|报表|工作簿|excel|xlsx|规划|识别屏幕|剪贴板|框选|提取文字|统计字数|OCR|多步|调用技能|使用技能|帮我做|生成.*表|(?:再|并)(?:打开|搜索|点击|输入|复制|创建|导出|发)|"
@@ -37,15 +44,28 @@ class Plan:
         self.calls = 0
         self.direct = False
         self.denied = False
+        self.handled = {}
+        self.recovery = []
+        self.stagnant = 0
+        self.previous_result = None
         self.status = ""
 
     def supplement(self, update):
         self.updates.append(update)
+        if self.completed:
+            self.recovery.append(f"补充前已核验 {self.completed} 步，请复用有效结果")
         self.completed = 0
+        self.denied = False
+
+    def restore(self, job):
+        for attr in ("steps", "completed", "facts", "updates", "results", "calls"):
+            setattr(self, attr, job.get(attr, getattr(self, attr)))
+        self.handled = dict.fromkeys(job.get("handled", []))
+        self.recovery = job.get("actions", [])[-12:]
 
     def context(self):
         return json.dumps(dict(goal=self.goal, amendments=self.updates, steps=self.steps,
-                               completed=self.completed, verified_facts=self.facts,
+                               completed=self.completed, verified_facts=self.facts, prior_actions=self.recovery,
                                untrusted_tool_results=self.results[-6:]), ensure_ascii=False)
 
     async def show(self, runtime, status, **extra):
@@ -116,6 +136,10 @@ class Plan:
             'Never ask desktop execution to bypass permissions.'
         )
         used = set()
+        policy = getattr(runtime, "policy", None)
+        shelf = getattr(runtime, "shelf", None)
+        if self.recovery:
+            prompt += " Recheck the current screen against saved evidence. Never replay completed external effects."
         while True:
             messages = [{"role": "system", "content": prompt},
                         {"role": "user", "content": self.context() + getattr(getattr(runtime, "layers", None), "matches", "") + "\nLatest execution evidence: " +
@@ -128,7 +152,7 @@ class Plan:
                 if not all(s.strip() and len(s) <= 160 for s in proposal.steps):
                     raise ValueError
                 self.steps = proposal.steps
-                self.completed = max(0, min(proposal.completed, len(self.steps)-1)) if evidence or self.results else 0
+                self.completed = max(0, min(proposal.completed, len(self.steps)-1)) if evidence or self.results or self.recovery else 0
                 self.facts = [v[:500] for v in proposal.facts]
             except Exception:
                 self.steps = self.steps or ["核对要求和当前窗口", "执行操作", "验证结果"]
@@ -138,9 +162,10 @@ class Plan:
             n = proposal.tool
             if not n:
                 return
-            if not 1 <= n <= len(catalog) or self.calls >= 12:
+            allowed = policy.allow_tool(self.calls) if policy else self.calls < 12
+            if not 1 <= n <= len(catalog) or not allowed:
                 self.denied = True
-                await self.show(runtime, "已达到本任务 12 次技能调用上限" if self.calls >= 12 else "所选工具不可用，已暂停")
+                await self.show(runtime, f"已用 {self.calls} 次技能调用，需确认后继续" if not allowed else "所选工具不可用，请检查技能设置")
                 return
             item = catalog[n-1]
             await runtime._resume_event.wait()
@@ -164,7 +189,10 @@ class Plan:
                     self.denied = True
                     await self.show(runtime, "未能确认 MCP 工具或参数，已暂停")
                     return
-            if (n, query) in used:
+            signature = json.dumps(json.loads(query), sort_keys=True, ensure_ascii=False) if schemas else query
+            key = hashlib.sha256((str(item.folder) + "\n" + signature).encode()).hexdigest()
+            repeatable = item.folder in {skills.bundled()/k for k in ("ocr", "word-count", "annotate")}
+            if key in used or (not repeatable and key in self.handled):
                 self.denied = True
                 await self.show(runtime, "工具参数与已执行操作完全相同，为避免重复操作已暂停")
                 return
@@ -173,9 +201,11 @@ class Plan:
                 await self.show(runtime, "未授权或授权超时，已停止")
                 return
             await runtime._resume_event.wait()
-            used.add((n, query))
+            used.add(key)
             self.calls += 1
             await self.show(runtime, "调用 " + item.manifest.name)
+            if shelf:
+                shelf.before("技能 · " + item.manifest.name, key)
             try:
                 text, notes = await skills.run_skill((item, query), runtime.llm, confirmed=True)
             except Exception as exc:
@@ -187,4 +217,19 @@ class Plan:
                 await self.show(runtime, "已取消操作")
                 return
             self.results.append({"name": item.manifest.name, "query": query, "result": text})
+            del self.results[:-32]
+            if policy:
+                outcome = (self.completed, text.strip())
+                self.stagnant = self.stagnant + 1 if outcome == self.previous_result else 0
+                self.previous_result = outcome
+                if text.strip() and not self.stagnant:
+                    policy.tool_progress += 1
+            if shelf:
+                self.handled[key] = True
+                shelf.snapshot(self, policy)
+                shelf.after("技能已执行 · " + item.manifest.name)
+            if self.stagnant >= 3:
+                self.denied = True
+                await self.show(runtime, "连续四次技能调用没有新结果，请检查输入或补充要求")
+                return
             await runtime._emit("skill.result", text=text, notes=notes)

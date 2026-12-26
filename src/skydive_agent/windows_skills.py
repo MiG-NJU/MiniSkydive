@@ -6,7 +6,6 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -306,21 +305,36 @@ async def _exchange(skill, arguments, *, confirmed=False):
             await asyncio.wait_for(proc.communicate(), 2)
 
 
+def _checked_box(box):
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        raise ValueError
+    if not all(type(v) in (float, int) and 0 <= v <= 1 for v in box):
+        raise ValueError
+    x, y, right, bottom = box
+    if x >= right or y >= bottom:
+        raise ValueError
+    return list(box)
+
+
 def regions(data: dict) -> list[dict]:
     items = data["regions"]
     if not isinstance(items, list) or len(items) > 80:
         raise ValueError
     result = []
     for item in items:
-        x, y, right, bottom = item["box"]
-        if not all(type(v) in (float, int) and math.isfinite(v) for v in (x, y, right, bottom)):
-            raise ValueError
-        if not (0 <= x < right <= 1 and 0 <= y < bottom <= 1):
-            raise ValueError
+        x, y, right, bottom = _checked_box(item["box"])
         text = item["text"]
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise ValueError
-        result.append({"box": [x, y, right, bottom], "text": text.strip()})
+        note = {"box": [x, y, right, bottom], "text": text.strip()}
+        if "line_boxes" in item:
+            lines = item["line_boxes"]
+            if not isinstance(lines, list) or not 1 <= len(lines) <= 128:
+                raise ValueError
+            note["line_boxes"] = [_checked_box(line) for line in lines]
+            if any(l < x or t < y or r > right or b > bottom for l, t, r, b in note["line_boxes"]):
+                raise ValueError
+        result.append(note)
     if not result:
         raise SkillError("没有识别到段落。请让目标文字完整显示，或检查 Windows OCR 语言包。")
     return result
@@ -351,7 +365,7 @@ async def translate(items, query, llm):
         raise SkillError("未找到指定段落，请说出段落开头的几个单词。")
     if not isinstance(text, str) or not text.strip() or len(text) > 4000:
         raise ValueError
-    return [{"box": items[index]["box"], "text": text.strip()}]
+    return [{**items[index], "text": text.strip()}]
 
 
 async def run_skill(match_result, llm, *, confirmed=False):

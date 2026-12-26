@@ -106,30 +106,60 @@ def ocr(query, jpeg):
     return "\n".join(line["text"] for line in lines) or "没有识别到文字。"
 
 
-def keyword_boxes(lines, keyword, size):
+def _adjacent(first, second):
+    x, y, r, b = first
+    l, t, right, bottom = second
+    h = max(1, b-y)
+    return (0.6*h <= bottom-t <= 1.6*h and -.2*h <= t-b <= 1.2*h
+            and abs(l-x) <= 2*h and max(x, l) < min(r, right))
+
+
+def keyword_regions(lines, keyword, size):
     needle = "".join(keyword.casefold().split())
     if not needle:
         raise InputError("请输入要框选的文字。")
-    matches = []
+    groups = []
     for line in lines:
-        src = "".join(line["text"].casefold().split())
-        chars = line["chars"]
-        # RapidOCR may include boxes for whitespace. Keep indices aligned with
-        # the normalized search text, including case folds that expand a character.
-        if len(chars) == len(line["text"]):
-            chars = [box for c, box in zip(line["text"], chars)
-                     if not c.isspace() for _ in c.casefold()]
-        for match in re.finditer(re.escape(needle), src):
-            coords = line["box"]
-            if len(chars) == len(src):
-                parts = chars[match.start():match.end()]
-                coords = [min(p[0] for p in parts), min(p[1] for p in parts),
-                          max(p[2] for p in parts), max(p[3] for p in parts)]
-            if coords[0] < coords[2] and coords[1] < coords[3]:
-                matches.append([n/d for n, d in zip(coords, size * 2)])
+        if not groups or len(groups[-1]) >= 128 or not _adjacent(groups[-1][-1]["box"], line["box"]):
+            groups.append([])
+        groups[-1].append(line)
+
+    matches = []
+    for group in groups:
+        chunks, spans = [], []
+        start = 0
+        for line in group:
+            src = "".join(line["text"].casefold().split())
+            chars = line["chars"]
+            if len(chars) == len(line["text"]):
+                chars = [box for c, box in zip(line["text"], chars)
+                         if not c.isspace() for _ in c.casefold()]
+            chunks.append(src)
+            spans.append((start, start + len(src), chars, line["box"]))
+            start += len(src)
+        for match in re.finditer(re.escape(needle), "".join(chunks)):
+            boxes = []
+            for start, end, chars, coords in spans:
+                lo, hi = max(start, match.start()), min(end, match.end())
+                if lo >= hi:
+                    continue
+                if len(chars) == end - start:
+                    coords = _union(chars[lo-start:hi-start])
+                if coords[0] < coords[2] and coords[1] < coords[3]:
+                    boxes.append([n/d for n, d in zip(coords, size * 2)])
+            if boxes:
+                note = {"box": _union(boxes)}
+                if len(boxes) > 1:
+                    note["line_boxes"] = boxes
+                matches.append(note)
             if len(matches) == 6:
                 return matches
     return matches
+
+
+def _union(boxes):
+    xs, ys, rs, bs = zip(*boxes)
+    return [min(xs), min(ys), max(rs), max(bs)]
 
 
 def annotate(query, jpeg):
@@ -141,7 +171,7 @@ def annotate(query, jpeg):
     use_packages("ocr")
     image = decode(jpeg)
     keyword, _, label = query.partition("|")
-    boxes = keyword_boxes(recognize(image), keyword, image.size)
-    if not boxes:
+    matches = keyword_regions(recognize(image), keyword, image.size)
+    if not matches:
         raise InputError("未找到目标文字，可改用「标注区域 手选」拖动框选。")
-    return {"regions": [{"box": box, "text": label.strip() or keyword.strip()} for box in boxes]}
+    return {"regions": [{**match, "text": label.strip() or keyword.strip()} for match in matches]}

@@ -90,6 +90,13 @@ def test_reject_invalid_boxes(box):
         skills.regions({"regions": [{"text": "x", "box": box}]})
 
 
+@pytest.mark.parametrize("lines", [[], [[0, 0, 1, 1]], [[.2, .2, float("nan"), .5]],
+                                   [[.2, .2, .3, .4]] * 129])
+def test_reject_invalid_line_boxes(lines):
+    with pytest.raises(ValueError):
+        skills.regions({"regions": [{"text": "x", "box": [.1, .1, .9, .9], "line_boxes": lines}]})
+
+
 def test_mcp_cancellation(tmp_path):
     path = skills.home() / "skills/slow"
     shutil.copytree(skills.bundled() / "word-count", path)
@@ -168,5 +175,6 @@ def test_real_ocr_with_synthetic_document(monkeypatch):
     assert "清洁能源" in text
     capture.assert_called_once_with(max_edge=3000, jpeg_quality=95)
     pixels = [round(n * dim) for n, dim in zip(notes[0]["box"], im.size * 2)]
-    print("OCR measured", pixels)
+    assert len(notes[0]["line_boxes"]) == 2
+    assert notes[0]["line_boxes"][1][2] < notes[0]["line_boxes"][0][2]
     assert pixels == pytest.approx([110, 326, 611, 393], abs=6)

@@ -254,6 +254,12 @@ def test_skill_page_and_annotation(tk_host, monkeypatch, tmp_path):
             assert r < l or x > right or y > bottom or b < t
             assert c.bbox(ids[-1])[3] <= bottom
         c.delete("all")
+        client._annotation({"box": [.1, .1, .6, .2], "text": "译文",
+                            "line_boxes": [[.1, .1, .6, .14], [.1, .16, .3, .2]]}, 10)
+        ids, _ = client._ink_items[-1]
+        assert c.coords(ids[2])[2] < c.coords(ids[0])[2] < c.coords(ids[4])[0]
+        assert [i for i in ids if c.type(i) == "text"] == [ids[-1]]
+        c.delete("all")
         cards = []
         for y in (.20, .24, .28):
             client._annotation({"box": [.10, y, .18, y+.03], "text": "能源"}, 10)
@@ -570,5 +576,45 @@ def test_real_pet_switch_and_reply(tk_host):
         view.switch_appearance("orb")
         assert child.closed and not view.native and not view.bubbles.items
         child.process.wait(timeout=5)
+    finally:
+        root.destroy()
+
+
+
+def test_task_shelf_controls(tk_host):
+    from types import SimpleNamespace
+    import tkinter as tk
+    from windows.companion import Companion
+
+    root = tk.Toplevel(tk_host)
+    sent = []
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy,
+                         settings=lambda _: None, task_control=lambda k, d: sent.append((k,d)) or True)
+        view.receive("connected", True)
+        view.layout("设置")
+        view.choose("page", "推理")
+        assert view.reasoning_mode == "auto"
+        saved = []
+        view.save_reasoning = lambda key: saved.append(key) or True
+        for i, mode in enumerate(("auto", "speed", "standard", "deep", "autonomous")):
+            for x in (36, 170, 349):
+                view.hit(SimpleNamespace(x=view.p(x), y=view.p(194 + 47*i)))()
+                assert saved == [mode] and view.reasoning_mode == mode
+                saved.clear()
+            assert view.hit(SimpleNamespace(x=view.p(170), y=view.p(217 + 47*i))) is None
+        view.receive("task.shelf", dict(queue=[], saved=[dict(
+            id="test", goal="整理报表", completed=1, total=3, reason="网络中断", inflight="保存文件")]))
+        view.layout("任务")
+        assert "整理报表" in view.body.get("1.0", "end")
+        view.manage_task("test")
+        assert not sent and "已核对" in view.body.get("1.0", "end")
+        view.manage_task("test")
+        assert sent.pop() == ("task.resume", {"id":"test","checked":True})
+        view.receive("task.updated", dict(task_id="1", state="active", title="整理报表"))
+        view.layout("对话")
+        view.entry.insert("end", "另一个任务")
+        view.submit()
+        assert sent.pop() == ("input.text.append", {"text":"另一个任务"})
     finally:
         root.destroy()
