@@ -695,6 +695,19 @@ class RichWindowsUIMixin:
         self._button(row, "", close, kind="quiet", icon="close").pack(side="right")
         return row
 
+    def _toggle_manual_ink(self):
+        self._close_drawer()
+        if __package__:
+            from .manual_ink import InkBoard
+        else:
+            from manual_ink import InkBoard
+        if not getattr(self, "_ink_board", None):
+            self._ink_board = InkBoard(self)
+        if self._ink_board.active:
+            self._ink_board.pause()
+        else:
+            self._ink_board.show()
+
     def _draw_drawer(self):
         win, kind, sp, t = self._drawer_win, self._active_drawer, self._sp, self._t
         for child in win.winfo_children():
@@ -713,6 +726,8 @@ class RichWindowsUIMixin:
                 group.pack(side="left", padx=(0, sp(18)))
                 self._label(group, t(key), 12).pack(side="left", padx=(0, sp(8)))
                 self._switch(group, attr)
+            if sys.platform == "win32":
+                self._button(header, t("ink_start"), self._toggle_manual_ink, kind="primary").pack(side="right", padx=sp(6))
             self._button(row, t("btn_clear_ink"), self.clear_ink).pack(side="right")
         elif kind == "activity":
             self._button(header, t("btn_quit"), self._quit_app, kind="danger").pack(side="right", padx=sp(5))

@@ -354,6 +354,17 @@ def render_icon(name: str, size: int, color_hex: str, *, bg_hex: str | None = No
         d.line([p(.14, .86), p(.20, .61), p(.68, .13), p(.77, .13), p(.88, .24),
                 p(.88, .32), p(.40, .80), p(.14, .86)], fill=col, width=lw, joint="curve")
         d.line([p(.57, .25), p(.76, .44)], fill=col, width=lw)
+    elif name == "marker":
+        d.line([p(.2, .6), p(.67, .12), p(.91, .36), p(.43, .84), p(.2, .6)], fill=col, width=lw)
+        d.polygon([p(.22, .62), p(.08, .83), p(.29, .83), p(.39, .77)], fill=col)
+        d.line([p(.48, .93), p(.95, .93)], fill=col, width=lw)
+    elif name == "arrow":
+        d.line([p(.15, .85), p(.83, .17)], fill=col, width=lw)
+        d.line([p(.28, .17), p(.83, .17), p(.83, .72)], fill=col, width=lw)
+    elif name == "box":
+        d.rounded_rectangle([p(.07, .17), p(.93, .83)], ss * .10, outline=col, width=lw)
+    elif name == "circle":
+        d.ellipse([p(.08, .08), p(.92, .92)], outline=col, width=lw)
     elif name == "key":
         d.ellipse([p(.03, .26), p(.50, .73)], outline=col, width=lw)
         d.line([p(.46, .50), p(.93, .50), p(.93, .68)], fill=col, width=lw)
