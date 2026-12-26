@@ -1,6 +1,6 @@
 """Resolve local Windows application names, then verify the foreground window.
 
-No shell command, URL or user-supplied path is evaluated. Pinned taskbar
+No shell command, arbitrary URL or user-supplied path is evaluated. Pinned taskbar
 buttons are not required. Only registered, validated shortcut modes are
 eligible. Raw paths, arguments and the full index remain on the user's PC.
 """
@@ -77,7 +77,8 @@ _OWNERS = {
     "control.exe": ("explorer.exe",),
 }
 
-_BAD_NAME = re.compile(r'[\x00-\x1f\x7f"<>|:*/\\?&;$%\x60]|\.\.|(?:^|\s)-{1,2}\S')
+_BAD_NAME = re.compile(r'[\x00-\x1f\x7f"<>|:*/\\?&^;$%\x60]|\.\.|(?:^|\s)-{1,2}\S')
+_SETTINGS_PAGE = re.compile(r"ms-settings:[a-z0-9][a-z0-9-]{0,115}", re.ASCII | re.I)
 _HELPERS = re.compile(
     r"(?:.*(?:卸载|uninstall).*|uninst?\d*|updater?|shutdown|regsvr32|rundll32|mshta|wscript|cscript)\.exe",
     re.I,
@@ -106,12 +107,16 @@ _WEGAME_LABEL = re.compile(r"(.+?)\s*(?:wegame\s*版|\(wegame\s*版\))")
 
 def _identity(name: str) -> tuple[str, str, tuple[str, ...]]:
     key = _key(name)
-    if not key or len(name) > 128 or (key != "ms-settings:" and (_BAD_NAME.search(title_text(name)) or _BAD_NAME.search(key))):
-        raise ValueError("open_app requires an installed application name, without arguments or paths")
+    if not key or len(name) > 128 or (
+        name.casefold() != "ms-settings:" and (_BAD_NAME.search(title_text(name)) or _BAD_NAME.search(key))
+    ):
+        raise ValueError("Unsafe Windows application name: use an installed name without arguments or paths")
     # Treat a publisher edition as a full label, never as an arbitrary
     # prefix. The unsuffixed game may already have its own running window.
     edition = _WEGAME_LABEL.fullmatch(key)
     primary = WINDOWS_APP_ALIASES.get(key, key + ".exe")
+    if primary != "ms-settings:" and _BAD_NAME.search(primary):
+        raise ValueError("Unsafe Windows application target")
     if edition and edition[1] in _NAMES["LeagueClientUx.exe"]:
         primary = "LeagueClientUx.exe"
     owners = ((primary,) if primary.casefold().endswith(".exe") else ()) + _OWNERS.get(primary, ())
@@ -507,7 +512,7 @@ def _launch(app: WindowsApp) -> int:
     if app.appid:
         activate_package(app.appid)
         return 0
-    if app.target == "ms-settings:":
+    if app.target == "ms-settings:" or _SETTINGS_PAGE.fullmatch(app.target):
         os.startfile(app.target)  # type: ignore[attr-defined]
         return 0
     if app.install_dir:
@@ -538,12 +543,17 @@ def _resolve_for_launch(name: str) -> WindowsApp | None:
 
 async def open_windows_app(raw_name: str, *, wait_ms: int = 200) -> WindowsAppWindow | None:
     """Activate or dispatch once. Confirm a new window, never just a shell return."""
-    _, primary, owners = _identity(raw_name)
+    # A Settings page is a navigation request. Even an already focused
+    # Settings window must receive the URI before we check the foreground.
+    settings_page = _SETTINGS_PAGE.fullmatch(raw_name)
+    _, primary, owners = _identity("ms-settings:" if settings_page else raw_name)
     window = None
-    if primary in _NAMES and wait_ms > 0:
+    if not settings_page and primary in _NAMES and wait_ms > 0:
         window = await asyncio.to_thread(find_window, owners)
     app = WindowsApp("", owners)
-    if window is None:
+    if settings_page:
+        app = WindowsApp(raw_name.lower(), owners)
+    elif window is None:
         resolved = await asyncio.to_thread(_resolve_for_launch, raw_name)
         if resolved:
             app = resolved

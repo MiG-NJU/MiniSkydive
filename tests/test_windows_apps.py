@@ -115,6 +115,27 @@ def test_names_never_reach_command_interpreter(name, sandbox):
         apps.resolve_windows_app(name)
 
 
+def test_unsafe_mapped_target_is_rejected(sandbox, monkeypatch):
+    monkeypatch.setitem(apps.WINDOWS_APP_ALIASES, "editor", "notepad.exe & calc")
+    with pytest.raises(ValueError, match="Unsafe Windows application target"):
+        asyncio.run(apps.open_windows_app("editor"))
+
+
+def test_settings_subpage_is_dispatched_before_checking_existing_window(sandbox, monkeypatch):
+    settings = replace(_WEIXIN, exe="SystemSettings.exe", class_name="ApplicationFrameWindow")
+    events = []
+    monkeypatch.setattr(apps, "_launch", _REAL_DISPATCH)
+    monkeypatch.setattr(apps.os, "startfile", events.append, raising=False)
+
+    def existing(owners, appid=""):
+        events.append(owners)
+        return settings
+
+    monkeypatch.setattr(apps, "find_window", existing)
+    assert asyncio.run(apps.open_windows_app("MS-SETTINGS:privacy-microphone")) == settings
+    assert events == ["ms-settings:privacy-microphone", ("SystemSettings.exe",)]
+
+
 def test_invalid_links_are_not_launched(sandbox, monkeypatch):
     monkeypatch.setattr(apps, "_shortcuts", lambda: {"editor": ["link"]})
     for value in (
