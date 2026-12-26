@@ -1263,7 +1263,9 @@ class SkydiveAppSession:
             self.runtime.cfg.agent.dry_run = self.mode == "dry-run"
             if self.mode == "dry-run":
                 self.runtime.cfg.agent.allow_slow_bash = False
-            if displays and isinstance(displays[0], dict) and isinstance(displays[0].get("id"), int):
+            if type(d.get("display")) is int:
+                self.display_id = d["display"]
+            elif displays and isinstance(displays[0], dict) and isinstance(displays[0].get("id"), int):
                 self.display_id = displays[0]["id"]
             target = d.get("target_app")
             self.target_app = target.strip() if isinstance(target, str) and target.strip() else None
@@ -1292,7 +1294,7 @@ class SkydiveAppSession:
             frame = self._app_frames_by_seq.get(seq) if type(seq) is int else self.latest_app_frame
             if frame is None:
                 return
-            if isinstance(d.get("display"), int):
+            if frame.seq == self.latest_app_seq and type(d.get("display")) is int:
                 self.display_id = d["display"]
             if self._realtime_active():
                 if self.live_on:
@@ -1314,6 +1316,8 @@ class SkydiveAppSession:
                     frame = self._app_frames_by_seq.pop(seq_num, None)
                     if frame is None and self.latest_app_seq == seq_num:
                         frame = self.latest_app_frame
+                    if frame is not None and seq_num == self.latest_app_seq and type(d.get("display")) is int:
+                        self.display_id = d["display"]
                 fut.set_result(frame)
             return
 

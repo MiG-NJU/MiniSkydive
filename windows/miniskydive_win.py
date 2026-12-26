@@ -316,10 +316,42 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
         pass
 
 
+def _physical_monitors() -> list[dict[str, Any]]:
+    try:
+        import mss
+
+        with mss.mss() as sct:
+            # Entry zero is the combined desktop, not a physical display.
+            return list(sct.monitors[1:])
+    except Exception:
+        # The GDI capture path works without MSS.
+        return []
+
+
+def _session_displays(width: int, height: int) -> list[dict[str, Any]]:
+    monitors = _physical_monitors() or [{"left": 0, "top": 0, "width": width, "height": height}]
+    # Windows sessions use physical pixels throughout, including the legacy *_pt fields.
+    return [
+        {"id": i, "origin": [m["left"], m["top"]], "width_pt": m["width"], "height_pt": m["height"],
+         "scale": 1.0, "primary": bool(m.get("is_primary", m["left"] == m["top"] == 0))}
+        for i, m in enumerate(monitors)
+    ]
+
+
+def _display_meta(displays: list[dict[str, Any]], bounds: tuple[int, int, int, int]) -> dict[str, Any]:
+    # A composite or newly attached display may not match the session's inventory.
+    display = next((m["id"] for m in displays
+                    if (*m["origin"], m["width_pt"], m["height_pt"]) == bounds), -1)
+    return {"display": display, "display_bounds": list(bounds)}
+
+
 class _FramePublisher:
     """Assign frame IDs at publication, not across asynchronous capture."""
 
-    def __init__(self, ws: Any, t0: float) -> None:
+    def __init__(self, ws: Any, t0: float, *, displays: list[dict[str, Any]] | None = None,
+                 fallback_bounds: tuple[int, int, int, int] | None = None) -> None:
+        self._displays = displays or []
+        self._fallback_bounds = fallback_bounds
         self._ws = ws
         self._t0 = t0
         self._seq = 0
@@ -336,6 +368,9 @@ class _FramePublisher:
                 MEDIA_HEADER.pack(1, time.monotonic() - self._t0, frame.seq) + frame.jpeg_bytes
             )
             self.latest = frame
+            bounds = frame.display_bounds or self._fallback_bounds
+            if bounds is not None:
+                data.update(_display_meta(self._displays, bounds))
             await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
 
 
@@ -1275,6 +1310,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 await asyncio.to_thread(self._sync_runtime_config_from_backend)
                 async with websockets.connect(self.ws_url, max_size=24 * 1024 * 1024) as ws:
                     self.ui_queue.put(("status", "Listening" if self.live_on else "Paused"))
+                    displays = _session_displays(self.screen_w, self.screen_h)
+                    bounds = (getattr(self, "screen_left", 0), getattr(self, "screen_top", 0),
+                              self.screen_w, self.screen_h)
                     await ws.send(json.dumps({
                         "type": "session.create",
                         "id": "win_init",
@@ -1286,13 +1324,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "drive_consent": True,
                             "live": bool(self.live_on),
                             "capabilities": ["fresh_frame", "virtual_cursor"],
-                            "displays": [{
-                                "id": 1,
-                                "width_pt": self.screen_w,
-                                "height_pt": self.screen_h,
-                                "scale": 1.0,
-                                "origin": [0, 0],
-                            }],
+                            "displays": displays,
+                            "display": _display_meta(displays, bounds)["display"],
                         },
                     }))
                     if self.live_on:
@@ -1303,7 +1336,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
                     self.out_queue = out_queue
 
-                    frames = _FramePublisher(ws, t0)
+                    frames = _FramePublisher(ws, t0, displays=displays, fallback_bounds=bounds)
 
                     async def sender_loop() -> None:
                         while not self.stop_flag.is_set():
@@ -1352,7 +1385,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             prev_gray = gray
                             last_emit = now
                             await frames.publish(
-                                frame, "media.frame.meta", display=1, width=frame.width,
+                                frame, "media.frame.meta", width=frame.width,
                                 height=frame.height, change_ratio=round(ratio, 4),
                             )
 
