@@ -33,3 +33,9 @@ In newly written JSONL, use **event_id** for identity, **writer_id** to group
 records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
+
+## Windows desktop API keys
+
+On first read of a legacy `%LOCALAPPDATA%\MiniSkydive\settings.json`, the desktop client encrypts vision and speech API keys separately with Windows DPAPI for the current user. It verifies decryption before atomically replacing the file and preserves other preferences. If migration fails, the original file may still contain plaintext keys. Check file permissions and the signed-in account before retrying.
+
+Leave a key blank to keep it or click Clear and save to remove it. You may need to enter keys again on another PC or Windows account. Avoid switching back to older clients because they cannot read the encrypted keys. This protection covers the desktop settings file only. Other processes running as the same user can still decrypt the keys.

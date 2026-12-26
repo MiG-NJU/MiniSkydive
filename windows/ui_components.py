@@ -1032,7 +1032,9 @@ class RichWindowsUIMixin:
                           if k not in ("token", "asr_api_key") else "") for k, v in values.items()}
         initial = {k: var.get() for k, var in f.items()}
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
-        self._notice = ""
+        self._pending_clear = set()
+        self._unavailable_secrets = set(saved.get("_unavailable_secrets", ()))
+        self._notice = "settings_read_failed" if saved.get("_settings_error") else ""
         self._reachable = self.out_queue is not None
         self._saving = False
         base = self._http_base()
@@ -1065,8 +1067,8 @@ class RichWindowsUIMixin:
                 for key, value in live.items():
                     if value is not None:
                         f[key].set(value)
-                self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
-                                        asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
+                self._has_secret["token"] |= bool(cfg.get("has_token") or llm.get("has_api_key"))
+                self._has_secret["asr_api_key"] |= bool(cfg.get("asr_has_token") or asr.get("has_api_key"))
                 self._refresh_form()
 
             self.ui_queue.put(("ui_callback", populate))
@@ -1097,12 +1099,25 @@ class RichWindowsUIMixin:
 
         threading.Thread(target=post, daemon=True).start()
 
+    def _toggle_clear_secret(self, key):
+        if self._saving:
+            return
+        if key in self._pending_clear:
+            self._pending_clear.remove(key)
+        else:
+            self._pending_clear.add(key)
+            self._form[key].set("")
+        self._notice = ""
+        self._refresh_form()
+
     def _save_form(self, quick=False):
         if self._saving:
             return
         f = self._form
-        record = {k: self._clean_ascii_fn(v.get()) for k, v in f.items()
-                  if k not in ("token", "asr_api_key") or v.get().strip()}
+        record = {k: self._clean_ascii_fn(v.get()) for k, v in f.items()}
+        for key in self._has_secret:
+            if not record.get(key):
+                record.pop(key, None)
         if not quick:
             try:
                 edge = int(f["capture_max_edge"].get())
@@ -1114,18 +1129,27 @@ class RichWindowsUIMixin:
                 self._refresh_form()
                 return
             record.update(capture_max_edge=edge, capture_jpeg_quality=quality)
-            self.max_edge, self.jpeg_quality = edge, quality
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
                 record.pop(k, None)
+        # An untouched blank is omitted. Only an explicit Clear sends an empty key.
+        for key in self._pending_clear:
+            record.setdefault(key, "")
         payload = {k: record[k] for k in ("url", "model", "dialect", "token") if k in record}
-        payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
+        payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k in ("asr_mode", "asr_api_key"))}
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
-        self._save_settings_fn(record)
+        if self._save_settings_fn(record) is False:
+            self._notice = "settings_save_failed"
+            self._refresh_form()
+            return
+        if not quick:
+            self.max_edge, self.jpeg_quality = edge, quality
+        self._pending_clear.clear()
         for k in self._has_secret:
-            if record.get(k):
-                self._has_secret[k] = True
+            if k in record:
+                self._unavailable_secrets.discard(k)
+                self._has_secret[k] = bool(record[k])
                 f[k].set("")
         self._saving = True
         self._notice = "applying"
@@ -1203,7 +1227,11 @@ class RichWindowsUIMixin:
                               highlightthickness=0, bd=0, bg=p["field"], fg=p["fg"], insertbackground=p["action"],
                               selectbackground=p["accent"], show="•" if secret else "")
         entry.place(x=sp(8), rely=.5, relwidth=1, width=-sp(16), anchor="w")
-        if secret and self._has_secret[key]:
+        if key in self._pending_clear:
+            placeholder = self._t("ph_key_clear")
+        elif key in self._unavailable_secrets:
+            placeholder = self._t("ph_key_unavailable")
+        elif secret and self._has_secret[key]:
             placeholder = self._t("ph_key_keep")
         hint = self._label(holder, placeholder, 12, color="muted", anchor="w", cursor="xterm")
         hint.configure(bg=p["field"])
@@ -1250,6 +1278,9 @@ class RichWindowsUIMixin:
             title.pack(side="left")
             title.pack_propagate(False)
             self._label(title, t(label), 12, color="secondary").pack(side="left")
+            if self._has_secret.get(key) or key in self._unavailable_secrets:
+                action = "btn_undo_clear" if key in self._pending_clear else "btn_clear"
+                self._button(row, t(action), lambda: self._toggle_clear_secret(key), kind="link").pack(side="right")
             self._entry(row, key, placeholder=hint)
 
         realtime = f["dialect"].get() != "deepseek"

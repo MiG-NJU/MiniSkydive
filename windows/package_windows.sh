@@ -24,6 +24,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '
   "$ROOT/src" "$PKG/"
 rsync -a --exclude '.DS_Store' "$ROOT/plugin" "$PKG/"
 cp "$ROOT/windows/miniskydive_win.py" "$PKG/windows/miniskydive_win.py"
+cp "$ROOT/windows/credential_store.py" "$PKG/windows/credential_store.py"
 cp "$ROOT/windows/ui_i18n.py" "$PKG/windows/ui_i18n.py"
 cp "$ROOT/windows/ui_theme.py" "$PKG/windows/ui_theme.py"
 cp "$ROOT/windows/ui_glass.py" "$PKG/windows/ui_glass.py"
@@ -329,6 +330,7 @@ if command -v go >/dev/null 2>&1; then
   "$STAGE/verify_installer_host" --extract-to "$VERIFY_DIR"
   test -f "$VERIFY_DIR/MiniSkydive.exe"
   test -f "$VERIFY_DIR/windows/miniskydive_win.py"
+  test -f "$VERIFY_DIR/windows/credential_store.py"
   test -f "$VERIFY_DIR/assets/MiniSkydive.ico"
   test -f "$VERIFY_DIR/models/silero_vad.onnx"
   if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then

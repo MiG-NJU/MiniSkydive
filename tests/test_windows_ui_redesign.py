@@ -212,6 +212,8 @@ def test_config_validation_and_secret_placeholders():
     client._post_config = Mock()
     client._clean_ascii_fn = miniskydive_win._clean_ascii_field
     client._has_secret = {"token": True, "asr_api_key": True}
+    client._pending_clear = set()
+    client._unavailable_secrets = set()
     client._form = {}
     for key, value in {
         "capture_jpeg_quality": "96", "capture_max_edge": "1280", "device_target": "windows",
