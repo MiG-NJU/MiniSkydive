@@ -892,13 +892,21 @@ class RichWindowsUIMixin:
         title = " ".join(title.split())
         return title if len(title) <= 31 else title[:19] + "…" + title[-10:]
 
-    def _window(self, title, width, height):
+    def _window(self, title, width, height, *, owner=None):
         sp = self._sp
         left, top, right, bottom = self._area
         w, h = min(sp(width), right - left - sp(16)), min(sp(height), bottom - top - sp(62))
         win = self.tk.Toplevel(self.root)
         win.withdraw()
-        win.geometry(f"{w}x{h}+{(right + left - w) // 2}+{(bottom + top - h) // 2}")
+        if owner is not None:
+            # Tk can recreate the Win32 wrapper when establishing ownership.
+            # Resolve the HWND for glass and DWM only after that change.
+            win.transient(owner)
+            x = owner.winfo_rootx() + (owner.winfo_width() - w) // 2
+            y = owner.winfo_rooty() + (owner.winfo_height() - h) // 2
+        else:
+            x, y = (right + left - w) // 2, (bottom + top - h) // 2
+        win.geometry(f"{w}x{h}+{x}+{y}")
         win.minsize(w, h)
         win.title(title)
         win.configure(bg=self.p["win_bg"])
@@ -1192,9 +1200,10 @@ class RichWindowsUIMixin:
             self._label(row, self._t(label), 13).pack(side="left", padx=(0, self._sp(12)))
         return row
 
-    def _entry(self, row, key, *, width=None, placeholder=""):
-        p, sp, var = self.p, self._sp, self._form[key]
-        secret = key in self._has_secret
+    def _entry(self, row, key, *, width=None, placeholder="", variable=None):
+        p, sp = self.p, self._sp
+        var = self._form[key] if variable is None else variable
+        secret = variable is None and key in self._has_secret
         holder = self._frame(row, height=sp(27), width=sp(width or 1))
         holder.pack(side="right", fill=None if width else "x", expand=not width)
         bg = self._label(holder)
@@ -1488,12 +1497,24 @@ class RichWindowsUIMixin:
 
     def _shortcuts(self, body):
         sp, t, p = self._sp, self._t, self.p
-        for title, keys in (("hk_group_bar", [("Enter", "hk_send"), ("Ctrl + Space", "hk_voice"), ("Ctrl + ,", "tip_settings")]),
+
+        def key_row(group, key, shortcut, conflict=False):
+            row = self._row(group, key, 39)
+            if conflict:
+                self._label(row, t("hk_taken"), 11, color="amber").pack(side="left")
+            for name in reversed(shortcut.split("+")):
+                cap = self._label(row, name.strip() or "—", 12, mono=True, compound="center")
+                _set_image(cap, theme.rounded(cap.winfo_reqwidth() + sp(16), sp(24), sp(6),
+                                              p["field"], edge=p["border"], background=row["bg"]))
+                cap.pack(side="right", padx=(sp(4), 0))
+
+        if hasattr(self, "hotkeys"):
+            group = self._group(body, "hk_system")
+            for action, value in self.hotkeys.mapping.items():
+                key_row(group, "hk_" + action, value, action in self.hotkeys.conflicts)
+            self._button(body, t("hk_edit"), self.hotkeys.editor, kind="link").pack(anchor="e", pady=(sp(4), 0))
+        for title, keys in (("hk_group_bar", [("Enter", "hk_send"), ("Ctrl+Space", "hk_voice"), ("Ctrl+,", "tip_settings")]),
                             ("hk_group_global", [("Esc", "hk_esc"), ("Esc × 2", "hk_esc2")])):
             group = self._group(body, title)
             for shortcut, key in keys:
-                row = self._row(group, key, 49)
-                keycap = self._label(row, shortcut, 12, mono=True, compound="center")
-                _set_image(keycap, theme.rounded(keycap.winfo_reqwidth() + sp(18), sp(25), sp(6),
-                                                 p["field"], edge=p["border"], background=row["bg"]))
-                keycap.pack(side="right")
+                key_row(group, key, shortcut)
