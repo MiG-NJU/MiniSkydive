@@ -80,9 +80,11 @@ def main(argv: list[str] | None = None) -> None:
     es.add_argument("--wav", action="append", required=True, help="WAV file(s) of your voice, 16-bit PCM mono/stereo")
     es.add_argument("--config", default="config.toml")
     es.add_argument("--profile", default="")
+    es.add_argument("--model", default="", help="speaker model choice: eres2netv2 (default) or campplus")
     vs = sub.add_parser("verify-speaker", help="Score WAV files against the enrolled voiceprint")
     vs.add_argument("--wav", action="append", required=True, help="WAV file(s) to score")
     vs.add_argument("--config", default="config.toml")
+    vs.add_argument("--model", default="", help="speaker model choice: eres2netv2 (default) or campplus")
 
     args = parser.parse_args(argv)
 
@@ -97,6 +99,8 @@ def main(argv: list[str] | None = None) -> None:
         cfg = load_config(cfg_arg)
         if getattr(args, "profile", ""):
             cfg.speaker.profile = args.profile
+        if getattr(args, "model", ""):
+            cfg.speaker.model = args.model
         gate = SpeakerGate(cfg.speaker)
 
         def _read_wav(path: str) -> bytes:

@@ -88,6 +88,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var speakerEnabled: Bool = false
     @Published var speakerThreshold: Double = 0.62
     @Published var speakerHasProfile: Bool = false
+    @Published var speakerModel: String = "eres2netv2"
     @Published var speakerStatusText: String = ""
     /// Bumped when the user switches the UI language so SwiftUI re-renders localized text.
     @Published var languageRevision: Int = 0
@@ -305,6 +306,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         speakerEnabled = cfg.speakerEnabled
         speakerThreshold = cfg.speakerThreshold
         speakerHasProfile = cfg.speakerHasProfile
+        speakerModel = cfg.speakerModel
         session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
     }
 
@@ -482,7 +484,8 @@ final class MiniSkydiveViewModel: ObservableObject {
                 asrToken: effectiveASRTok,
                 clearASRToken: clearASRToken,
                 speakerEnabled: speakerEnabled,
-                speakerThreshold: speakerThreshold
+                speakerThreshold: speakerThreshold,
+                speakerModel: speakerModel
             )
             self.isSavingConfig = false
             switch result {
@@ -499,6 +502,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.speakerEnabled = updated.speakerEnabled
                 self.speakerThreshold = updated.speakerThreshold
                 self.speakerHasProfile = updated.speakerHasProfile
+                self.speakerModel = updated.speakerModel
                 self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")

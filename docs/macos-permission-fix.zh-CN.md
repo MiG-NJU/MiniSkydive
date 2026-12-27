@@ -114,7 +114,16 @@ codesign -d --requirements - app/build/MiniSkydive.app
    python -m skydive_agent verify-speaker --wav 待测片段.wav
    ```
 
-工作原理：VAD 检测到有人说话后，先过 **CAM++ 声纹模型**（`models/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`，约 27MB，本地 CPU 运行）与已录入声纹比对；比对不通过直接丢弃，不转文字、不触发任务，也不触发“说到一半提前执行”。
+工作原理：VAD 检测到有人说话后，先过 **声纹模型**（本地 CPU 运行）与已录入声纹比对；比对不通过直接丢弃，不转文字、不触发任务，也不触发“说到一半提前执行”。
+
+**可选模型**（设置 → 通用 → 只听我的声音 → 模型）：
+
+| 选项 | 文件 | 大小 | 说明 |
+|---|---|---|---|
+| **ERes2NetV2（默认）** | `3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx` | ~71MB | 短语音更强：VoxCeleb1-O EER 0.98% @3s、1.48% @2s（[arXiv:2406.02167](https://arxiv.org/abs/2406.02167)） |
+| CAM++ | `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | ~28MB | 更轻量，中文集 EER 6.78% |
+
+切换模型后需要**重新录制声纹**（不同模型算出的声纹不通用，程序会自动识别并要求重新录入）。命令行切换：`enroll-speaker --model eres2netv2|campplus`。
 
 两个开关：
 

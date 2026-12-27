@@ -158,7 +158,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 speakerEnabled: (spk["enabled"] as? Bool) ?? false,
                 speakerProfile: (spk["profile"] as? String) ?? "me",
                 speakerThreshold: (spk["threshold"] as? Double) ?? 0.62,
-                speakerHasProfile: spkStatus?.hasProfile ?? false
+                speakerHasProfile: spkStatus?.hasProfile ?? false,
+                speakerModel: (spk["model"] as? String) ?? "eres2netv2"
             )
         } catch {
             return nil
@@ -179,7 +180,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         asrToken: String?,
         clearASRToken: Bool,
         speakerEnabled: Bool? = nil,
-        speakerThreshold: Double? = nil
+        speakerThreshold: Double? = nil,
+        speakerModel: String? = nil
     ) async -> Result<BackendRuntimeConfig, Error> {
         let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/config")
         var payload: [String: Any] = [
@@ -206,10 +208,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
         payload["asr"] = asrPayload
 
-        if speakerEnabled != nil || speakerThreshold != nil {
+        if speakerEnabled != nil || speakerThreshold != nil || speakerModel != nil {
             var speakerPayload: [String: Any] = [:]
             if let spkEnabled = speakerEnabled { speakerPayload["enabled"] = spkEnabled }
             if let spkThreshold = speakerThreshold { speakerPayload["threshold"] = spkThreshold }
+            if let spkModel = speakerModel { speakerPayload["model"] = spkModel }
             payload["speaker"] = speakerPayload
         }
 

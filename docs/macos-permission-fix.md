@@ -101,6 +101,18 @@ codesign -d --requirements - app/build/MiniSkydive.app
 Result after the fix: `mismatch = 0`, no prompt process, and no "Screen Recording required" strip
 in the app.
 
+## Appendix: speaker model choice (speaker gate)
+
+Settings → General → Only My Voice → Model offers two local ONNX models:
+
+| Choice | File | Size | Notes |
+|---|---|---|---|
+| **ERes2NetV2 (default)** | `3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx` | ~71 MB | Better on short utterances: VoxCeleb1-O EER 0.98% @3s, 1.48% @2s ([arXiv:2406.02167](https://arxiv.org/abs/2406.02167)) |
+| CAM++ | `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | ~28 MB | Lighter; CN-Celeb EER 6.78% |
+
+Switching models requires re-enrolling your voice (voiceprints are model-specific; the app detects
+the mismatch and asks you to record again). CLI: `enroll-speaker --model eres2netv2|campplus`.
+
 ## References
 
 - Apple Developer Forums — ad-hoc signed apps lose Screen Recording permission after updates

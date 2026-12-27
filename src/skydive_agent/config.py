@@ -161,7 +161,9 @@ class SpeakerConfig:
     """
 
     enabled: bool = False
-    model: str = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+    # Model choice id: "eres2netv2" (default, best for short utterances) or
+    # "campplus". A literal .onnx filename or path is also accepted.
+    model: str = "eres2netv2"
     model_dir: str = ""
     profile: str = "me"
     profile_path: str = ""

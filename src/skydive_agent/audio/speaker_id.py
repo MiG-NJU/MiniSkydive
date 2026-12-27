@@ -28,14 +28,44 @@ import numpy as np
 
 from ..config import SpeakerConfig, _default_user_data_dir
 
-SPEAKER_MODEL_FILENAME = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-SPEAKER_MODEL_MIRRORS = (
-    "https://hf-mirror.com/csukuangfj/speaker-embedding-models/resolve/main/"
-    + SPEAKER_MODEL_FILENAME,
-    "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/"
-    + SPEAKER_MODEL_FILENAME,
+# Available speaker-verification models (3D-Speaker / sherpa-onnx, CPU ONNX).
+# `eres2netv2` is the default: the ERes2NetV2 paper targets *short* utterances
+# (VoxCeleb1-O EER 0.98% @ 3 s, 1.48% @ 2 s), which is the relevant case here —
+# the gate sees one short spoken command at a time.
+SPEAKER_MODEL_CHOICES: dict[str, str] = {
+    "eres2netv2": "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+    "campplus": "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+}
+DEFAULT_SPEAKER_MODEL = "eres2netv2"
+# Back-compat alias kept for callers / tests that still reference the filename.
+SPEAKER_MODEL_FILENAME = SPEAKER_MODEL_CHOICES["campplus"]
+_MODEL_MIRROR_BASES = (
+    "https://hf-mirror.com/csukuangfj/speaker-embedding-models/resolve/main/",
+    "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/",
 )
-_MODEL_SIZE_BYTES = 28_281_139
+
+
+def speaker_model_filename(choice: str = DEFAULT_SPEAKER_MODEL) -> str:
+    """Map a model choice id (or a literal filename / path) to an ONNX filename."""
+    c = (choice or "").strip()
+    if c in SPEAKER_MODEL_CHOICES:
+        return SPEAKER_MODEL_CHOICES[c]
+    if c.endswith(".onnx"):
+        return Path(c).name
+    return SPEAKER_MODEL_CHOICES[DEFAULT_SPEAKER_MODEL]
+
+
+def speaker_model_key(choice: str = DEFAULT_SPEAKER_MODEL) -> str:
+    """Normalise any accepted ``model`` value to one of SPEAKER_MODEL_CHOICES ids."""
+    fn = speaker_model_filename(choice)
+    for k, v in SPEAKER_MODEL_CHOICES.items():
+        if v == fn:
+            return k
+    return fn
+
+
+def _mirrors_for(filename: str) -> tuple[str, ...]:
+    return tuple(base + filename for base in _MODEL_MIRROR_BASES)
 
 
 def default_speaker_model_dir() -> Path:
@@ -46,42 +76,44 @@ def default_profile_path() -> Path:
     return _default_user_data_dir() / "speaker_profiles.json"
 
 
-def resolve_speaker_model(configured: str = "") -> Path:
-    """Locate the CAM++ ONNX model (explicit path -> bundled -> user data dir)."""
+def resolve_speaker_model(configured: str = "", choice: str = DEFAULT_SPEAKER_MODEL) -> Path:
+    """Locate a speaker ONNX model (explicit path -> bundled -> user data dir)."""
+    filename = speaker_model_filename(choice)
     candidates: list[Path] = []
     if configured:
         p = Path(configured).expanduser()
-        candidates.append(p if p.suffix == ".onnx" else p / SPEAKER_MODEL_FILENAME)
+        candidates.append(p if p.suffix == ".onnx" else p / filename)
     if env := os.environ.get("SKYDIVE_SPEAKER_MODEL"):
         candidates.append(Path(env).expanduser())
     try:
-        candidates.append(Path.cwd() / "models" / "speaker" / SPEAKER_MODEL_FILENAME)
+        candidates.append(Path.cwd() / "models" / "speaker" / filename)
     except OSError:
         pass
     here = Path(__file__).resolve()
     for parent in here.parents:
-        cand = parent / "models" / "speaker" / SPEAKER_MODEL_FILENAME
+        cand = parent / "models" / "speaker" / filename
         if cand not in candidates:
             candidates.append(cand)
-    candidates.append(default_speaker_model_dir() / SPEAKER_MODEL_FILENAME)
+    candidates.append(default_speaker_model_dir() / filename)
     for c in candidates:
         if c.is_file() and c.stat().st_size > 0:
             return c
-    return candidates[1] if len(candidates) > 1 else candidates[0]
+    return candidates[-1]
 
 
-def ensure_speaker_model(model_dir: Path | None = None) -> Path:
-    """Download the CAM++ model on first use if it is missing."""
+def ensure_speaker_model(model_dir: Path | None = None, choice: str = DEFAULT_SPEAKER_MODEL) -> Path:
+    """Download the selected speaker model on first use if it is missing."""
     model_dir = model_dir or default_speaker_model_dir()
     model_dir.mkdir(parents=True, exist_ok=True)
-    dst = model_dir / SPEAKER_MODEL_FILENAME
+    filename = speaker_model_filename(choice)
+    dst = model_dir / filename
     if dst.is_file() and dst.stat().st_size > 0:
         return dst
     last_err: Exception | None = None
-    for url in SPEAKER_MODEL_MIRRORS:
+    for url in _mirrors_for(filename):
         tmp = dst.with_suffix(".onnx.part")
         try:
-            print(f"[SPEAKER] Downloading CAM++ speaker model -> {dst} ...", flush=True)
+            print(f"[SPEAKER] Downloading {filename} -> {dst} ...", flush=True)
             req = urllib.request.Request(url, headers={"User-Agent": "MiniSkydive/0.2"})
             with urllib.request.urlopen(req, timeout=30) as resp, tmp.open("wb") as out:
                 while chunk := resp.read(256 * 1024):
@@ -94,8 +126,8 @@ def ensure_speaker_model(model_dir: Path | None = None) -> Path:
             tmp.unlink(missing_ok=True)
     if last_err is not None:
         raise RuntimeError(
-            f"Failed to download CAM++ speaker model: {last_err}. "
-            f"Place {SPEAKER_MODEL_FILENAME} (about 28 MB) into {model_dir} manually."
+            f"Failed to download speaker model {filename}: {last_err}. "
+            f"Place it into {model_dir} manually."
         ) from last_err
     return dst
 
@@ -117,24 +149,63 @@ class SpeakerGate:
     """
 
     def __init__(self, cfg: SpeakerConfig):
-        self.cfg = cfg
+        self._cfg = cfg
         self._lock = threading.Lock()
         self._extractor = None
         self._manager = None
+        self._loaded_model = ""  # filename of the currently loaded ONNX model
         self._profile_embeddings: list[list[float]] = []
         self._centroid: np.ndarray | None = None
         self._dirty_profile = True
 
+    @property
+    def cfg(self) -> SpeakerConfig:
+        return self._cfg
+
+    @cfg.setter
+    def cfg(self, value: SpeakerConfig) -> None:
+        """Replace the config; switch models lazily when the choice changed."""
+        old_choice = speaker_model_filename(getattr(self._cfg, "model", None) or DEFAULT_SPEAKER_MODEL)
+        new_choice = speaker_model_filename(getattr(value, "model", None) or DEFAULT_SPEAKER_MODEL)
+        self._cfg = value
+        if old_choice != new_choice:
+            with self._lock:
+                self._extractor = None
+                self._manager = None
+                self._loaded_model = ""
+                self._profile_embeddings = []
+                self._centroid = None
+                self._dirty_profile = True
+
     # ------------------------------------------------------------------ model
     def _ensure_loaded(self) -> None:
-        if self._extractor is not None:
-            return
         import sherpa_onnx
 
-        model_path = resolve_speaker_model(self.cfg.model_dir)
+        choice = getattr(self.cfg, "model", None) or DEFAULT_SPEAKER_MODEL
+        filename = speaker_model_filename(choice)
+        if self._extractor is not None and self._loaded_model == filename:
+            return
+        if self._extractor is not None and self._loaded_model != filename:
+            # Model changed at runtime: drop the old extractor/manager; the
+            # profile is re-embedded from the raw audio? No - the stored
+            # embeddings belong to the old model and are incompatible, so the
+            # user must re-enroll. Mark the profile empty for this model.
+            print(
+                f"[SPEAKER] switching model {self._loaded_model} -> {filename}: "
+                "stored embeddings are model-specific, re-enrollment required",
+                flush=True,
+            )
+            self._extractor = None
+            self._manager = None
+            self._profile_embeddings = []
+            self._centroid = None
+            self._dirty_profile = True
+
+        model_path = resolve_speaker_model(self.cfg.model_dir, choice)
         if not model_path.is_file() or model_path.stat().st_size == 0:
             model_path = ensure_speaker_model(
-                Path(self.cfg.model_dir).expanduser() if self.cfg.model_dir else None
+                Path(self.cfg.model_dir).expanduser() if self.cfg.model_dir else None,
+                choice,
             )
         t0 = time.perf_counter()
         opts = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
@@ -145,9 +216,10 @@ class SpeakerGate:
         )
         self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(opts)
         self._manager = sherpa_onnx.SpeakerEmbeddingManager(self._extractor.dim)
+        self._loaded_model = filename
         self._dirty_profile = True
         print(
-            f"[SPEAKER] Loaded CAM++ speaker model in {(time.perf_counter() - t0) * 1000:.0f}ms "
+            f"[SPEAKER] Loaded {filename} in {(time.perf_counter() - t0) * 1000:.0f}ms "
             f"(dim={self._extractor.dim}, {model_path})",
             flush=True,
         )
@@ -169,6 +241,18 @@ class SpeakerGate:
             return []
         entry = profiles.get(self.cfg.profile)
         if not isinstance(entry, dict):
+            return []
+        # Embeddings are model-specific (dimension/space differ). A profile
+        # enrolled with CAM++ is NOT valid for ERes2NetV2, so require the
+        # stored model id to match the configured one.
+        stored_model = str(entry.get("model") or "")
+        want_model = speaker_model_filename(getattr(self.cfg, "model", None) or DEFAULT_SPEAKER_MODEL)
+        if stored_model and stored_model != want_model:
+            print(
+                f"[SPEAKER] profile {self.cfg.profile!r} was enrolled with {stored_model}, "
+                f"current model is {want_model}: re-enrollment required",
+                flush=True,
+            )
             return []
         embs = entry.get("embeddings")
         if not isinstance(embs, list):
@@ -283,6 +367,9 @@ class SpeakerGate:
                 "embeddings": kept,
                 "updated_at": time.time(),
                 "sample_count": len(kept),
+                "model": speaker_model_filename(
+                    getattr(self.cfg, "model", None) or DEFAULT_SPEAKER_MODEL
+                ),
             }
             payload["profiles"] = profiles
             tmp = path.with_suffix(".json.part")

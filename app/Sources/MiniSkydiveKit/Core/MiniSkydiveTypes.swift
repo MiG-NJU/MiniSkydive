@@ -248,6 +248,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var speakerProfile: String
     public var speakerThreshold: Double
     public var speakerHasProfile: Bool
+    public var speakerModel: String
 
     public init(
         llmDialect: String = "deepseek",
@@ -264,7 +265,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         speakerEnabled: Bool = false,
         speakerProfile: String = "me",
         speakerThreshold: Double = 0.62,
-        speakerHasProfile: Bool = false
+        speakerHasProfile: Bool = false,
+        speakerModel: String = "eres2netv2"
     ) {
         self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
@@ -281,6 +283,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.speakerProfile = speakerProfile
         self.speakerThreshold = speakerThreshold
         self.speakerHasProfile = speakerHasProfile
+        self.speakerModel = speakerModel
     }
 }
 

@@ -157,6 +157,19 @@ struct SettingsWindowView: View {
                     }
                 }
                 HStack {
+                    Text(L10n.t("Model"))
+                        .font(.callout)
+                    Picker("", selection: $vm.speakerModel) {
+                        Text(L10n.t("ERes2NetV2 (best for short speech)")).tag("eres2netv2")
+                        Text(L10n.t("CAM++ (lightweight)")).tag("campplus")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+                Text(L10n.t("Switching the model requires re-enrolling your voice (voiceprints differ between models)."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
                     Text(L10n.t("Similarity threshold: %.2f", vm.speakerThreshold))
                         .font(.callout)
                     Slider(value: $vm.speakerThreshold, in: 0.45...0.85, step: 0.01)

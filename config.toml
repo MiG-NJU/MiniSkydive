@@ -63,7 +63,8 @@ language = ""
 # Disabled until you enroll: run `python -m skydive_agent enroll-speaker --wav me.wav`
 # or use Settings → Only My Voice → Record my voice.
 enabled = false
-model = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+# "eres2netv2" (default, best for short utterances) or "campplus" (lightweight)
+model = "eres2netv2"
 model_dir = ""
 profile = "me"
 profile_path = ""

@@ -220,6 +220,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "min_speech_ms": int(rt.cfg.speaker.min_speech_ms),
                     "unknown_policy": rt.cfg.speaker.unknown_policy,
                     "fallback_accept": bool(rt.cfg.speaker.fallback_accept),
+                    "model": rt.cfg.speaker.model,
+                    "models": _speaker_model_choices(),
                 },
             }
         )
@@ -327,6 +329,23 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.speaker.unknown_policy = speaker_in["unknown_policy"]
             if isinstance(speaker_in.get("fallback_accept"), bool):
                 r.cfg.speaker.fallback_accept = speaker_in["fallback_accept"]
+            if isinstance(speaker_in.get("model"), str) and speaker_in["model"].strip():
+                raw_model = speaker_in["model"].strip()
+                from ..audio.speaker_id import speaker_model_filename
+
+                # Accept a choice id ("eres2netv2"/"campplus") or a literal filename.
+                valid = set()
+                try:
+                    from ..audio.speaker_id import SPEAKER_MODEL_CHOICES
+
+                    valid = set(SPEAKER_MODEL_CHOICES) | set(SPEAKER_MODEL_CHOICES.values())
+                except Exception:
+                    pass
+                if not valid or raw_model in valid:
+                    r.cfg.speaker.model = speaker_model_filename(raw_model) if raw_model.endswith(".onnx") else raw_model
+                    gate_obj_m = getattr(app.state, "speaker_gate", None)
+                    if gate_obj_m is not None:
+                        gate_obj_m.reload()
         gate_obj = getattr(app.state, "speaker_gate", None)
         if gate_obj is not None:
             gate_obj.cfg = rt.cfg.speaker
@@ -341,6 +360,21 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
 
     # ------------------------------------------------------- enrolled speaker
+    def _speaker_model_choices() -> list[dict[str, str]]:
+        try:
+            from ..audio.speaker_id import SPEAKER_MODEL_CHOICES
+
+            labels = {
+                "eres2netv2": "ERes2NetV2 (short-utterance, 71 MB)",
+                "campplus": "CAM++ (light, 28 MB)",
+            }
+            return [
+                {"id": k, "filename": v, "label": labels.get(k, k)}
+                for k, v in SPEAKER_MODEL_CHOICES.items()
+            ]
+        except Exception:
+            return []
+
     def _speaker_gate() -> Any:
         from ..audio.speaker_id import SpeakerGate
 
@@ -365,6 +399,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "threshold": float(rt.cfg.speaker.threshold),
                 "has_profile": has_profile,
                 "min_speech_ms": int(rt.cfg.speaker.min_speech_ms),
+                "model": rt.cfg.speaker.model,
+                "models": _speaker_model_choices(),
             }
         )
 
