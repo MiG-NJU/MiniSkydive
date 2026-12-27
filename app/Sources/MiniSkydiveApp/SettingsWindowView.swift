@@ -173,6 +173,23 @@ struct SettingsWindowView: View {
                 Text(L10n.t("Records one 5-second clip of your voice with the current microphone and stores only a voiceprint (numbers), not the audio. Others' speech is dropped before transcription."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("Recommended reading (optional)"))
+                        .font(.caption.weight(.semibold))
+                    Text(L10n.t("Reading this aloud gives a fuller, more stable voiceprint. Any speech also works."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(L10n.t("Speaker enrollment script (zh)"))
+                        .font(.callout)
+                        .textSelection(.enabled)
+                    Text(L10n.t("Speaker enrollment script (en)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.10)))
                 if vm.speakerHasProfile {
                     Button(L10n.t("Clear voice profile"), role: .destructive) {
                         vm.clearSpeakerProfile()
