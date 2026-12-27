@@ -111,6 +111,9 @@ struct SettingsWindowView: View {
                         Button("Clear") { vm.applyConfig(clearLLMToken: true) }
                     }
                 }
+                if vm.llmDialect == "deepseek" {
+                    Toggle("Disable DeepSeek thinking", isOn: $vm.disableDeepSeekThinking)
+                }
             }
 
             Section("Speech Recognition") {

@@ -38,6 +38,7 @@
 "Custom API" = "自定义接口";
 "Cut" = "剪切";
 "Detected ADB devices: %@" = "检测到的 ADB 设备：%@";
+"Disable DeepSeek thinking" = "关闭 DeepSeek 深度思考";
 "Dismiss" = "关闭提示";
 "Draw on Screen (⌥D)" = "屏幕标注（⌥D）";
 "Edit" = "编辑";

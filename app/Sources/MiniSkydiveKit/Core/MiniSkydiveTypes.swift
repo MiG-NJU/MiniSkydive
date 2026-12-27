@@ -274,6 +274,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var llmDialect: String
     public var llmBaseURL: String
     public var llmModel: String
+    public var disableDeepSeekThinking: Bool
     public var llmHasToken: Bool
     public var virtualCursor: Bool
     public var displayTarget: String
@@ -296,6 +297,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         llmDialect: String = "deepseek",
         llmBaseURL: String = "",
         llmModel: String = "",
+        disableDeepSeekThinking: Bool = false,
         llmHasToken: Bool = false,
         virtualCursor: Bool = true,
         displayTarget: String = "auto",
@@ -317,6 +319,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
+        self.disableDeepSeekThinking = disableDeepSeekThinking
         self.llmHasToken = llmHasToken
         self.virtualCursor = virtualCursor
         self.displayTarget = displayTarget

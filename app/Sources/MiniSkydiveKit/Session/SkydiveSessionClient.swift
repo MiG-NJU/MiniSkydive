@@ -153,6 +153,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmDialect: (llm["dialect"] as? String) ?? "deepseek",
                 llmBaseURL: (llm["base_url"] as? String) ?? (obj["url"] as? String) ?? "",
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
+                disableDeepSeekThinking: (llm["disable_deepseek_thinking"] as? Bool) ?? false,
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
                 displayTarget: (cap["display_target"] as? String) ?? (obj["display_target"] as? String) ?? "auto",
@@ -181,6 +182,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         llmDialect: String = "deepseek",
         llmBaseURL: String,
         llmModel: String,
+        disableDeepSeekThinking: Bool = false,
         llmToken: String?,
         clearLLMToken: Bool,
         virtualCursor: Bool = true,
@@ -205,6 +207,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "dialect": llmDialect.trimmingCharacters(in: .whitespacesAndNewlines),
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            "disable_deepseek_thinking": disableDeepSeekThinking,
             "virtual_cursor": virtualCursor,
             "display_target": displayTarget,
         ]
@@ -256,10 +259,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             if let fetched = await fetchRuntimeConfig(wsURL: wsURL) {
                 return .success(fetched)
             }
-            return .success(BackendRuntimeConfig(
+            let applied = BackendRuntimeConfig(
                 llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
+                disableDeepSeekThinking: disableDeepSeekThinking,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
                 virtualCursor: virtualCursor,
                 displayTarget: displayTarget,
@@ -275,7 +279,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 ttsVoice: ttsVoice,
                 ttsRate: ttsRate,
                 ttsHasToken: !clearTTSToken && !(ttsToken ?? "").isEmpty
-            ))
+            )
+            return .success(applied)
         } catch {
             return .failure(error)
         }

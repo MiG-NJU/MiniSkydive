@@ -218,6 +218,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
+                    "disable_deepseek_thinking": rt.cfg.llm.disable_deepseek_thinking,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 },
@@ -249,6 +250,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     async def update_config(req: Request) -> JSONResponse:
         body = await req.json()
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}
+        disable_thinking = llm_in.get("disable_deepseek_thinking", body.get("disable_deepseek_thinking"))
         asr_in = dict(body.get("asr")) if isinstance(body.get("asr"), dict) else {}
         # Support flat shorthand keys (`url`/`base_url`, `model`, `llm_api_key`/`token`/`api_key`, `asr_url`, `asr_model`, `asr_api_key`/`asr_token`)
         for src_k, dst_k in (
@@ -350,6 +352,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
             if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
                 r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
+            if isinstance(disable_thinking, bool):
+                r.cfg.llm.disable_deepseek_thinking = disable_thinking
             if isinstance(llm_in.get("api_key"), str):
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
