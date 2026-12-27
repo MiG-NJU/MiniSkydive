@@ -1111,6 +1111,59 @@ class RichWindowsUIMixin:
 
         threading.Thread(target=post, daemon=True).start()
 
+    def _verify_volcengine_asr(self, quick=False):
+        if getattr(self, "_verifying_asr", False) or not self._form:
+            return
+        f = self._form
+        f["asr_mode"].set("volcengine")
+        self._verifying_asr = True
+        self._asr_verify_ok = False
+        self._asr_verify_msg = self._t("verifying_asr")
+        self._refresh_form()
+
+        payload = {
+            "mode": "volcengine",
+            "endpoint": self._clean_ascii_fn(f["asr_endpoint"].get()),
+            "model": self._clean_ascii_fn(f["asr_model"].get()),
+        }
+        raw_key = self._clean_ascii_fn(f["asr_api_key"].get())
+        if raw_key:
+            payload["api_key"] = raw_key
+
+        def verify():
+            ok = False
+            msg = self._t("asr_verify_failed")
+            try:
+                req = urllib.request.Request(
+                    self._http_base() + "/v1/asr/verify",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with self._opener_ref.open(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8") or "{}")
+                ok = bool(data.get("ok"))
+                if ok:
+                    lat = data.get("latency_ms")
+                    msg = f"{self._t('asr_verified')} ({int(round(lat))}ms)" if isinstance(lat, (int, float)) else self._t("asr_verified")
+                else:
+                    msg = str(data.get("error") or msg)
+            except (OSError, ValueError) as exc:
+                msg = str(exc)[:120] or msg
+
+            def done():
+                if self._form is f:
+                    self._verifying_asr = False
+                    self._asr_verify_ok = ok
+                    self._asr_verify_msg = msg
+                    if ok:
+                        self._save_form(quick)
+                    else:
+                        self._refresh_form()
+
+            self.ui_queue.put(("ui_callback", done))
+
+        threading.Thread(target=verify, daemon=True).start()
+
     def _save_form(self, quick=False):
         if self._saving:
             return
@@ -1280,16 +1333,27 @@ class RichWindowsUIMixin:
         field(group, "lbl_model", "model", t("ph_model"))
         field(group, "lbl_llm_key", "token", t("lbl_key_placeholder"))
 
-        def select_asr(value):
+        def select_asr_service(value):
+            if value == "local":
+                f["asr_mode"].set("local")
+            elif f["asr_mode"].get() == "local":
+                f["asr_mode"].set("volcengine")
+            self._notice = ""
+            self._asr_verify_msg = ""
+            self._refresh_form()
+
+        def select_asr_provider(value):
             f["asr_mode"].set(value)
             self._notice = ""
+            self._asr_verify_msg = ""
             self._refresh_form()
 
         asr = parent if quick else self._group(parent, "grp_asr")
+        cur_asr_mode = f["asr_mode"].get()
         row = self._row(asr, "lbl_asr_short" if quick else "lbl_asr_engine", 41)
-        self._segmented(row, [("local", t("asr_local")), ("http", t("asr_remote"))],
-                        f["asr_mode"].get(), select_asr)
-        if f["asr_mode"].get() == "local":
+        self._segmented(row, [("local", t("asr_local")), ("remote", t("asr_remote"))],
+                        "local" if cur_asr_mode == "local" else "remote", select_asr_service)
+        if cur_asr_mode == "local":
             if not quick:
                 def select_asr_profile(val):
                     f["asr_profile"].set(val)
@@ -1305,9 +1369,35 @@ class RichWindowsUIMixin:
                 )
             self._label(asr, t("desc_asr_local"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
         else:
-            field(asr, "lbl_asr_endpoint", "asr_endpoint", "https://…")
-            field(asr, "lbl_asr_model", "asr_model")
-            field(asr, "lbl_asr_key", "asr_api_key", t("lbl_key_placeholder"))
+            prow = self._row(asr, "lbl_asr_provider", 41)
+            self._segmented(prow, [("volcengine", t("asr_volcengine")), ("http", t("asr_custom_http"))],
+                            "http" if cur_asr_mode == "http" else "volcengine", select_asr_provider)
+            if cur_asr_mode == "volcengine":
+                field(asr, "lbl_volc_key", "asr_api_key", t("lbl_key_placeholder"))
+                has_key = bool(self._has_secret.get("asr_api_key")) or bool(f["asr_api_key"].get().strip())
+                if not has_key:
+                    crow = self._row(asr, height=34)
+                    self._button(
+                        crow,
+                        t("btn_volc_console"),
+                        lambda: webbrowser.open("https://console.volcengine.com/speech"),
+                        kind="link",
+                    ).pack(side="left")
+                vrow = self._row(asr, height=38)
+                self._button(
+                    vrow,
+                    t("verifying_asr" if getattr(self, "_verifying_asr", False) else "btn_verify_activate"),
+                    lambda: self._verify_volcengine_asr(quick),
+                    kind="primary",
+                ).pack(side="left")
+                vmsg = getattr(self, "_asr_verify_msg", "")
+                if vmsg:
+                    vcol = "emerald" if getattr(self, "_asr_verify_ok", False) else "amber"
+                    self._label(vrow, vmsg, 11, color=vcol, wraplength=sp(240), justify="left").pack(side="left", padx=(sp(10), 0))
+            else:
+                field(asr, "lbl_asr_endpoint", "asr_endpoint", "https://…")
+                field(asr, "lbl_asr_model", "asr_model")
+                field(asr, "lbl_asr_key", "asr_api_key", t("lbl_key_placeholder"))
         if quick:
             return
         row = self._row(self._group(parent, "grp_capture"), height=42)

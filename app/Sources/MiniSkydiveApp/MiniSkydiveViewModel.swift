@@ -78,13 +78,17 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var llmTokenInput: String = ""
     @Published var hasSavedLLMToken: Bool = false
 
-    @Published var asrMode: String = "local" // "local" | "http"
+    @Published var asrMode: String = "local" // "local" | "volcengine" | "http"
     @Published var asrLocalProfile: String = "sensevoice-small"
     @Published var asrLocalProfiles: [LocalASRProfileInfo] = []
     @Published var asrEndpoint: String = ""
     @Published var asrModel: String = ""
     @Published var asrTokenInput: String = ""
     @Published var hasSavedASRToken: Bool = false
+    @Published var isVerifyingASR: Bool = false
+    @Published var asrVerifyStatus: String? = nil
+    @Published var asrVerifyOK: Bool = false
+    static let volcengineConsoleURL = URL(string: "https://console.volcengine.com/speech")!
 
     // Voice output (TTS) + Multi-monitor display target
     @Published var ttsEnabled: Bool = false
@@ -497,6 +501,43 @@ final class MiniSkydiveViewModel: ObservableObject {
     func openPhoneConsole() {
         let url = backendHTTPBase.appendingPathComponent("console")
         NSWorkspace.shared.open(url)
+    }
+
+    func openVolcengineConsole() {
+        NSWorkspace.shared.open(Self.volcengineConsoleURL)
+    }
+
+    func verifyAndActivateVolcengineASR() {
+        let cleanedKey = Self.sanitizeASCIIIdentifier(asrTokenInput)
+        let cleanedEndpoint = Self.sanitizeASCIIIdentifier(asrEndpoint)
+        let cleanedModel = Self.sanitizeASCIIIdentifier(asrModel)
+        asrMode = "volcengine"
+        isVerifyingASR = true
+        asrVerifyStatus = nil
+        asrVerifyOK = false
+
+        Task {
+            let res = await SkydiveSessionClient.verifyASR(
+                wsURL: parsedWSURL,
+                mode: "volcengine",
+                endpoint: cleanedEndpoint,
+                model: cleanedModel,
+                token: cleanedKey.isEmpty ? nil : cleanedKey
+            )
+            self.isVerifyingASR = false
+            if res.ok {
+                self.asrVerifyOK = true
+                if let ms = res.latencyMs {
+                    self.asrVerifyStatus = "Verified & activated (\(Int(ms.rounded()))ms)"
+                } else {
+                    self.asrVerifyStatus = "Verified & activated"
+                }
+                self.applyConfig()
+            } else {
+                self.asrVerifyOK = false
+                self.asrVerifyStatus = res.error ?? "Handshake verification failed"
+            }
+        }
     }
 
     private static func sanitizeASCIIIdentifier(_ raw: String) -> String {

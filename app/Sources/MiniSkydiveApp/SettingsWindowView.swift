@@ -28,6 +28,7 @@ struct SettingsWindowView: View {
     @State private var shortcutError: String?
     @State private var showingPresets = false
     @State private var presetQuery = ""
+    @State private var showVolcAdvanced: Bool = false
 
     var body: some View {
         NavigationSplitView {
@@ -114,9 +115,19 @@ struct SettingsWindowView: View {
             }
 
             Section("Speech Recognition") {
-                Picker("Engine", selection: $vm.asrMode) {
+                Picker("Service", selection: Binding<String>(
+                    get: { vm.asrMode == "local" ? "local" : "remote" },
+                    set: { next in
+                        vm.asrVerifyStatus = nil
+                        if next == "local" {
+                            vm.asrMode = "local"
+                        } else if vm.asrMode == "local" {
+                            vm.asrMode = "volcengine"
+                        }
+                    }
+                )) {
                     Text("Local (On-Device)").tag("local")
-                    Text("Custom / Self-Hosted API").tag("http")
+                    Text("Remote").tag("remote")
                 }
                 .pickerStyle(.segmented)
 
@@ -140,18 +151,82 @@ struct SettingsWindowView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    TextField("ASR Endpoint", text: $vm.asrEndpoint, prompt: Text("https://api.example.com/v1/audio/transcriptions"))
-                        .font(.system(.body, design: .monospaced))
-                    TextField("ASR Model", text: $vm.asrModel, prompt: Text("Model ID"))
-                        .font(.system(.body, design: .monospaced))
-                    HStack {
-                        SecureField(
-                            vm.hasSavedASRToken ? String(localized: "Saved (enter to replace)") : String(localized: "API Key (optional)"),
-                            text: $vm.asrTokenInput
-                        )
-                        .font(.system(.body, design: .monospaced))
-                        if vm.hasSavedASRToken {
-                            Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                    Picker("Provider", selection: Binding<String>(
+                        get: { vm.asrMode == "http" ? "http" : "volcengine" },
+                        set: { next in
+                            vm.asrVerifyStatus = nil
+                            vm.asrMode = next
+                        }
+                    )) {
+                        Text("Volcengine (Doubao)").tag("volcengine")
+                        Text("Custom / Self-Hosted API").tag("http")
+                    }
+                    .pickerStyle(.segmented)
+
+                    if vm.asrMode == "volcengine" {
+                        HStack {
+                            SecureField(
+                                vm.hasSavedASRToken ? String(localized: "Saved (enter to replace)") : String(localized: "Doubao Speech API Key"),
+                                text: $vm.asrTokenInput
+                            )
+                            .font(.system(.body, design: .monospaced))
+                            if vm.hasSavedASRToken {
+                                Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                            }
+                        }
+
+                        if !vm.hasSavedASRToken && vm.asrTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            HStack {
+                                Text("No API key yet?")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    vm.openVolcengineConsole()
+                                } label: {
+                                    Label("Doubao Speech Console", systemImage: "arrow.up.right.square")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.link)
+                            }
+                        }
+
+                        HStack {
+                            Button(vm.isVerifyingASR ? "Verifying…" : "Verify & Activate") {
+                                vm.verifyAndActivateVolcengineASR()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(vm.isVerifyingASR)
+                            if let status = vm.asrVerifyStatus {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(vm.asrVerifyOK ? .green : .red)
+                                    .lineLimit(2)
+                            }
+                        }
+
+                        DisclosureGroup("Advanced (Endpoint & Resource ID)", isExpanded: $showVolcAdvanced) {
+                            TextField("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async", text: $vm.asrEndpoint)
+                                .font(.system(.body, design: .monospaced))
+                            TextField("volc.seedasr.sauc.duration", text: $vm.asrModel)
+                                .font(.system(.body, design: .monospaced))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else {
+                        TextField("ASR Endpoint", text: $vm.asrEndpoint, prompt: Text("https://api.example.com/v1/audio/transcriptions"))
+                            .font(.system(.body, design: .monospaced))
+                        TextField("ASR Model", text: $vm.asrModel, prompt: Text("Model ID"))
+                            .font(.system(.body, design: .monospaced))
+                        HStack {
+                            SecureField(
+                                vm.hasSavedASRToken ? String(localized: "Saved (enter to replace)") : String(localized: "API Key (optional)"),
+                                text: $vm.asrTokenInput
+                            )
+                            .font(.system(.body, design: .monospaced))
+                            if vm.hasSavedASRToken {
+                                Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                            }
                         }
                     }
                 }

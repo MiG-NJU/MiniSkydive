@@ -1147,12 +1147,63 @@ class MiniSkydiveLinuxClient:
         asr_col_k.pack(side="left", fill="x", expand=True, padx=(sp(6), 0))
         asr_mod_e = add_field(asr_col_m, "ASR Model ID", str(asr_sec.get("model") or saved_fallback.get("asr_model") or ""))
         has_asr_key = bool(cfg_data.get("asr_has_token") or asr_sec.get("has_api_key"))
-        asr_key_e = add_field(asr_col_k, "ASR API Key (Saved)" if has_asr_key else "ASR API Key (optional)", "", secret=True)
+        asr_key_e = add_field(asr_col_k, "ASR / Doubao API Key (Saved)" if has_asr_key else "ASR / Doubao API Key", "", secret=True)
+
+        volc_action_row = tk.Frame(remote_asr_frame, bg="#121B2E", bd=0, highlightthickness=0)
+        volc_verify_btn = tk.Button(volc_action_row, text="Verify & Activate", bg="#0284C7", fg="#FFFFFF", relief="flat", padx=sp(8), pady=sp(3))
+        volc_console_btn = tk.Button(
+            volc_action_row,
+            text="Get API Key (Doubao Console) ↗",
+            command=lambda: webbrowser.open("https://console.volcengine.com/speech"),
+            bg="#1E293B",
+            fg="#38BDF8",
+            relief="flat",
+            padx=sp(8),
+            pady=sp(3),
+        )
+
+        def _refresh_volc_controls(*_args: Any) -> None:
+            if asr_mode_var.get() == "volcengine":
+                volc_action_row.pack(fill="x", pady=(sp(4), 0))
+                volc_verify_btn.pack(side="left")
+                if not has_asr_key and not _clean_ascii_field(asr_key_e.get()):
+                    volc_console_btn.pack(side="left", padx=(sp(8), 0))
+                elif callable(getattr(volc_console_btn, "pack_forget", None)):
+                    volc_console_btn.pack_forget()
+            else:
+                if callable(getattr(volc_action_row, "pack_forget", None)):
+                    volc_action_row.pack_forget()
+
+        def _verify_volc_linux() -> None:
+            key_val = _clean_ascii_field(asr_key_e.get())
+            v_payload: dict[str, Any] = {"mode": "volcengine"}
+            if key_val:
+                v_payload["api_key"] = key_val
+            try:
+                req = urllib.request.Request(
+                    f"{http_base}/v1/asr/verify",
+                    data=json.dumps(v_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with _LOCAL_HTTP_OPENER.open(req, timeout=10) as resp:
+                    res = json.loads(resp.read().decode("utf-8") or "{}")
+                if res.get("ok"):
+                    status_notice_lbl.configure(text="✓ Volcengine ASR verified & activated.", fg="#34D399")
+                    save_all()
+                else:
+                    status_notice_lbl.configure(text=f"⚠ {res.get('error') or 'Handshake failed'}", fg="#FCA5A5")
+            except Exception as exc:
+                status_notice_lbl.configure(text=f"⚠ Verify failed: {exc}", fg="#FCA5A5")
+
+        volc_verify_btn.configure(command=_verify_volc_linux)
+        if callable(getattr(asr_key_e, "bind", None)):
+            asr_key_e.bind("<KeyRelease>", _refresh_volc_controls)
 
         def _sync_asr_panel(*, resize: bool = True) -> None:
-            if asr_mode_var.get() == "http":
+            if asr_mode_var.get() in ("http", "volcengine"):
                 local_asr_frame.pack_forget()
                 remote_asr_frame.pack(fill="x")
+                _refresh_volc_controls()
             else:
                 remote_asr_frame.pack_forget()
                 local_asr_frame.pack(fill="x")
@@ -1160,6 +1211,7 @@ class MiniSkydiveLinuxClient:
                 _fit_dialog_geometry()
 
         make_pill_radio(asr_top_row, "Local On-Device", asr_mode_var, "local", _sync_asr_panel)
+        make_pill_radio(asr_top_row, "Volcengine (Doubao)", asr_mode_var, "volcengine", _sync_asr_panel)
         make_pill_radio(asr_top_row, "Custom / Remote API", asr_mode_var, "http", _sync_asr_panel)
         _sync_asr_panel(resize=False)
 

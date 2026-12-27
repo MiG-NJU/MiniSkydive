@@ -316,6 +316,55 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         return await fetchLocalASRProfiles(wsURL: wsURL)
     }
 
+    public struct ASRVerifyResult: Sendable {
+        public let ok: Bool
+        public let latencyMs: Double?
+        public let error: String?
+
+        public init(ok: Bool, latencyMs: Double? = nil, error: String? = nil) {
+            self.ok = ok
+            self.latencyMs = latencyMs
+            self.error = error
+        }
+    }
+
+    public static func verifyASR(
+        wsURL: URL,
+        mode: String,
+        endpoint: String,
+        model: String,
+        token: String?
+    ) async -> ASRVerifyResult {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/asr/verify")
+        var payload: [String: Any] = [
+            "mode": mode,
+            "endpoint": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            payload["api_key"] = tok
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 10.0
+        do {
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP error"
+                return ASRVerifyResult(ok: false, error: msg)
+            }
+            let ok = (obj["ok"] as? Bool) ?? false
+            let latency = obj["latency_ms"] as? Double
+            let err = obj["error"] as? String
+            return ASRVerifyResult(ok: ok, latencyMs: latency, error: err)
+        } catch {
+            return ASRVerifyResult(ok: false, error: error.localizedDescription)
+        }
+    }
+
     // MARK: - Internal Socket Management
 
     private func openSocket() {
