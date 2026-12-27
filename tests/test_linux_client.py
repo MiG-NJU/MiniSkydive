@@ -382,28 +382,29 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                 )
             elif "clientContent" in ev:
                 client_turns["n"] += 1
-                if client_turns["n"] == 1:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": "click 250 500 left\n"}]},
-                                    "turnComplete": True,
-                                }
+                await ws.send(
+                    json.dumps(
+                        {
+                            "toolCall": {
+                                "functionCalls": [
+                                    {"id": "call-1", "name": "desktop_action", "args": {"command": "click 250 500 left"}},
+                                    {"id": "call-1", "name": "desktop_action", "args": {"command": "click 250 500 left"}},
+                                ]
                             }
-                        )
+                        }
                     )
-                else:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": 'say "Gemini Live 多步执行成功"\ndone "ok"\n'}]},
-                                    "turnComplete": True,
-                                }
+                )
+            elif "toolResponse" in ev:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "outputTranscription": {"text": "Gemini Live 多步执行成功"},
+                                "turnComplete": True,
                             }
-                        )
+                        }
                     )
+                )
 
     def _run_gem_server() -> None:
         async def _serve() -> None:
@@ -470,11 +471,17 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                         break
 
                 # 250/1000 of 800 -> 200, 500/1000 of 500 -> 250 (`X` horizontal first, `Y` vertical second!)
-                assert cmds_seen == ["click 200 250", 'done "ok"']
+                assert cmds_seen == ["click 200 250"]
                 assert gem_said is True
 
-                # Verify setup, 16kHz resampled PCM audio, and JPEG video chunks reached Gemini Live server
-                assert any("setup" in m and m["setup"]["model"] == "models/gemini-4-live" for m in gem_received)
+                # Verify AUDIO setup, toolResponse with fresh JPEG, 16kHz PCM audio, and JPEG video chunks reached Gemini Live server
+                setups = [m["setup"] for m in gem_received if "setup" in m]
+                assert setups and setups[0]["model"] == "models/gemini-4-live"
+                assert setups[0]["generationConfig"]["responseModalities"] == ["AUDIO"]
+                assert setups[0]["tools"][0]["functionDeclarations"][0]["name"] == "desktop_action"
+                tool_resps = [m["toolResponse"]["functionResponses"][0] for m in gem_received if "toolResponse" in m]
+                assert len(tool_resps) == 1 and tool_resps[0]["id"] == "call-1" and tool_resps[0]["response"]["ok"] is True
+                assert tool_resps[0]["parts"][0]["inlineData"]["mimeType"] == "image/jpeg"
                 audio_msgs = [m for m in gem_received if "realtimeInput" in m and "audio" in m["realtimeInput"]]
                 assert audio_msgs and audio_msgs[0]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
                 raw_16k = base64.b64decode(audio_msgs[0]["realtimeInput"]["audio"]["data"])
@@ -535,6 +542,17 @@ def test_gemini_live_auth_isolation_and_lifecycle(monkeypatch):
         assert any(k == "error" and "AIzaSecret" not in kw.get("message", "") for k, kw in emits)
 
     asyncio.run(_run_cooldown())
+
+
+def test_gemini_live_tool_validation_and_default_model():
+    from skydive_agent.llm.realtime_bridge import _gemini_model, _parse_gemini_tool
+
+    assert _gemini_model("gemini-2.0-flash-live-001") == "gemini-live-1"
+    assert _gemini_model("models/gemini-4-live") == "gemini-4-live"
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": 'type "a\\nb"'}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": 'open_app "cmd /c calc"'}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": "click 1001 500"}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": "click 500 500 left"}}) is not None
 
 
 # ---------------------------------------------------------------------------
