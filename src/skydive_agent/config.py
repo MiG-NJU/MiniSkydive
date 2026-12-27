@@ -162,6 +162,7 @@ class AgentConfig:
     adb_path: str = "adb"
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
+    keep_ink_until_cleared: bool = False  # Persist drawn overlay ink & labels across turns until manually cleared
     post_action_settle_ms: int = 250
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False

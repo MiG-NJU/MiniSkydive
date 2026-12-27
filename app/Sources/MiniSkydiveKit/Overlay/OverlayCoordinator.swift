@@ -16,6 +16,7 @@ public final class OverlayModel: ObservableObject {
     @Published public var inkTool: InkToolKind = .pen
     @Published public var inkColor: String = "coral"
     @Published public var routeRepliesToCaptions: Bool = false
+    @Published public var keepInkUntilCleared: Bool = false
     @Published public var hasActiveInk: Bool = false
 
     public init() {}
@@ -376,6 +377,15 @@ public final class OverlayController {
         return nil
     }
 
+    /// Resolve ink/label expiry TTL. When `keepUntilCleared` is true, returns `nil` so marks persist until manually cleared.
+    public static func resolvedTTLMs(requestedTTLMs: Int?, keepUntilCleared: Bool) -> Int? {
+        if keepUntilCleared {
+            return nil
+        }
+        let rawTTL = requestedTTLMs ?? 10_000
+        return rawTTL > 0 ? min(rawTTL, 20_000) : 10_000
+    }
+
     public func applyInk(_ instruction: InkDrawInstruction) {
         if canvasPanel == nil { install() }
         let shape = instruction.shape.lowercased()
@@ -395,9 +405,11 @@ public final class OverlayController {
         guard let scr = screen else { return }
         let displaySize = scr.frame.size
 
-        // Auto-fade drawn marks smoothly on their own (default 10s, capped at 20s so ink never sticks forever)
-        let rawTTL = instruction.ttlMs ?? 10_000
-        let effectiveTTL = rawTTL > 0 ? min(rawTTL, 20_000) : 10_000
+        // Auto-fade drawn marks smoothly on their own unless keepInkUntilCleared is enabled.
+        let effectiveTTL = Self.resolvedTTLMs(
+            requestedTTLMs: instruction.ttlMs,
+            keepUntilCleared: model.keepInkUntilCleared
+        )
         if shape == "label" {
             if let text = instruction.text, !text.isEmpty,
                let pt = Self.projectLabelPoint(instruction: instruction, displaySize: displaySize) {
@@ -409,7 +421,7 @@ public final class OverlayController {
                     target: nil,
                     color: InkPalette.color(instruction.color),
                     fontSize: fontSize,
-                    ttlMs: effectiveTTL > 0 ? effectiveTTL : nil
+                    ttlMs: effectiveTTL
                 )
                 model.hasActiveInk = true
                 syncToolbarVisibility()
@@ -433,7 +445,7 @@ public final class OverlayController {
             width: strokeWidth,
             marker: isMarker,
             duration: duration,
-            ttlMs: effectiveTTL > 0 ? effectiveTTL : nil
+            ttlMs: effectiveTTL
         )
         canvasPanel?.orderFrontRegardless()
         inkCanvas?.enqueue(stroke, flight: 0.08)
