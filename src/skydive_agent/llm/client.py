@@ -10,6 +10,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -196,8 +197,11 @@ class UnifiedDualModeLLM:
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": self.cfg.action_max_tokens,
-            "temperature": 0.1,
         }
+        if (self.cfg.dialect or "").strip().lower() == "openai" and self.cfg.action_reasoning_effort:
+            payload["reasoning_effort"] = self.cfg.action_reasoning_effort
+        else:
+            payload["temperature"] = 0.1
         if self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
@@ -210,10 +214,14 @@ class UnifiedDualModeLLM:
             "model": self.cfg.model,
             "messages": messages,
             "stream": False,
-            "temperature": 0.2,
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if (self.cfg.dialect or "").strip().lower() == "openai" and self.cfg.action_reasoning_effort:
+            if self.cfg.reflect_reasoning_effort:
+                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+        else:
+            payload["temperature"] = 0.2
         if self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
@@ -233,13 +241,16 @@ class UnifiedDualModeLLM:
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
-        for attempt in range(3):
+        retried_409 = False
+        transient_retries = 0
+        while True:
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
             yielded_any = False
             try:
                 async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
-                    if resp.status_code == 409 and attempt == 0:
+                    if resp.status_code == 409 and not retried_409:
+                        retried_409 = True
                         raw_err = await resp.aread()
                         try:
                             missing = set(json.loads(raw_err).get("missing_keys") or [])
@@ -248,9 +259,16 @@ class UnifiedDualModeLLM:
                         self._uploaded_img_keys.difference_update(missing)
                         force_keys = missing or set(self._uploaded_img_keys)
                         continue
-                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
-                        force_keys = None
-                        continue
+                    if resp.status_code in (429, 502, 503, 504):
+                        if self._activate_fallback(f"HTTP {resp.status_code}"):
+                            force_keys = None
+                            continue
+                        if transient_retries < 2:
+                            transient_retries += 1
+                            delay = 0.6 * transient_retries
+                            print(f"[LLM] Fast action HTTP {resp.status_code}; retrying in {delay:.1f}s (retry {transient_retries}/2)", flush=True)
+                            await asyncio.sleep(delay)
+                            continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
@@ -282,9 +300,16 @@ class UnifiedDualModeLLM:
                             yield content
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if not yielded_any and self._activate_fallback(type(exc).__name__):
-                    force_keys = None
-                    continue
+                if not yielded_any:
+                    if self._activate_fallback(type(exc).__name__):
+                        force_keys = None
+                        continue
+                    if transient_retries < 2:
+                        transient_retries += 1
+                        delay = 0.6 * transient_retries
+                        print(f"[LLM] Fast action {type(exc).__name__}; retrying in {delay:.1f}s (retry {transient_retries}/2)", flush=True)
+                        await asyncio.sleep(delay)
+                        continue
                 raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
@@ -292,7 +317,9 @@ class UnifiedDualModeLLM:
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
-        for attempt in range(3):
+        retried_409 = False
+        transient_retries = 0
+        while True:
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_low_reflect_payload(wire_msgs)
             try:
@@ -301,8 +328,15 @@ class UnifiedDualModeLLM:
                 if self._activate_fallback(type(exc).__name__):
                     force_keys = None
                     continue
+                if transient_retries < 2:
+                    transient_retries += 1
+                    delay = 0.6 * transient_retries
+                    print(f"[LLM] Reflection {type(exc).__name__}; retrying in {delay:.1f}s (retry {transient_retries}/2)", flush=True)
+                    await asyncio.sleep(delay)
+                    continue
                 raise
-            if resp.status_code == 409 and attempt == 0:
+            if resp.status_code == 409 and not retried_409:
+                retried_409 = True
                 try:
                     missing = set(resp.json().get("missing_keys") or [])
                 except Exception:
@@ -310,9 +344,16 @@ class UnifiedDualModeLLM:
                 self._uploaded_img_keys.difference_update(missing)
                 force_keys = missing or set(self._uploaded_img_keys)
                 continue
-            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
-                force_keys = None
-                continue
+            if resp.status_code in (429, 502, 503, 504):
+                if self._activate_fallback(f"HTTP {resp.status_code}"):
+                    force_keys = None
+                    continue
+                if transient_retries < 2:
+                    transient_retries += 1
+                    delay = 0.6 * transient_retries
+                    print(f"[LLM] Reflection HTTP {resp.status_code}; retrying in {delay:.1f}s (retry {transient_retries}/2)", flush=True)
+                    await asyncio.sleep(delay)
+                    continue
             if resp.status_code < 400:
                 self._uploaded_img_keys.update(newly_sent)
             break
