@@ -28,7 +28,7 @@ struct SettingsWindowView: View {
         NavigationSplitView {
             List(SectionTab.allCases, selection: $selectedTab) { tab in
                 Label {
-                    Text(tab.rawValue).font(.system(size: 13))
+                    Text(LocalizedStringKey(tab.rawValue)).font(.system(size: 13))
                 } icon: {
                     Image(systemName: tab.icon.0)
                         .font(.system(size: 10, weight: .semibold))
@@ -68,13 +68,13 @@ struct SettingsWindowView: View {
                     Text("Gemini Live").tag("gemini_live")
                 }
                 .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                TextField(vm.llmDialect == "deepseek" ? String(localized: "API Base URL") : String(localized: "Realtime WebSocket URL (optional)"), text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                TextField(vm.llmDialect == "deepseek" ? String(localized: "Vision Model") : String(localized: "Realtime Model ID"), text: $vm.llmModel)
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                        vm.hasSavedLLMToken ? String(localized: "Saved (enter to replace)") : String(localized: "API Key (sk-...)"),
                         text: $vm.llmTokenInput
                     )
                     .font(.system(.body, design: .monospaced))
@@ -102,7 +102,7 @@ struct SettingsWindowView: View {
                         .font(.system(.body, design: .monospaced))
                     HStack {
                         SecureField(
-                            vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key",
+                            vm.hasSavedASRToken ? String(localized: "Saved (enter to replace)") : String(localized: "API Key"),
                             text: $vm.asrTokenInput
                         )
                         .font(.system(.body, design: .monospaced))
@@ -116,11 +116,11 @@ struct SettingsWindowView: View {
             Section {
                 HStack {
                     if let banner = vm.configBanner {
-                        Text(banner)
-                            .foregroundStyle(banner.hasPrefix("Saved") ? .green : .red)
+                        Text(banner.message)
+                            .foregroundStyle(banner.succeeded ? .green : .red)
                     }
                     Spacer()
-                    Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                    Button(vm.isSavingConfig ? String(localized: "Applying…") : String(localized: "Save & Apply")) {
                         vm.applyConfig()
                     }
                     .buttonStyle(.borderedProminent)
@@ -136,7 +136,7 @@ struct SettingsWindowView: View {
                 TextField("Backend WebSocket URL", text: $vm.brainWSURL)
                     .font(.system(.body, design: .monospaced))
                 HStack {
-                    Text("Status: \(vm.connection.rawValue.capitalized)")
+                    Text("Status: \(String(localized: String.LocalizationValue(vm.connection.rawValue.capitalized)))")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Reconnect") { vm.bootAndConnect() }
@@ -226,7 +226,7 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func permissionRow(title: String, detail: String, granted: Bool, action: @escaping () -> Void) -> some View {
+    private func permissionRow(title: LocalizedStringKey, detail: LocalizedStringKey, granted: Bool, action: @escaping () -> Void) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline)
@@ -255,7 +255,7 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func shortcutRow(_ keys: String, _ desc: String) -> some View {
+    private func shortcutRow(_ keys: String, _ desc: LocalizedStringKey) -> some View {
         HStack {
             Text(keys)
                 .font(.system(.body, design: .monospaced).weight(.semibold))
