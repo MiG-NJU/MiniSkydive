@@ -44,6 +44,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private var sessionId: String = ""
     private var sessionStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var audioSeq: UInt32 = 0
+    private var systemAudioSeq: UInt32 = 0
     private var lastLevelReportTime: CFAbsoluteTime = 0
 
     public init(wsURL: URL = URL(string: MiniSkydiveConstants.defaultBrainWSURL)!) {
@@ -350,6 +351,17 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 "changed_rect": meta.changedRect,
                 "change_ratio": meta.changeRatio,
             ])
+        }
+
+        screenCapture.onSystemAudio = { [weak self] pcmData in
+            guard let self, !self.isStopped, !self.micCapture.isMuted else { return }
+            self.systemAudioSeq &+= 1
+            self.sendBinary(MediaPacketCodec.encode(
+                channel: .systemPCM24kMono,
+                timestamp: max(0, CFAbsoluteTimeGetCurrent() - self.sessionStartTime),
+                sequence: self.systemAudioSeq,
+                payload: pcmData
+            ))
         }
 
         micCapture.onPCMChunk = { [weak self] pcmData, level in

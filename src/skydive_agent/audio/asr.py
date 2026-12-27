@@ -173,6 +173,9 @@ class LocalSenseVoiceASR:
             stream = rec.create_stream()
             stream.accept_waveform(rate, samples)
             rec.decode_stream(stream)
+            # SenseVoice still emits text (often "The.") for pure music; its event tag tells music from speech.
+            if getattr(stream.result, "event", "") == "<|BGM|>":
+                return ""
             return str(stream.result.text or "").strip()
 
     async def prewarm(self) -> None:

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -150,6 +151,8 @@ public final class FrameDiffEstimator {
 /// Clean-room ScreenCaptureKit live screen stream producing JPEG frames and change metadata.
 public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     public var onFrame: ((Data, CapturedFrameMeta) -> Void)?
+    /// 24 kHz mono PCM16 of what this Mac is playing, so its own sound can be told apart from the user's voice.
+    public var onSystemAudio: ((Data) -> Void)?
     public var onError: ((String) -> Void)?
 
     public private(set) var latestFrameSize: CGSize = .zero
@@ -158,6 +161,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     public private(set) var permissionDenied: Bool = false
 
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
+    private let audioQueue = DispatchQueue(label: "ai.miniskydive.capture.audio", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let diffEstimator = FrameDiffEstimator()
 
@@ -256,11 +260,15 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: 8)
             cfg.queueDepth = 3
             cfg.showsCursor = true
+            cfg.capturesAudio = true
+            cfg.sampleRate = 24_000
+            cfg.channelCount = 1
 
             diffEstimator.reset()
             self.hasEmittedFirstFrame = false
             let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             try await scStream.startCapture()
             self.stream = scStream
             self.currentFilter = filter
@@ -368,6 +376,10 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            if let pcm = Self.pcm16(from: sampleBuffer) { onSystemAudio?(pcm) }
+            return
+        }
         guard type == .screen, sampleBuffer.isValid else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let statusRaw = attachments.first?[.status] as? Int,
@@ -412,6 +424,21 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             changeRatio: hasChange ? metrics.ratio : 0.0
         )
         onFrame?(jpegData, meta)
+    }
+
+    /// Convert a Float32 ScreenCaptureKit audio buffer (first channel) to PCM16.
+    static func pcm16(from sampleBuffer: CMSampleBuffer) -> Data? {
+        guard sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return nil }
+        return try? sampleBuffer.withAudioBufferList { list, _ -> Data? in
+            guard let raw = list.first?.mData else { return nil }
+            let stride = max(1, Int(list.first?.mNumberChannels ?? 1))
+            let samples = raw.assumingMemoryBound(to: Float32.self)
+            var out = [Int16](repeating: 0, count: sampleBuffer.numSamples)
+            for i in 0..<out.count {
+                out[i] = Int16(max(-1, min(1, samples[i * stride])) * 32767)
+            }
+            return out.withUnsafeBufferPointer { Data(buffer: $0) }
+        }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

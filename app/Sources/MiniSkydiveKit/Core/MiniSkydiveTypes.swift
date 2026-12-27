@@ -277,6 +277,7 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
 public enum MediaChannel: UInt8, Sendable {
     case jpegFrame = 1
     case pcm24kMono = 2
+    case systemPCM24kMono = 3
 }
 
 public enum MediaPacketCodec {
