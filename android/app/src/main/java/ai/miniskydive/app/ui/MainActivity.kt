@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var asrUrlField: EditText
     private lateinit var asrModelField: EditText
     private lateinit var asrKeyField: EditText
+    private lateinit var boostQuietSpeechCheck: CheckBox
     private lateinit var ttsEnabledCheck: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -192,6 +193,12 @@ class MainActivity : AppCompatActivity() {
         radioGroup.addView(asrLocalRadio)
         radioGroup.addView(asrRemoteRadio)
         asrCard.addView(radioGroup)
+        boostQuietSpeechCheck = CheckBox(this).apply {
+            text = "增强轻声输入（也会放大背景声）"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        }
+        asrCard.addView(boostQuietSpeechCheck)
 
         remoteAsrBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -254,6 +261,7 @@ class MainActivity : AppCompatActivity() {
             asrLocalRadio.isChecked = true
             remoteAsrBox.visibility = View.GONE
         }
+        boostQuietSpeechCheck.isChecked = s.boostQuietSpeech
         ttsEnabledCheck.isChecked = s.ttsEnabled
     }
 
@@ -265,6 +273,7 @@ class MainActivity : AppCompatActivity() {
         asrEndpoint = AppPreferences.sanitizeAsciiField(asrUrlField.text?.toString().orEmpty()),
         asrModel = AppPreferences.sanitizeAsciiField(asrModelField.text?.toString().orEmpty()),
         asrApiKey = AppPreferences.sanitizeAsciiField(asrKeyField.text?.toString().orEmpty()),
+        boostQuietSpeech = boostQuietSpeechCheck.isChecked,
         ttsEnabled = ttsEnabledCheck.isChecked,
     )
 

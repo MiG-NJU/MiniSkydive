@@ -14,6 +14,7 @@ data class AgentSettings(
     val ttsEnabled: Boolean = true,
     val earlyActionOnPartial: Boolean = true,
     val maxSteps: Int = 24,
+    val boostQuietSpeech: Boolean = false,
 )
 
 class AppPreferences(context: Context) {
@@ -31,6 +32,7 @@ class AppPreferences(context: Context) {
         ),
         asrModel = sanitizeAsciiField(prefs.getString("asr_model", "FunAudioLLM/SenseVoiceSmall") ?: "FunAudioLLM/SenseVoiceSmall"),
         asrApiKey = sanitizeAsciiField(prefs.getString("asr_api_key", "") ?: ""),
+        boostQuietSpeech = prefs.getBoolean("boost_quiet_speech", false),
         ttsEnabled = prefs.getBoolean("tts_enabled", true),
         earlyActionOnPartial = prefs.getBoolean("early_action_on_partial", true),
         maxSteps = prefs.getInt("max_steps", 24),
@@ -45,6 +47,7 @@ class AppPreferences(context: Context) {
             .putString("asr_endpoint", sanitizeAsciiField(s.asrEndpoint))
             .putString("asr_model", sanitizeAsciiField(s.asrModel))
             .putString("asr_api_key", sanitizeAsciiField(s.asrApiKey))
+            .putBoolean("boost_quiet_speech", s.boostQuietSpeech)
             .putBoolean("tts_enabled", s.ttsEnabled)
             .putBoolean("early_action_on_partial", s.earlyActionOnPartial)
             .putInt("max_steps", s.maxSteps.coerceIn(2, 48))
