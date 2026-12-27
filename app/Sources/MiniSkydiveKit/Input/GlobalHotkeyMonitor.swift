@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-/// Global Carbon shortcuts and physical Esc / double-Esc safety controls.
+/// Global Carbon shortcuts, optional modifier double taps and physical Esc safety controls.
 public final class GlobalHotkeyMonitor {
     public var onToggleVoiceMute: (() -> Void)?
     public var onToggleFloatingBar: (() -> Void)?
@@ -14,6 +14,8 @@ public final class GlobalHotkeyMonitor {
     private var keyMonitors: [Any] = []
     private var lastEscapeTime: TimeInterval = 0
     private var shortcuts: [GlobalHotkeyAction: GlobalShortcut] = [:]
+    private var hasDoubleTaps: Bool { shortcuts.values.contains { $0.doubleTap != nil } }
+    private var doubleTap = ModifierDoubleTap()
     private var isRecording = false
 
     private static let signature: OSType = 0x4D53_4B59 // 'MSKY'
@@ -29,7 +31,7 @@ public final class GlobalHotkeyMonitor {
         self.shortcuts = shortcuts
         installCarbonHandler()
         if eventHandlerRef != nil { _ = registerShortcuts(shortcuts) }
-        installEscapeMonitors()
+        installInputMonitors()
     }
 
     public func stop() {
@@ -42,11 +44,13 @@ public final class GlobalHotkeyMonitor {
             NSEvent.removeMonitor(mon)
         }
         keyMonitors.removeAll()
+        doubleTap = ModifierDoubleTap()
         isRecording = false
         lastEscapeTime = 0
     }
 
     public func beginRecording() {
+        doubleTap = ModifierDoubleTap()
         isRecording = true
         unregisterShortcuts()
     }
@@ -67,7 +71,14 @@ public final class GlobalHotkeyMonitor {
             _ = registerShortcuts(shortcuts)
             return false
         }
+        let wasListening = hasDoubleTaps
         shortcuts = updated
+        doubleTap = ModifierDoubleTap()
+        if wasListening != hasDoubleTaps {
+            keyMonitors.forEach(NSEvent.removeMonitor)
+            keyMonitors.removeAll()
+            installInputMonitors()
+        }
         return true
     }
 
@@ -100,14 +111,9 @@ public final class GlobalHotkeyMonitor {
                 guard err == noErr, hotKeyID.signature == GlobalHotkeyMonitor.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
-                DispatchQueue.main.async {
-                    guard !monitor.isRecording else { return }
-                    switch GlobalHotkeyAction(rawValue: hotKeyID.id) {
-                    case .toggleVoice: monitor.onToggleVoiceMute?()
-                    case .toggleBar: monitor.onToggleFloatingBar?()
-                    case .toggleDraw: monitor.onToggleDrawMode?()
-                    case .none: break
-                    }
+                monitor.doubleTap = ModifierDoubleTap()
+                if let action = GlobalHotkeyAction(rawValue: hotKeyID.id) {
+                    monitor.perform(action)
                 }
                 return noErr
             },
@@ -131,22 +137,36 @@ public final class GlobalHotkeyMonitor {
         }
     }
 
-    private func installEscapeMonitors() {
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] ev in
-            self?.handleKeyDown(ev)
-        }) {
-            keyMonitors.append(global)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] ev in
-            if let self, !self.isRecording { self.handleKeyDown(ev) }
-            return ev
-        }) {
-            keyMonitors.append(local)
+    private func perform(_ action: GlobalHotkeyAction) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isRecording else { return }
+            switch action {
+            case .toggleVoice: self.onToggleVoiceMute?()
+            case .toggleBar: self.onToggleFloatingBar?()
+            case .toggleDraw: self.onToggleDrawMode?()
+            }
         }
     }
 
-    private func handleKeyDown(_ event: NSEvent) {
-        guard event.keyCode == MiniSkydiveConstants.escapeKeyCode, !event.isARepeat else { return }
+    private func installInputMonitors() {
+        let events: NSEvent.EventTypeMask = hasDoubleTaps ? ModifierDoubleTap.events : .keyDown
+        let global = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
+            self?.handleInput(event)
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            if let self, !self.isRecording { self.handleInput(event) }
+            return event
+        }
+        keyMonitors = [global, local].compactMap { $0 }
+    }
+
+    private func handleInput(_ event: NSEvent) {
+        if !isRecording, let key = doubleTap.record(event),
+            let action = shortcuts.first(where: { $0.value.doubleTap == key })?.key
+        {
+            perform(action)
+        }
+        guard event.type == .keyDown, event.keyCode == MiniSkydiveConstants.escapeKeyCode, !event.isARepeat else { return }
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == MiniSkydiveConstants.syntheticEventTag {
             return
         }

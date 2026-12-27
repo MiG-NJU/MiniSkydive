@@ -19,6 +19,7 @@ public struct GlobalShortcut: Codable, Equatable {
     public let keyCode: UInt32
     public let modifiers: UInt32
     public let key: String
+    public var doubleTap: ModifierDoubleTap.Key?
 
     fileprivate init(keyCode: Int, modifiers: Int, key: String) {
         self.keyCode = UInt32(keyCode)
@@ -65,4 +66,63 @@ public struct GlobalShortcut: Codable, Equatable {
         kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16", kVK_F17: "F17",
         kVK_F18: "F18", kVK_F19: "F19", kVK_F20: "F20", kVK_ANSI_KeypadEnter: "Keypad Enter",
     ]
+}
+
+/// Recognize two short, isolated presses of the same physical modifier.
+public struct ModifierDoubleTap {
+    public enum Key: String, Codable {
+        case option = "Option"
+        case control = "Control"
+        case shift = "Shift"
+        case command = "Command"
+    }
+
+    public static let events: NSEvent.EventTypeMask = [
+        .flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+    ]
+    private var press: (code: UInt16, time: TimeInterval)?
+    private var lastTap: (code: UInt16, time: TimeInterval)?
+    private static let interval = 0.45
+
+    public init() {}
+
+    public mutating func record(_ event: NSEvent) -> Key? {
+        guard event.type == .flagsChanged,
+            event.cgEvent?.getIntegerValueField(.eventSourceUserData) != MiniSkydiveConstants.syntheticEventTag
+        else {
+            self = Self()
+            return nil
+        }
+        let code = event.keyCode
+        let key: Key
+        let flag: NSEvent.ModifierFlags
+        switch Int(code) {
+        case kVK_Option, kVK_RightOption: (key, flag) = (.option, .option)
+        case kVK_Control, kVK_RightControl: (key, flag) = (.control, .control)
+        case kVK_Shift, kVK_RightShift: (key, flag) = (.shift, .shift)
+        case kVK_Command, kVK_RightCommand: (key, flag) = (.command, .command)
+        default:
+            self = Self()
+            return nil
+        }
+
+        let flags = event.modifierFlags.intersection([.option, .control, .shift, .command, .function])
+        if flags == flag && press == nil {
+            press = (code, event.timestamp)
+            return nil
+        }
+        guard flags.isEmpty, let down = press, down.code == code,
+            (0...Self.interval).contains(event.timestamp - down.time)
+        else {
+            self = Self()
+            return nil
+        }
+        press = nil
+        if let lastTap, lastTap.code == code, (0...Self.interval).contains(event.timestamp - lastTap.time) {
+            self.lastTap = nil
+            return key
+        }
+        lastTap = (code, event.timestamp)
+        return nil
+    }
 }

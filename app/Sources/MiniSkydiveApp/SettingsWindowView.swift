@@ -368,6 +368,9 @@ struct SettingsWindowView: View {
                 editableShortcut(.toggleVoice, String(localized: "Pause or resume voice and screen watching"))
                 editableShortcut(.toggleBar, String(localized: "Show or hide the Floating Companion Bar"))
                 editableShortcut(.toggleDraw, String(localized: "Toggle screen drawing mode"))
+                Text("Click a shortcut, then press a key combination or double-tap the same Option, Control, Shift or Command key.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if let shortcutError {
                     Text(shortcutError).font(.callout).foregroundStyle(.red)
                 }
@@ -388,16 +391,33 @@ struct SettingsWindowView: View {
     }
 
     private func editableShortcut(_ action: GlobalHotkeyAction, _ title: String) -> some View {
-        LabeledContent(title) {
-            Button(recordingShortcut == action ? String(localized: "Press shortcut…") : vm.shortcut(for: action).displayName) {
+        let shortcut = vm.shortcut(for: action)
+        let label = recordingShortcut == action ? String(localized: "Press shortcut…") : shortcut.displayName
+        return LabeledContent(title) {
+            if let key = shortcut.doubleTap, recordingShortcut != action {
+                Button {
+                    var updated = shortcut
+                    updated.doubleTap = nil
+                    applyShortcut(updated, for: action)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("\(key.rawValue) × 2")
+                        Image(systemName: "xmark.circle")
+                    }
+                }
+                .disabled(recordingShortcut != nil)
+                .help("Remove double-tap shortcut")
+                .accessibilityLabel("\(String(localized: "Remove double-tap shortcut")) \(key.rawValue) — \(title)")
+            }
+            Button(label) {
                 if recordingShortcut == action {
                     finishRecording()
                 } else {
                     startRecording(action)
                 }
             }
-            .accessibilityLabel("\(title): \(recordingShortcut == action ? String(localized: "Press shortcut…") : vm.shortcut(for: action).displayName)")
-            .help(String(localized: "Press a combination with Control, Option, or Command. Esc cancels recording."))
+            .accessibilityLabel("\(title): \(label)")
+            .help("Press a combination or double-tap a modifier. Esc cancels recording.")
         }
     }
 
@@ -406,10 +426,18 @@ struct SettingsWindowView: View {
         vm.hotkeys.beginRecording()
         recordingShortcut = action
         shortcutError = nil
-        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        var doubleTap = ModifierDoubleTap()
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: ModifierDoubleTap.events) { event in
+            if let key = doubleTap.record(event) {
+                var shortcut = vm.shortcut(for: action)
+                shortcut.doubleTap = key
+                finishRecording(shortcut)
+            }
+            guard event.type == .keyDown else { return event }
             if event.keyCode == MiniSkydiveConstants.escapeKeyCode {
                 finishRecording()
-            } else if let shortcut = GlobalShortcut(event: event) {
+            } else if var shortcut = GlobalShortcut(event: event) {
+                shortcut.doubleTap = vm.shortcut(for: action).doubleTap
                 finishRecording(shortcut)
             } else if !event.isARepeat {
                 shortcutError = String(localized: "Press a key together with Control, Option, or Command.")
@@ -424,17 +452,25 @@ struct SettingsWindowView: View {
         if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
         shortcutMonitor = nil
         recordingShortcut = nil
-        shortcutError = nil
+        applyShortcut(shortcut, for: action)
+    }
 
+    private func applyShortcut(_ shortcut: GlobalShortcut?, for action: GlobalHotkeyAction) {
+        shortcutError = nil
         var updated = vm.shortcuts
         if let shortcut {
-            if GlobalHotkeyAction.allCases.contains(where: { $0 != action && vm.shortcut(for: $0).matches(shortcut) }) {
+            let conflict = GlobalHotkeyAction.allCases.contains { other in
+                guard other != action else { return false }
+                let existing = vm.shortcut(for: other)
+                return existing.matches(shortcut) || (shortcut.doubleTap != nil && existing.doubleTap == shortcut.doubleTap)
+            }
+            if conflict {
                 shortcutError = String(localized: "This shortcut is assigned to another MiniSkydive action.")
             } else {
-                updated[action] = action.defaultShortcut.matches(shortcut) ? nil : shortcut
+                updated[action] = shortcut.doubleTap == nil && action.defaultShortcut.matches(shortcut) ? nil : shortcut
             }
         }
-        if !vm.applyShortcuts(updated) { shortcutError = "This shortcut is unavailable or already in use." }
+        if !vm.applyShortcuts(updated) { shortcutError = String(localized: "This shortcut is unavailable or already in use.") }
     }
 
     private func shortcutRow(_ keys: String, _ desc: LocalizedStringKey) -> some View {

@@ -140,7 +140,10 @@
 "Pause or resume voice and screen watching" = "暂停或恢复持续语音和屏幕观察";
 "Toggle screen drawing mode" = "开启或关闭屏幕标注模式";
 "Press shortcut…" = "请按下快捷键…";
-"Press a combination with Control, Option, or Command. Esc cancels recording." = "请按下包含 Control、Option 或 Command 的组合键，按 Esc 取消录制。";
+"Click a shortcut, then press a key combination or double-tap the same Option, Control, Shift or Command key." = "点按快捷键后，按下新组合键，或双击同一侧的 Option、Control、Shift 或 Command 键来添加第二个快捷键。";
+"Press a combination or double-tap a modifier. Esc cancels recording." = "按下组合键或双击修饰键，按 Esc 取消录制。";
+"Remove double-tap shortcut" = "移除双击快捷键";
+"This shortcut is unavailable or already in use." = "该快捷键不可用或已被占用，请更换。";
 "Press a key together with Control, Option, or Command." = "请同时按下修饰键（Control、Option 或 Command）与普通按键。";
 "This shortcut is assigned to another MiniSkydive action." = "该快捷键已分配给另一个 MiniSkydive 操作。";
 "A default shortcut is already in use." = "默认快捷键已被其他操作占用。";
