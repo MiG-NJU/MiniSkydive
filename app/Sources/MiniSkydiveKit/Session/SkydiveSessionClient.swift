@@ -22,6 +22,23 @@ public extension SkydiveSessionDelegate {
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
 }
 
+/// Decides what the microphone may send. Muting and sending share one lock, so once setMuted(true)
+/// returns, no sound recorded before or after it can still go out.
+final class MicMuteGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var muted = false
+
+    var isMuted: Bool { lock.withLock { muted } }
+
+    func setMuted(_ value: Bool) {
+        lock.withLock { muted = value }
+    }
+
+    func pass(_ pcm: Data, send: (Data) -> Void) {
+        lock.withLock { send(muted ? Data(count: pcm.count) : pcm) }
+    }
+}
+
 /// Clean-room WebSocket + HTTP client connecting MiniSkydive macOS UI, ScreenCaptureEngine,
 /// MicCaptureEngine, and QuartzActionExecutor to the Python `skydive-agent` backend.
 public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
@@ -29,6 +46,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public let screenCapture = ScreenCaptureEngine()
     public let micCapture = MicCaptureEngine()
+    private let micGate = MicMuteGate()
     public let executor = QuartzActionExecutor()
 
     private var urlSession: URLSession!
@@ -91,6 +109,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         micCapture.stop()
         Task { await screenCapture.stop() }
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
+    }
+
+    /// Mutes only the microphone. Running tasks and screen vision continue. Silence is sent in place
+    /// of the voice so that a sentence finished just before muting is still understood and carried out.
+    public func setMicMuted(_ muted: Bool) {
+        micGate.setMuted(muted)
     }
 
     public func setLive(_ enabled: Bool) {
@@ -357,18 +381,19 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             let now = CFAbsoluteTimeGetCurrent()
             if (now - self.lastLevelReportTime) >= 0.05 {
                 self.lastLevelReportTime = now
-                self.notifyMain { $0.sessionDidUpdateMicLevel(level) }
+                self.notifyMain { $0.sessionDidUpdateMicLevel(self.micGate.isMuted ? 0 : level) }
             }
             guard !pcmData.isEmpty else { return }
             self.audioSeq &+= 1
             let ts = max(0, now - self.sessionStartTime)
-            let packet = MediaPacketCodec.encode(
-                channel: .pcm24kMono,
-                timestamp: ts,
-                sequence: self.audioSeq,
-                payload: pcmData
-            )
-            self.sendBinary(packet)
+            self.micGate.pass(pcmData) { audio in
+                self.sendBinary(MediaPacketCodec.encode(
+                    channel: .pcm24kMono,
+                    timestamp: ts,
+                    sequence: self.audioSeq,
+                    payload: audio
+                ))
+            }
         }
 
         micCapture.onError = { [weak self] msg in

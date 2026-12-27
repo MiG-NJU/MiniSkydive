@@ -166,6 +166,9 @@ struct FloatingCompanionView: View {
             if lower.contains("action") || busy {
                 return ((word.isEmpty ? "ACTION" : word.uppercased()), MSDesign.sky, true)
             }
+            if vm.micMuted {
+                return ("MIC OFF", .secondary, false)
+            }
             if !word.isEmpty && vm.phase == .listening {
                 return ("LISTENING", MSDesign.emerald, false)
             }
@@ -218,10 +221,10 @@ struct FloatingCompanionView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
+            .help(vm.liveEnabled ? "Stop the task and pause voice & vision" : "Resume voice & vision")
 
             // Center: Direct inline prompt input
-            TextField(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
+            TextField(info.busy || vm.micMuted ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
@@ -265,6 +268,15 @@ struct FloatingCompanionView: View {
 
             // Right: Compact drawer toggles
             HStack(spacing: 4) {
+                barIconButton(
+                    vm.micMuted || !vm.liveEnabled ? "mic.slash.fill" : "mic.fill",
+                    active: vm.micMuted,
+                    help: vm.micMuted || !vm.liveEnabled
+                        ? "Turn the microphone on (⌃Space)"
+                        : "Turn the microphone off. Tasks keep running (⌃Space)"
+                ) {
+                    vm.toggleMic()
+                }
                 barIconButton(
                     "paintbrush.pointed",
                     active: drawer == .ink || vm.overlay.model.drawModeActive || vm.overlay.model.hasActiveInk,

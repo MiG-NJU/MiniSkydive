@@ -27,6 +27,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var phaseLabel: String = "Listening"
     @Published var phaseDetail: String? = nil
     @Published var liveEnabled: Bool = true
+    @Published private(set) var micMuted: Bool = false
     @Published var isSpeaking: Bool = false
     @Published var micLevel: Float = 0
     @Published var draftText: String = ""
@@ -410,6 +411,22 @@ final class MiniSkydiveViewModel: ObservableObject {
         }
     }
 
+    /// Mute or unmute only the microphone. When everything is paused, this starts listening again.
+    func toggleMic() {
+        if !liveEnabled {
+            setMicMuted(false)
+            setLive(true)
+        } else {
+            setMicMuted(!micMuted)
+        }
+    }
+
+    private func setMicMuted(_ muted: Bool) {
+        micMuted = muted
+        session.setMicMuted(muted)
+        if muted { micLevel = 0 }
+    }
+
     func toggleLive() {
         setLive(!liveEnabled)
     }
@@ -573,7 +590,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     private func wireHotkeys() {
         hotkeys.onToggleVoiceMute = { [weak self] in
-            Task { @MainActor [weak self] in self?.toggleLive() }
+            Task { @MainActor [weak self] in self?.toggleMic() }
         }
         hotkeys.onToggleFloatingBar = { [weak self] in
             Task { @MainActor [weak self] in self?.onToggleBarRequested?() }
