@@ -135,7 +135,7 @@ class VADConfig:
 
 @dataclass
 class ASRConfig:
-    mode: str = "local"  # local (sherpa-onnx profile) | http (remote OpenAI-compatible) | ws | auto | mock
+    mode: str = "local"  # local (sherpa-onnx profile) | http (remote OpenAI-compatible) | ws | volcengine | auto | mock
     local_profile: str = "sensevoice-small"  # "sensevoice-small" (bundled) | "paraformer-zh" | "whisper-small"
     endpoint: str = "http://127.0.0.1:8001/v1/audio/transcriptions"
     model: str = "FunAudioLLM/SenseVoiceSmall"
@@ -153,7 +153,13 @@ class ASRConfig:
             cleaned = sanitize_api_token(self.api_key_value)
             if cleaned:
                 return cleaned
-        for env_name in (self.api_key_env, "SKYDIVE_ASR_API_KEY", "SKYDIVE_ASR_TOKEN", "SKYDIVE_DS_ASR_API_KEY"):
+        for env_name in (
+            self.api_key_env,
+            "SKYDIVE_ASR_API_KEY",
+            "SKYDIVE_ASR_TOKEN",
+            "SKYDIVE_DS_ASR_API_KEY",
+            "VOLCENGINE_ASR_API_KEY",
+        ):
             if env_name and (val := os.environ.get(env_name)):
                 if cleaned := sanitize_api_token(val):
                     return cleaned

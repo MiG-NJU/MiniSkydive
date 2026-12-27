@@ -616,11 +616,13 @@ class DynamicASR:
         local_asr: LocalSenseVoiceASR | None = None,
         http_asr: HttpFastASR | None = None,
         ws_asr: WebSocketStreamingASR | None = None,
+        volcengine_asr: Any | None = None,
     ):
         self.cfg = cfg
         self._local = local_asr
         self._http = http_asr
         self._ws = ws_asr
+        self._volcengine = volcengine_asr
 
     def _effective_mode(self) -> str:
         mode = (self.cfg.mode or "local").strip().lower()
@@ -636,6 +638,8 @@ class DynamicASR:
             return "local:sensevoice-int8" if prof == "sensevoice-small" else f"local:{prof}"
         if m == "ws":
             return f"ws:{self.cfg.model}"
+        if m == "volcengine":
+            return self._active_backend().name
         if m == "mock":
             return "mock"
         return f"http:{self.cfg.model}"
@@ -650,11 +654,27 @@ class DynamicASR:
             if self._ws is None:
                 self._ws = WebSocketStreamingASR(self.cfg)
             return self._ws
+        if m == "volcengine":
+            if self._volcengine is None:
+                from .volcengine_asr import VolcengineStreamingASR
+
+                self._volcengine = VolcengineStreamingASR(self.cfg)
+            return self._volcengine
         if m == "mock":
             return MockASR()
         if self._http is None:
             self._http = HttpFastASR(self.cfg)
         return self._http
+
+    def supports_live_stream(self) -> bool:
+        return self._effective_mode() == "volcengine"
+
+    def open_stream(self, **kwargs: Any) -> Any:
+        backend = self._active_backend()
+        open_fn = getattr(backend, "open_stream", None)
+        if not callable(open_fn):
+            raise RuntimeError(f"ASR backend {backend.name!r} does not support live streaming")
+        return open_fn(**kwargs)
 
     async def prewarm(self) -> None:
         if self._effective_mode() == "local":
@@ -670,6 +690,8 @@ class DynamicASR:
             await self._http.aclose()
         if self._local is not None:
             await self._local.aclose()
+        if self._volcengine is not None and hasattr(self._volcengine, "aclose"):
+            await self._volcengine.aclose()
 
 
 class MockASR:
@@ -687,6 +709,6 @@ def make_asr(cfg: ASRConfig) -> FastASR:
     mode = cfg.mode.strip().lower()
     if mode == "mock":
         return MockASR()
-    if mode in ("local", "http", "ws", "auto"):
+    if mode in ("local", "http", "ws", "volcengine", "auto"):
         return DynamicASR(cfg)
     raise ValueError(f"unknown ASR mode: {cfg.mode!r}")

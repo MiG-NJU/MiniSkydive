@@ -391,6 +391,46 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
 
+    async def verify_asr(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        mode = str(body.get("mode") or rt.cfg.asr.mode or "local").strip().lower()
+        if mode == "volcengine":
+            from ..audio.volcengine_asr import VolcengineStreamingASR
+
+            tmp_cfg = copy.deepcopy(rt.cfg.asr)
+            tmp_cfg.mode = "volcengine"
+            raw_ep = body.get("endpoint") or body.get("url")
+            if isinstance(raw_ep, str) and raw_ep.strip():
+                tmp_cfg.endpoint = raw_ep.strip()
+            raw_model = body.get("resource_id") or body.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                tmp_cfg.model = raw_model.strip()
+            raw_key = body.get("api_key") if isinstance(body.get("api_key"), str) else body.get("token")
+            if isinstance(raw_key, str) and raw_key.strip():
+                tmp_cfg.api_key_value = raw_key.strip()
+                tmp_cfg.api_key_cleared = False
+            verifier = getattr(rt.asr, "_volcengine", None)
+            if verifier is not None and hasattr(verifier, "verify"):
+                result = await verifier.verify(
+                    api_key=tmp_cfg.api_key(),
+                    endpoint=tmp_cfg.endpoint,
+                    resource_id=tmp_cfg.model,
+                )
+            else:
+                result = await VolcengineStreamingASR(tmp_cfg).verify()
+            return JSONResponse(result)
+        if mode == "local":
+            return JSONResponse({"ok": True, "provider": "local"})
+        endpoint = str(body.get("endpoint") or body.get("url") or rt.cfg.asr.endpoint or "").strip()
+        if not endpoint:
+            return JSONResponse({"ok": False, "provider": mode, "error": "ASR endpoint is required"})
+        return JSONResponse({"ok": True, "provider": mode, "endpoint": endpoint})
+
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
 
@@ -787,6 +827,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/tts/stop", stop_tts, methods=["POST"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/asr/verify", verify_asr, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),

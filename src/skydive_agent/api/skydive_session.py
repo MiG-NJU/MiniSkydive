@@ -579,6 +579,7 @@ class SkydiveAppSession:
         self._speech_cancel_gen: int = 0
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._partial_asr_task: asyncio.Task[Any] | None = None
+        self._live_asr_stream: Any | None = None
         self._last_partial_text: str = ""
         self._early_acted_count: int = 0
         self._early_attempt_count: int = 0
@@ -1162,14 +1163,179 @@ class SkydiveAppSession:
             t.cancel()
         self._partial_asr_task = None
 
+    def _cancel_live_asr_stream(self) -> None:
+        stream = self._live_asr_stream
+        self._live_asr_stream = None
+        if stream is not None and hasattr(stream, "cancel"):
+            try:
+                asyncio.create_task(stream.cancel())
+            except RuntimeError:
+                pass
+
+    def _uses_live_streaming_asr(self) -> bool:
+        asr = self.runtime.asr
+        supports = getattr(asr, "supports_live_stream", None)
+        if callable(supports):
+            return bool(supports())
+        return callable(getattr(asr, "open_stream", None))
+
     def _discard_pending_speech(self) -> None:
         self._speech_cancel_gen += 1
         self._utterance_gen += 1
         self._cancel_partial_asr()
+        self._cancel_live_asr_stream()
         self._ptt_audio.clear()
         self.runtime.vad.reset()
         for task in self._asr_tasks | self._early_dispatch_tasks:
             task.cancel()
+
+    async def _handle_partial_transcript(
+        self,
+        raw_text: str,
+        *,
+        elapsed_ms: float,
+        gen: int,
+        cancel_gen: int,
+        high_confidence: bool = False,
+    ) -> None:
+        if cancel_gen != self._speech_cancel_gen or gen != self._utterance_gen or not self.runtime.vad.in_speech:
+            return
+        partial = raw_text.strip()
+        if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
+            return
+        self._last_partial_text = partial
+        tag = "ASR DEFINITE-PARTIAL" if high_confidence else "ASR PARTIAL"
+        print(f"[{tag}] {elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+        await self.emit("live.transcript", role="user", text=partial, final=False)
+
+        cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
+        cfg_a = self.runtime.cfg.agent
+        has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
+        if (
+            cfg_a.early_action_on_partial
+            and (
+                has_instant
+                or (
+                    not _is_incomplete_partial_prefix(partial)
+                    and cleaned_len >= max(cfg_a.early_action_min_chars, 5 if self._early_attempt_count == 0 else cfg_a.early_action_min_chars)
+                    and self._early_acted_count < cfg_a.early_action_max_per_utterance
+                    and (
+                        high_confidence
+                        or self._early_attempt_count == 0
+                        or (cleaned_len - self._last_early_partial_len) >= 4
+                    )
+                )
+            )
+        ):
+            self._early_attempt_count += 1
+            self._last_early_partial_len = cleaned_len
+            if self.runtime._state == "running":
+                self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
+            else:
+                async def _dispatch_early(p_text: str) -> None:
+                    try:
+                        if cancel_gen != self._speech_cancel_gen:
+                            return
+                        res = await self.runtime.submit_partial_speech(p_text, wait=False)
+                        if res.get("status") in ("early_acted", "early_started"):
+                            self._early_acted_count += 1
+                            print(
+                                f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')}) on partial: {p_text!r}",
+                                flush=True,
+                            )
+                    except Exception as exc_e:
+                        print(f"[EARLY ACTION WARN] {exc_e}", flush=True)
+
+                # Fire asynchronously so subsequent mid-sentence partial ASR chunks are NEVER blocked by open_app/open_url!
+                task = asyncio.create_task(_dispatch_early(partial))
+                self._early_dispatch_tasks.add(task)
+                task.add_done_callback(self._early_dispatch_tasks.discard)
+
+    async def _handle_final_transcript(
+        self,
+        raw_text: str,
+        *,
+        elapsed_ms: float,
+        cancel_gen: int,
+    ) -> None:
+        if cancel_gen != self._speech_cancel_gen:
+            return
+        transcript = raw_text.strip()
+        print(f"[ASR] {elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+        if transcript and not _is_voice_filler(transcript):
+            self._pending_asr_elapsed_ms = float(elapsed_ms)
+            await self.emit("live.transcript", role="user", text=transcript, final=True)
+            if cancel_gen == self._speech_cancel_gen:
+                await self._start_task(transcript, source="voice")
+        else:
+            if transcript:
+                print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
+            self.runtime.set_soft_pause(False)
+            await self.set_label("Listening" if self.live_on else "Idle")
+
+    def _start_live_asr_stream(self, initial_pcm: bytes, *, gen: int, cancel_gen: int) -> None:
+        self._cancel_live_asr_stream()
+
+        async def _on_update(upd: Any) -> None:
+            await self._handle_partial_transcript(
+                str(getattr(upd, "text", "") or ""),
+                elapsed_ms=float(getattr(upd, "elapsed_ms", 0.0) or 0.0),
+                gen=gen,
+                cancel_gen=cancel_gen,
+                high_confidence=bool(getattr(upd, "definite", False)),
+            )
+
+        async def _on_error(exc: Exception) -> None:
+            if cancel_gen != self._speech_cancel_gen:
+                return
+            print(f"[ASR STREAM WARN] {exc}", flush=True)
+
+        stream = self.runtime.asr.open_stream(
+            rate=self.runtime.cfg.vad.sample_rate,
+            on_update=_on_update,
+            on_error=_on_error,
+        )
+        self._live_asr_stream = stream
+        stream.start(initial_pcm)
+
+    def _finish_live_asr_stream(self, cancel_gen: int) -> None:
+        stream = self._live_asr_stream
+        self._live_asr_stream = None
+        if stream is None:
+            return
+        self._asr_in_flight += 1
+
+        async def _run_finish() -> None:
+            try:
+                final_upd = await stream.finish(timeout_s=2.5)
+                if cancel_gen != self._speech_cancel_gen:
+                    return
+                if final_upd is None and getattr(stream, "error", None) is not None:
+                    raise stream.error
+                text = str(getattr(final_upd, "text", "") or "") if final_upd is not None else ""
+                elapsed_ms = float(getattr(final_upd, "elapsed_ms", 0.0) or 0.0) if final_upd is not None else 0.0
+                await self._handle_final_transcript(text, elapsed_ms=elapsed_ms, cancel_gen=cancel_gen)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if cancel_gen != self._speech_cancel_gen:
+                    return
+                self.runtime.set_soft_pause(False)
+                print(f"[ASR ERROR] {exc}", flush=True)
+                await self.emit(
+                    "error",
+                    code="audio",
+                    message=f"Voice transcription unavailable: {str(exc)[:100]}",
+                )
+                await self.set_label("Listening" if self.live_on else "Idle")
+
+        def done(task: asyncio.Task[Any]) -> None:
+            self._asr_tasks.discard(task)
+            self._asr_in_flight -= 1
+
+        task = asyncio.create_task(_run_finish())
+        self._asr_tasks.add(task)
+        task.add_done_callback(done)
 
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
         if self._partial_asr_task is not None and not self._partial_asr_task.done():
@@ -1180,53 +1346,12 @@ class SkydiveAppSession:
         async def _run_partial() -> None:
             try:
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
-                if gen != self._utterance_gen or not self.runtime.vad.in_speech:
-                    return
-                partial = asr_ev.text.strip()
-                if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
-                    return
-                self._last_partial_text = partial
-                print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
-                await self.emit("live.transcript", role="user", text=partial, final=False)
-
-                cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
-                cfg_a = self.runtime.cfg.agent
-                has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
-                if (
-                    cfg_a.early_action_on_partial
-                    and (
-                        has_instant
-                        or (
-                            not _is_incomplete_partial_prefix(partial)
-                            and cleaned_len >= max(cfg_a.early_action_min_chars, 5 if self._early_attempt_count == 0 else cfg_a.early_action_min_chars)
-                            and self._early_acted_count < cfg_a.early_action_max_per_utterance
-                            and (self._early_attempt_count == 0 or (cleaned_len - self._last_early_partial_len) >= 4)
-                        )
-                    )
-                ):
-                    self._early_attempt_count += 1
-                    self._last_early_partial_len = cleaned_len
-                    if self.runtime._state == "running":
-                        self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
-                    else:
-                        async def _dispatch_early(p_text: str) -> None:
-                            try:
-                                if cancel_gen != self._speech_cancel_gen:
-                                    return
-                                res = await self.runtime.submit_partial_speech(p_text, wait=False)
-                                if res.get("status") in ("early_acted", "early_started"):
-                                    self._early_acted_count += 1
-                                    print(
-                                        f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')}) on partial: {p_text!r}",
-                                        flush=True,
-                                    )
-                            except Exception as exc_e:
-                                print(f"[EARLY ACTION WARN] {exc_e}", flush=True)
-
-                        # Fire asynchronously so subsequent mid-sentence partial ASR chunks are NEVER blocked by open_app/open_url!
-                        task = asyncio.create_task(_dispatch_early(partial))
-                        self._early_dispatch_tasks.add(task)
-                        task.add_done_callback(self._early_dispatch_tasks.discard)
+                await self._handle_partial_transcript(
+                    asr_ev.text,
+                    elapsed_ms=asr_ev.elapsed_ms,
+                    gen=gen,
+                    cancel_gen=cancel_gen,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1242,20 +1367,11 @@ class SkydiveAppSession:
         async def _run() -> None:
             try:
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
-                if cancel_gen != self._speech_cancel_gen:
-                    return
-                transcript = asr_ev.text.strip()
-                print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                if transcript and not _is_voice_filler(transcript):
-                    self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
-                    await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    if cancel_gen == self._speech_cancel_gen:
-                        await self._start_task(transcript, source="voice")
-                else:
-                    if transcript:
-                        print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
-                    self.runtime.set_soft_pause(False)
-                    await self.set_label("Listening" if self.live_on else "Idle")
+                await self._handle_final_transcript(
+                    asr_ev.text,
+                    elapsed_ms=asr_ev.elapsed_ms,
+                    cancel_gen=cancel_gen,
+                )
             except Exception as exc:
                 if cancel_gen != self._speech_cancel_gen:
                     return
@@ -1343,16 +1459,25 @@ class SkydiveAppSession:
                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
                         if self.runtime._state in ("running", "watching"):
                             self.runtime.set_soft_pause(True)
+                        if self._uses_live_streaming_asr():
+                            self._start_live_asr_stream(ev.pcm, gen=self._utterance_gen, cancel_gen=self._speech_cancel_gen)
                         await self.emit("live.activity", who="user", active=True)
                         await self.set_label("Listening")
+                    elif ev.kind == "speech_chunk":
+                        if self._live_asr_stream is not None:
+                            self._live_asr_stream.feed(ev.pcm)
                     elif ev.kind == "speech_partial":
-                        self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
+                        if self._live_asr_stream is None:
+                            self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
                     elif ev.kind == "speech_end":
                         self._utterance_gen += 1
                         self._cancel_partial_asr()
                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
                         await self.emit("live.activity", who="user", active=False)
-                        self._spawn_asr_job(ev.pcm)
+                        if self._live_asr_stream is not None:
+                            self._finish_live_asr_stream(self._speech_cancel_gen)
+                        else:
+                            self._spawn_asr_job(ev.pcm)
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
