@@ -17,6 +17,7 @@ import base64
 import importlib.util
 import inspect
 import json
+import os
 import time
 import urllib.request
 from typing import Any, Awaitable, Callable
@@ -90,13 +91,17 @@ _STALE_DEFAULT_URLS = {
 }
 
 
+def _is_official_gemini(url: str) -> bool:
+    u = urlparse(url)
+    return u.scheme in ("ws", "wss") and u.netloc.lower().removesuffix(":443") == "generativelanguage.googleapis.com"
+
+
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
     """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
         model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-4o-realtime-preview"
-    token = sanitize_api_token(cfg.api_key())
 
     if provider == "gemini_live":
         if raw_url.startswith(("ws://", "wss://")) and "/v1/realtime" not in raw_url.lower():
@@ -107,10 +112,18 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
                 "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
             )
         parsed = urlparse(ws_url)
-        q = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        if token and "key" not in q:
-            q["key"] = token
-        final_url = urlunparse(parsed._replace(query=urlencode(q)))
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        legacy = next((sanitize_api_token(v) for k, v in pairs if k.lower() == "key" and v), "")
+        scheme = "wss" if parsed.hostname == "generativelanguage.googleapis.com" and parsed.scheme == "ws" else parsed.scheme
+        final_url = urlunparse(parsed._replace(scheme=scheme, query=urlencode([(k, v) for k, v in pairs if k.lower() != "key"])))
+        envs = (cfg.api_key_env, "SKYDIVE_LLM_API_KEY", "SKYDIVE_API_TOKEN", "SKYDIVE_DS_LLM_API_KEY")
+        if _is_official_gemini(final_url):
+            envs += ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        token = "" if cfg.api_key_cleared else (
+            sanitize_api_token(cfg.api_key_value)
+            or next((t for e in envs if e and (t := sanitize_api_token(os.environ.get(e)))), "")
+            or legacy
+        )
         headers: dict[str, str] = {}
         if token:
             headers["x-goog-api-key"] = token
@@ -138,6 +151,7 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
     if model and "model" not in q:
         q["model"] = model
     final_url = urlunparse(parsed._replace(query=urlencode(q)))
+    token = sanitize_api_token(cfg.api_key())
     headers = {"OpenAI-Beta": "realtime=v1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -277,6 +291,7 @@ class RealtimeSessionBridge:
         self._turn_cancelled: bool = False
         self._active_turn_opened_task: bool = False
         self._gemini_transcript_buf: str = ""
+        self._retry_after: float = 0.0
         self._exec_queue: asyncio.Queue[str | None] = asyncio.Queue()
         self._exec_worker_task: asyncio.Task[Any] | None = None
         self._turn_t0: float = 0.0
@@ -287,8 +302,9 @@ class RealtimeSessionBridge:
 
     def _config_signature(self, prov: str) -> tuple[str, str, str, str]:
         cfg = self._get_cfg()
-        ws_url, _ = build_realtime_endpoint(cfg, prov)
-        return (prov, ws_url, sanitize_ascii_field(cfg.model), sanitize_api_token(cfg.api_key()))
+        ws_url, hdr = build_realtime_endpoint(cfg, prov)
+        auth = hdr.get("x-goog-api-key") or hdr.get("Authorization", "")
+        return (prov, ws_url, sanitize_ascii_field(cfg.model), auth)
 
     async def on_config_updated(self) -> None:
         prov = self.active_provider()
@@ -305,30 +321,30 @@ class RealtimeSessionBridge:
         if prov is None or self._closed:
             return False
         sig = self._config_signature(prov)
-        if (
-            self._ws is not None
-            and self.provider == prov
-            and self._conn_sig == sig
-            and self._conn_task is not None
-            and not self._conn_task.done()
-        ):
-            return True
-        await self._teardown_socket()
-        self.provider = prov
-        self._conn_sig = sig
-        self._openai_supports_image = True
-        self._ready.clear()
-        self._conn_task = asyncio.create_task(self._connection_loop(prov, sig))
+        if prov == "gemini_live" and self._conn_sig == sig and time.monotonic() < self._retry_after:
+            return False
+        if not (self.provider == prov and self._conn_sig == sig and self._conn_task and not self._conn_task.done()):
+            await self._teardown_socket()
+            self.provider = prov
+            self._conn_sig = sig
+            self._openai_supports_image = True
+            self._ready.clear()
+            self._conn_task = asyncio.create_task(self._connection_loop(prov, sig))
+        task = self._conn_task
         try:
             await asyncio.wait_for(self._ready.wait(), timeout=8.0)
-            return self._ws is not None
+            return self._ws is not None and self._conn_sig == sig
         except TimeoutError:
+            if prov == "gemini_live" and self._conn_task is task:
+                await self._teardown_socket()
             return False
 
     async def _teardown_socket(self) -> None:
+        self._retry_after = 0.0
+        if self.provider == "gemini_live":
+            self._resume_handle, self._last_video_sent_at = None, 0.0
         ws = self._ws
         self._ws = None
-        self._ready.clear()
         if ws is not None:
             try:
                 await ws.close()
@@ -338,6 +354,7 @@ class RealtimeSessionBridge:
             self._conn_task.cancel()
             await asyncio.gather(self._conn_task, return_exceptions=True)
         self._conn_task = None
+        self._ready.clear()
         if self._exec_worker_task is not None and not self._exec_worker_task.done():
             self._exec_worker_task.cancel()
             await asyncio.gather(self._exec_worker_task, return_exceptions=True)
@@ -417,9 +434,8 @@ class RealtimeSessionBridge:
             return
         if not await self.ensure_connected():
             return
-        self._last_video_sent_at = now
         b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
-        await self._ws_send(
+        if await self._ws_send(
             {
                 "realtimeInput": {
                     "video": {
@@ -428,7 +444,8 @@ class RealtimeSessionBridge:
                     }
                 }
             }
-        )
+        ):
+            self._last_video_sent_at = now
 
     async def _attach_openai_screen_item_if_needed(self, frame: ScreenFrame | None, *, force: bool = False) -> None:
         if frame is None or not self._openai_supports_image:
@@ -634,6 +651,8 @@ class RealtimeSessionBridge:
         self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
         conn_params = inspect.signature(websockets.connect).parameters
         while not self._closed and self.active_provider() == provider and self._config_signature(provider) == expected_sig:
+            if provider == "gemini_live":
+                self._ready.clear()
             cfg = self._get_cfg()
             ws_url, headers = build_realtime_endpoint(cfg, provider)
             ws_kwargs: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
@@ -686,19 +705,34 @@ class RealtimeSessionBridge:
                             setup_obj["sessionResumption"] = {"handle": self._resume_handle}
                         else:
                             setup_obj["sessionResumption"] = {}
-                        await self._ws_send({"setup": setup_obj})
+                        if not await self._ws_send({"setup": setup_obj}):
+                            raise RuntimeError("setup_send_failed")
                         await self._consume_gemini_live(ws)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f"[REALTIME:{provider}] Connection error: {exc}", flush=True)
+                code = getattr(getattr(exc, "rcvd", None), "code", None)
+                status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
+                msg = f"{provider}: {type(exc).__name__} ({code or status or 'connection failed'})"
+                print(f"[REALTIME:{provider}] {msg}", flush=True)
                 self._ws = None
+                was_ready = self._ready.is_set()
                 self._ready.set()  # unblock waiters cleanly on fatal auth/connect failure
+                if provider == "gemini_live" and not self._closed:
+                    await self._emit("error", code="realtime", message=msg)
+                    if isinstance(exc, ValueError) or code in (1007, 1008) or status in (400, 401, 403, 429):
+                        if code in (1007, 1008) and self._resume_handle and not was_ready:
+                            self._resume_handle = None
+                        else:
+                            self._retry_after = time.monotonic() + 30.0
+                            break
                 if self._closed:
                     break
-                await asyncio.sleep(1.5)
             finally:
                 self._ws = None
+            if self._closed:
+                break
+            await asyncio.sleep(1.5)
 
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
@@ -751,19 +785,27 @@ class RealtimeSessionBridge:
                     await self._emit("error", code="realtime", message=msg[:200])
 
     async def _consume_gemini_live(self, ws: Any) -> None:
+        async with asyncio.timeout(12.0) as dl:
+            await self._read_gemini_loop(ws, dl)
+
+    async def _read_gemini_loop(self, ws: Any, dl: asyncio.Timeout) -> None:
         async for raw in ws:
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8", errors="replace")
             ev = json.loads(raw)
 
             if "setupComplete" in ev:
+                dl.reschedule(None)
                 self._ready.set()
+                continue
+            if "error" in ev:
+                raise ValueError("rejected")
+            if not self._ready.is_set():
                 continue
 
             if "sessionResumptionUpdate" in ev:
                 upd = ev["sessionResumptionUpdate"] or {}
-                if upd.get("resumable") and upd.get("newHandle"):
-                    self._resume_handle = str(upd["newHandle"])
+                self._resume_handle = str(upd["newHandle"]) if upd.get("resumable") and upd.get("newHandle") else None
 
             sc = ev.get("serverContent")
             if not isinstance(sc, dict):
