@@ -227,12 +227,12 @@ class SharedKVCacheMemory32K:
             MemoryTurn(role="assistant", text=text, frame=None, ts=ts if ts is not None else time.time(), tag=tag)
         )
 
-    def _build_compaction_pair(self) -> list[MemoryTurn]:
+    def _build_compaction_pair(self, archived_lines: list[str]) -> list[MemoryTurn]:
         max_chars = max(400, self.cfg.max_summary_chars)
         kept_lines: list[str] = []
         used = 0
         # Keep the newest archived summaries within `max_summary_chars`
-        for line in reversed(self._archived_lines):
+        for line in reversed(archived_lines):
             if used + len(line) + 1 > max_chars and kept_lines:
                 break
             kept_lines.append(line)
@@ -256,66 +256,13 @@ class SharedKVCacheMemory32K:
         ]
 
     def _maybe_block_evict(self) -> bool:
-        """Pure window-size hysteresis block compaction with permanent pinned prefix protection.
-
-        - Short/medium window (total <= 90% of 32K input budget): ZERO evictions and ZERO mutations
-          -> guaranteed 100% KV-cache prefix hit!
-        - Long window (> 90% of 32K input budget):
-          1. Locks Message 0 (system prompt) + first `pin_prefix_tokens` of turns permanently untouched.
-          2. Drops oldest unpinned middle `(user, assistant)` pairs down to 65% of input budget.
-          3. Inserts/updates ONE compact timestamped summary pair right after the pinned prefix zone
-             so both Fast and Slow models retain earlier facts while maximizing KV-cache reuse.
-        """
+        """Compact above the high watermark, keeping the newly appended user turn."""
         sys_tokens = estimate_text_tokens(self.system_prompt)
         total = sys_tokens + sum(self._turn_tokens(t) for t in self._turns)
         high_limit = int(self.input_budget * self.cfg.evict_high_ratio)
-        target_limit = int(self.input_budget * self.cfg.evict_target_ratio)
-
         if total <= high_limit:
             return False
-
-        pin_end = self._pinned_prefix_end_index()
-
-        # Remove previous compaction summary pair (if present right at `pin_end`) before recalculating
-        if (
-            pin_end + 1 < len(self._turns)
-            and self._turns[pin_end].tag == "compaction_summary_user"
-            and self._turns[pin_end + 1].tag == "compaction_summary_assistant"
-        ):
-            total -= self._turn_tokens(self._turns[pin_end]) + self._turn_tokens(self._turns[pin_end + 1])
-            del self._turns[pin_end : pin_end + 2]
-
-        evicted_objs: list[MemoryTurn] = []
-        idx = pin_end
-        # Never evict the newest user turn (at len - 1); always pop matched (user, assistant) pairs to preserve alternation.
-        keep_tail = 1
-        while total > target_limit and idx + 2 <= len(self._turns) - keep_tail:
-            t = self._turns[idx]
-            if t.role == "user" and self._turns[idx + 1].role == "assistant":
-                pair = self._turns[idx : idx + 2]
-                total -= self._turn_tokens(pair[0]) + self._turn_tokens(pair[1])
-                del self._turns[idx : idx + 2]
-                evicted_objs.extend(pair)
-            else:
-                break
-
-        if not evicted_objs:
-            return False
-
-        if self.cfg.compact_evicted_summary:
-            for turn in evicted_objs:
-                self._archived_lines.append(_compact_turn_snippet(turn))
-            # Keep archived history bounded in RAM while preserving most recent compacted events
-            if len(self._archived_lines) > 200:
-                self._archived_lines = self._archived_lines[-200:]
-            summary_pair = self._build_compaction_pair()
-            self._turns[pin_end:pin_end] = summary_pair
-
-        self._evicted_turns += len(evicted_objs)
-        self._eviction_events += 1
-        self._prefix_epoch += 1
-        self._needs_prefill = True
-        return True
+        return self._compact_to_target(total, keep_tail=1)
 
     def should_idle_rollover(self) -> bool:
         """True if context crossed the proactive idle rollover ratio (e.g. 85% of 128K) after output stops."""
@@ -353,44 +300,42 @@ class SharedKVCacheMemory32K:
         idle_limit = int(self.input_budget * self.cfg.rollover_idle_ratio)
         if total < idle_limit:
             return False
-        return self._compact_to_target(total)
+        return self._compact_to_target(total, keep_tail=2)
 
-    def _compact_to_target(self, total: int) -> bool:
+    def _compact_to_target(self, total: int, *, keep_tail: int) -> bool:
         target_limit = int(self.input_budget * self.cfg.evict_target_ratio)
         pin_end = self._pinned_prefix_end_index()
+        # Discount the old summary for planning, but keep it visible unless
+        # at least one ordinary pair will actually be evicted.
+        start = pin_end
         if (
             pin_end + 1 < len(self._turns)
             and self._turns[pin_end].tag == "compaction_summary_user"
             and self._turns[pin_end + 1].tag == "compaction_summary_assistant"
         ):
             total -= self._turn_tokens(self._turns[pin_end]) + self._turn_tokens(self._turns[pin_end + 1])
-            del self._turns[pin_end : pin_end + 2]
+            start += 2
 
-        evicted_objs: list[MemoryTurn] = []
-        idx = pin_end
-        # Keep at least the newest completed (user, assistant) pair; always pop matched pairs to preserve alternation.
-        keep_tail = 2
-        while total > target_limit and idx + 2 <= len(self._turns) - keep_tail:
-            t = self._turns[idx]
-            if t.role == "user" and self._turns[idx + 1].role == "assistant":
-                pair = self._turns[idx : idx + 2]
-                total -= self._turn_tokens(pair[0]) + self._turn_tokens(pair[1])
-                del self._turns[idx : idx + 2]
-                evicted_objs.extend(pair)
-            else:
+        end = start
+        while total > target_limit and end + 2 <= len(self._turns) - keep_tail:
+            user, assistant = self._turns[end : end + 2]
+            if user.role != "user" or assistant.role != "assistant":
                 break
+            total -= self._turn_tokens(user) + self._turn_tokens(assistant)
+            end += 2
 
-        if not evicted_objs:
+        if end == start:
             return False
 
+        summary_pair: list[MemoryTurn] = []
         if self.cfg.compact_evicted_summary:
-            for turn in evicted_objs:
-                self._archived_lines.append(_compact_turn_snippet(turn))
-            if len(self._archived_lines) > 200:
-                self._archived_lines = self._archived_lines[-200:]
-            self._turns[pin_end:pin_end] = self._build_compaction_pair()
+            snippets = [_compact_turn_snippet(turn) for turn in self._turns[start:end]]
+            archived_lines = (self._archived_lines + snippets)[-200:]
+            summary_pair = self._build_compaction_pair(archived_lines)
+            self._archived_lines = archived_lines
 
-        self._evicted_turns += len(evicted_objs)
+        self._turns[pin_end:end] = summary_pair
+        self._evicted_turns += end - start
         self._eviction_events += 1
         self._prefix_epoch += 1
         self._needs_prefill = True

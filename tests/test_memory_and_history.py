@@ -203,6 +203,64 @@ def test_hysteresis_block_rollover_with_compaction_summary_and_background_prefil
     asyncio.run(_run())
 
 
+def test_append_preserves_summary_when_recent_turns_already_fit_target():
+    mem = SharedKVCacheMemory32K("sys", ContextConfig(keep_initial_frame=True))
+    mem.set_server_max_model_len(6144)
+    mem.append_user("anchor", pinned=True)
+    mem.append_assistant("saved")
+    # Dense text makes the summary large enough to cross the high watermark
+    # even though the remaining ordinary turns fit the target without it.
+    for i in range(4):
+        mem.append_user(f"fact-{i} " + "记" * 170)
+        mem.append_assistant("答" * 170)
+    assert mem.append_user("recent " + "c" * 640) is True
+    mem.append_assistant("ok")
+    mem.mark_prefilled(4.0)
+    prefix = mem.messages()
+    before = mem.stats()
+    assert "fact-0" in prefix[3]["content"]
+
+    probe = "probe " + "d" * 400
+    assert mem.append_user(probe) is False
+    assert mem.messages()[:-1] == prefix
+    assert mem.messages()[-1]["content"].endswith(probe)
+    after = mem.stats()
+    high_limit = int(mem.input_budget * mem.cfg.evict_high_ratio)
+    assert before["estimated_tokens"] <= high_limit < after["estimated_tokens"]
+    for key in ("evicted_turns", "eviction_events", "prefix_epoch", "needs_prefill"):
+        assert after[key] == before[key]
+
+    # A real eviction must still refresh the single summary after the anchor.
+    mem.append_assistant("ok")
+    assert mem.append_user("next " + "x" * 4200) is True
+    messages = mem.messages()
+    assert messages[:3] == prefix[:3]
+    assert [m["role"] for m in messages[3:]] == ["user", "assistant", "user"]
+    assert "fact-0" in messages[3]["content"]
+    assert "recent" in messages[3]["content"]
+    assert mem.stats()["evicted_turns"] == before["evicted_turns"] + 6
+    assert mem.prefix_epoch == before["prefix_epoch"] + 1
+    assert mem.needs_prefill is True
+
+
+def test_idle_rollover_preserves_summary_when_only_latest_pair_remains():
+    mem = SharedKVCacheMemory32K("sys")
+    mem.set_server_max_model_len(4096)
+    mem.append_user("old fact " + "a" * 3000)
+    mem.append_assistant("done")
+    assert mem.append_user("b" * 7000) is True
+    mem.append_assistant("latest reply")
+    assert mem.should_idle_rollover()
+    prefix = mem.messages()
+    before = mem.stats()
+    assert "old fact" in prefix[1]["content"]
+
+    for _ in range(2):
+        assert mem.rollover_for_prefill() is False
+        assert mem.messages() == prefix
+        assert mem.stats() == before
+
+
 def test_interrupt_during_fast_or_slow_preserves_100_percent_kv_cache_prefix(tmp_path):
     calls: list[tuple[str, list[dict]]] = []
 
