@@ -22,6 +22,8 @@ Open **Settings → General → Behavior → Allow desktop control (Drive mode)*
 
 Changing this setting saves the preference locally, interrupts the current task and reconnects this companion in a fresh session. Already dispatched input cannot be undone. Other sessions, the web console and MCP have separate controls.
 
+Turning Drive off takes effect immediately. If saving fails, the companion tries to keep Drive off after restart with an empty `settings.drive-off` file beside `settings.json`. If neither file is writable, the dialog warns that Drive may turn back on after restart. Fix write access and select **Retry**. Enabling Drive requires a verified save and removal of any fallback file.
+
 ## Option 2 · Run from Source on Windows
 
 ```bat

@@ -256,7 +256,7 @@ class RichWindowsUIMixin:
         def toggle():
             value = not getattr(self, attr)
             if attr == "drive_mode":
-                self._set_drive_mode(value)
+                self._choose_drive_mode(value, self._settings_win)
                 draw()
                 return
             setattr(self, attr, value)

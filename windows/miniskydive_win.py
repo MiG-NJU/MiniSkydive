@@ -105,6 +105,23 @@ def _ensure_loopback_no_proxy() -> None:
             os.environ[key] = ",".join(items)
 
 
+def _drive_off_marker() -> Path:
+    # This empty file can only disable Drive, never grant permission.
+    return _win_settings_path().with_suffix(".drive-off")
+
+
+def _saved_drive_mode(settings: dict[str, Any]) -> bool:
+    if settings.get("drive_mode", True) is not True:
+        return False
+    try:
+        _drive_off_marker().stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _win_settings_path() -> Path:
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "MiniSkydive"
@@ -480,7 +497,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
         saved_init = _load_saved_win_settings()
-        self.drive_mode = saved_init.get("drive_mode", True) is True
+        self.drive_mode = _saved_drive_mode(saved_init)
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
         self.ui_language_pref = str(saved_init.get("ui_language") or "auto")
         self.theme_pref = str(saved_init.get("theme") or "auto")
@@ -805,7 +822,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         else:
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
-    def _set_drive_mode(self, enabled: bool) -> None:
+    def _apply_drive_mode(self, enabled: bool) -> None:
         """Invalidate the current connection before accepting any more desktop input."""
         if self.drive_mode == enabled:
             return
@@ -813,8 +830,42 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.drive_mode = enabled
         self._post_net("drive_changed", None)
         self.out_queue = None
-        self._save_settings_fn({"drive_mode": enabled})
         self._apply_status_badge("Reconnecting")
+
+    def _set_drive_mode(self, enabled: bool) -> str | None:
+        """Revoke immediately, grant only after persistence. Return a warning key on failure."""
+        if enabled and self.drive_mode:
+            return None
+        if not enabled:
+            self._apply_drive_mode(False)
+
+        marker = _drive_off_marker()
+        try:
+            saved = self._save_settings_fn({"drive_mode": enabled})
+            # The legacy writer logs errors and returns None even on failure.
+            confirmed = saved is not False and self._load_settings_fn().get("drive_mode") is enabled
+            if confirmed:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            confirmed = False
+
+        if confirmed:
+            if enabled:
+                self._apply_drive_mode(True)
+            return None
+
+        try:
+            marker.touch()
+        except OSError:
+            return "drive_off_unsaved"
+        return "drive_enable_failed" if enabled else "drive_off_backup"
+
+    def _choose_drive_mode(self, enabled: bool, parent: Any) -> None:
+        while warning := self._set_drive_mode(enabled):
+            from tkinter import messagebox
+
+            if not messagebox.askretrycancel(self._t("sw_drive"), self._t(warning), parent=parent):
+                break
 
     def _on_stop_clicked(self) -> None:
         self.tts_player.stop()
@@ -1381,8 +1432,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         drive_row.pack(fill="x", pady=(sp(7), 0))
         tk.Label(drive_row, text="Drive", fg="#94A3B8", bg="#121B2E",
                  font=("Segoe UI", 8, "bold"), width=11, anchor="w").pack(side="left")
-        make_pill_radio(drive_row, "Allow desktop control", drive_var, "1", lambda: self._set_drive_mode(True))
-        make_pill_radio(drive_row, "Dry run (no input)", drive_var, "0", lambda: self._set_drive_mode(False))
+
+        def select_drive() -> None:
+            self._choose_drive_mode(drive_var.get() == "1", win)
+            drive_var.set("1" if self.drive_mode else "0")
+
+        make_pill_radio(drive_row, "Allow desktop control", drive_var, "1", select_drive)
+        make_pill_radio(drive_row, "Dry run (no input)", drive_var, "0", select_drive)
 
         cap_sec = cfg_data.get("capture") if isinstance(cfg_data.get("capture"), dict) else {}
         cap_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
