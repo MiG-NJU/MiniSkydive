@@ -162,6 +162,41 @@ def test_explicit_clear_reaches_backend_and_spares_other_key(path, key):
     assert loaded[other] == keys[other]
 
 
+def test_clear_asr_key_preserves_profile_and_display_on_reconnect(path, monkeypatch):
+    c = form()
+    c.ws_url = "ws://test.invalid/v1/session"
+    c.executor = Mock()
+    for key, value in (("asr_profile", "sensevoice-small"), ("display_target", "2")):
+        c._form[key] = Mock()
+        c._form[key].get.return_value = value
+    assert app._save_win_settings({"asr_api_key": "old-key"})
+    c._toggle_clear_secret("asr_api_key")
+    c._save_form()
+    payload = c._post_config.call_args.args[0]
+    assert payload["asr"] == {"mode": "http", "local_profile": "sensevoice-small", "api_key": ""}
+    assert c.display_target == c.executor.display_target == payload["display_target"] == "2"
+    opener = Mock()
+    monkeypatch.setattr(app, "_NO_PROXY_OPENER", opener)
+    c._hydrate_saved_settings_to_backend()
+    replay = json.loads(opener.open.call_args.args[0].data)
+    assert replay["asr"] == payload["asr"]
+    assert replay["display_target"] == "2"
+
+
+def test_failed_save_does_not_switch_display_or_lose_pending_clear(path):
+    c = form()
+    c.display_target = "auto"
+    c.executor = Mock(display_target="auto")
+    c._form["display_target"] = Mock()
+    c._form["display_target"].get.return_value = "2"
+    c._toggle_clear_secret("asr_api_key")
+    c._save_settings_fn = Mock(return_value=False)
+    c._save_form()
+    assert c.display_target == c.executor.display_target == "auto"
+    assert c._pending_clear == {"asr_api_key"}
+    c._post_config.assert_not_called()
+
+
 def test_form_does_not_report_success_when_storage_failed(path):
     c = form()
     c._form["token"].get.return_value = "new-value"
