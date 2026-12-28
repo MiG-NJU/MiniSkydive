@@ -29,7 +29,7 @@ final class FloatingBarPanel: NSPanel {
 @MainActor
 final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let floatingBarOriginKey = "ms.floatingBarOrigin"
-    private static let collapsedBarSize = NSSize(width: 596, height: 86)
+    private static let collapsedBarSize = NSSize(width: 688, height: 86)
     private let vm = MiniSkydiveViewModel()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -186,9 +186,29 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         toggleBar.target = self
         menu.addItem(toggleBar)
 
-        let toggleLive = NSMenuItem(title: String(localized: "Toggle Live Voice"), action: #selector(menuToggleLive), keyEquivalent: "")
+        let toggleLive = NSMenuItem(title: String(localized: "Toggle Microphone"), action: #selector(menuToggleLive), keyEquivalent: "")
         toggleLive.target = self
         menu.addItem(toggleLive)
+
+        let toggleWatch = NSMenuItem(title: String(localized: "Toggle Screen Watch"), action: #selector(menuToggleScreenWatch), keyEquivalent: "")
+        toggleWatch.target = self
+        menu.addItem(toggleWatch)
+
+        menu.addItem(.separator())
+
+        let modeAct = NSMenuItem(title: String(localized: "Mode: Voice & Act"), action: #selector(menuModeAct), keyEquivalent: "")
+        modeAct.target = self
+        menu.addItem(modeAct)
+
+        let modeMemo = NSMenuItem(title: String(localized: "Mode: Silent Memo"), action: #selector(menuModeMemo), keyEquivalent: "")
+        modeMemo.target = self
+        menu.addItem(modeMemo)
+
+        let modeCopilot = NSMenuItem(title: String(localized: "Mode: Screen Co-Pilot (Mic Off)"), action: #selector(menuModeCopilot), keyEquivalent: "")
+        modeCopilot.target = self
+        menu.addItem(modeCopilot)
+
+        menu.addItem(.separator())
 
         let toggleDraw = NSMenuItem(title: String(localized: "Draw on Screen"), action: #selector(menuToggleDraw), keyEquivalent: "")
         toggleDraw.target = self
@@ -218,12 +238,17 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     func menuNeedsUpdate(_ menu: NSMenu) {
         let shortcuts: [(Selector, String, GlobalHotkeyAction)] = [
             (#selector(menuToggleBar), String(localized: "Show / Hide Floating Bar"), .toggleBar),
-            (#selector(menuToggleLive), String(localized: "Toggle Live Voice"), .toggleVoice),
+            (#selector(menuToggleLive), String(localized: "Toggle Microphone"), .toggleVoice),
             (#selector(menuToggleDraw), String(localized: "Draw on Screen"), .toggleDraw),
         ]
         for (selector, title, action) in shortcuts {
             menu.items.first { $0.action == selector }?.title = "\(title) (\(vm.shortcut(for: action).displayName))"
         }
+        menu.items.first { $0.action == #selector(menuToggleLive) }?.state = vm.liveEnabled ? .on : .off
+        menu.items.first { $0.action == #selector(menuToggleScreenWatch) }?.state = vm.screenWatchEnabled ? .on : .off
+        menu.items.first { $0.action == #selector(menuModeAct) }?.state = (vm.workMode == .act) ? .on : .off
+        menu.items.first { $0.action == #selector(menuModeMemo) }?.state = (vm.workMode == .memo) ? .on : .off
+        menu.items.first { $0.action == #selector(menuModeCopilot) }?.state = (vm.workMode == .copilot) ? .on : .off
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -365,6 +390,10 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
 
     @objc private func menuToggleBar() { toggleFloatingPanel(focus: true) }
     @objc private func menuToggleLive() { vm.toggleLive() }
+    @objc private func menuToggleScreenWatch() { vm.toggleScreenWatch() }
+    @objc private func menuModeAct() { vm.selectWorkMode(.act) }
+    @objc private func menuModeMemo() { vm.selectWorkMode(.memo) }
+    @objc private func menuModeCopilot() { vm.selectWorkMode(.copilot) }
     @objc private func menuToggleDraw() { vm.overlay.toggleDrawMode() }
     @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuOpenHistory() { openHistoryWindow() }

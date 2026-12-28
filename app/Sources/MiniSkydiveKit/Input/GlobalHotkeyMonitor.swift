@@ -8,11 +8,13 @@ public final class GlobalHotkeyMonitor {
     public var onToggleFloatingBar: (() -> Void)?
     public var onToggleDrawMode: (() -> Void)?
     public var onEscapePressed: ((Bool) -> Void)? // isDoubleEscape
+    public var onPhysicalKeyActivity: (() -> Void)?
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var keyMonitors: [Any] = []
     private var lastEscapeTime: TimeInterval = 0
+    private var lastKeyActivityNotifyTime: TimeInterval = 0
     private var shortcuts: [GlobalHotkeyAction: GlobalShortcut] = [:]
     private var isRecording = false
 
@@ -146,11 +148,20 @@ public final class GlobalHotkeyMonitor {
     }
 
     private func handleKeyDown(_ event: NSEvent) {
-        guard event.keyCode == MiniSkydiveConstants.escapeKeyCode, !event.isARepeat else { return }
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == MiniSkydiveConstants.syntheticEventTag {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
+        if event.keyCode != MiniSkydiveConstants.escapeKeyCode {
+            if (now - lastKeyActivityNotifyTime) >= 0.35 {
+                lastKeyActivityNotifyTime = now
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPhysicalKeyActivity?()
+                }
+            }
+            return
+        }
+        guard !event.isARepeat else { return }
         let isDouble = (now - lastEscapeTime) <= 0.45
         lastEscapeTime = isDouble ? 0 : now
         DispatchQueue.main.async { [weak self] in

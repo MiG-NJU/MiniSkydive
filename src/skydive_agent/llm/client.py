@@ -433,6 +433,51 @@ class UnifiedDualModeLLM:
             usage=usage,
         )
 
+    async def complete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 480,
+        timeout_s: float = 12.0,
+    ) -> dict[str, Any] | None:
+        """Fast non-streaming JSON completion (thinking disabled) for silent memo distillation."""
+        from ..context.memo_store import _extract_json_dict
+
+        payload = self.build_fast_action_payload(messages)
+        payload["stream"] = False
+        payload.pop("stream_options", None)
+        payload["max_tokens"] = max_tokens
+        payload["response_format"] = {"type": "json_object"}
+        resp = await self._client.post(
+            self._endpoint(),
+            headers=self._headers(),
+            json=payload,
+            timeout=timeout_s,
+        )
+        if resp.status_code == 400 and "response_format" in resp.text.lower():
+            payload.pop("response_format", None)
+            resp = await self._client.post(
+                self._endpoint(),
+                headers=self._headers(),
+                json=payload,
+                timeout=timeout_s,
+            )
+        if "temperature" in payload and _is_temperature_rejection(resp.status_code, resp.text[:300]):
+            self._omit_temperature = True
+            payload.pop("temperature", None)
+            resp = await self._client.post(
+                self._endpoint(),
+                headers=self._headers(),
+                json=payload,
+                timeout=timeout_s,
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Memo LLM HTTP {resp.status_code}: {resp.text[:200]}")
+        choices = resp.json().get("choices") or []
+        msg = choices[0].get("message") if choices else {}
+        raw = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+        return _extract_json_dict(raw)
+
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
         """Warm-up prefill request (max_tokens=1) to populate GPU KV cache after a window rollover.
 

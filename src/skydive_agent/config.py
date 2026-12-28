@@ -204,6 +204,14 @@ class AgentConfig:
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)
     proactive_screen_watch: bool = False
+    # Decoupled interaction mode & independent input toggles:
+    # - work_mode: "act" (standard voice/text action) | "memo" (silent real-time note-taking) | "copilot" (mic-off visual screen & typing co-pilot)
+    work_mode: str = "act"
+    mic_enabled: bool = True
+    copilot_trigger_mode: str = "smart"  # "smart" (screen typing & workflow assist) | "prefix" (require @ai / /ai cue on screen)
+    copilot_typing_pause_s: float = 1.15
+    memo_dir: str = "~/Documents/MiniSkydive-Notes"
+    memo_watch_interval_s: float = 12.0
     watch_min_interval_s: float = 0.6
     watch_min_change_ratio: float = 0.03
     watch_post_action_cooldown_s: float = 0.8
@@ -355,4 +363,18 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):
         cfg.agent.adb_path = v.strip()
+    if v := os.environ.get("SKYDIVE_WORK_MODE"):
+        wm = v.strip().lower()
+        if wm in ("act", "memo", "copilot"):
+            cfg.agent.work_mode = wm
+    if v := os.environ.get("SKYDIVE_MIC_ENABLED"):
+        cfg.agent.mic_enabled = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_SCREEN_WATCH"):
+        cfg.agent.proactive_screen_watch = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_COPILOT_TRIGGER"):
+        ct = v.strip().lower()
+        if ct in ("smart", "prefix"):
+            cfg.agent.copilot_trigger_mode = ct
+    if v := os.environ.get("SKYDIVE_MEMO_DIR"):
+        cfg.agent.memo_dir = v.strip()
     return cfg

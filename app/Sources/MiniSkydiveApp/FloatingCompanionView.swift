@@ -86,10 +86,11 @@ struct FloatingCompanionView: View {
 
     @FocusState private var inputFocused: Bool
     @State private var drawer: DrawerKind = .none
+    @State private var copiedMemoToast: Bool = false
 
-    enum DrawerKind { case none, ink, api, activity }
+    enum DrawerKind { case none, memo, ink, api, activity }
 
-    private let barWidth: CGFloat = 560
+    private let barWidth: CGFloat = 652
 
     var body: some View {
         VStack(alignment: .center, spacing: 10) {
@@ -101,7 +102,7 @@ struct FloatingCompanionView: View {
                 permissionWarningStrip
             }
 
-            if let b = vm.bubble, !b.usesScreenCaption {
+            if let b = vm.bubble, !b.usesScreenCaption, vm.workMode != .memo {
                 liveResponseCard(b)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
@@ -109,6 +110,9 @@ struct FloatingCompanionView: View {
             switch drawer {
             case .none:
                 EmptyView()
+            case .memo:
+                memoDrawerCard
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             case .ink:
                 inkDrawerCard
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -146,12 +150,21 @@ struct FloatingCompanionView: View {
         case .connecting: return (String(localized: "SYNC"), MSDesign.amber, false)
         case .unreachable: return (String(localized: "RETRY"), MSDesign.rose, false)
         case .connected:
-            if vm.isSpeaking {
+            if vm.workMode == .memo {
+                if vm.isSpeaking {
+                    return (String(localized: "MEMO"), MSDesign.amber, false)
+                }
+                if vm.liveEnabled || vm.screenWatchEnabled {
+                    return (String(localized: "MEMO"), MSDesign.emerald, false)
+                }
+                return (String(localized: "PAUSED"), MSDesign.amber, false)
+            }
+            if vm.isSpeaking && vm.liveEnabled {
                 return (String(localized: "HEARING"), MSDesign.sky, false)
             }
             let busy = vm.activeTask != nil || vm.phase == .working
             let word = vm.phaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !vm.liveEnabled && !busy {
+            if !vm.liveEnabled && !vm.screenWatchEnabled && !busy {
                 return (String(localized: "PAUSED"), MSDesign.amber, false)
             }
             let lower = word.lowercased()
@@ -167,67 +180,132 @@ struct FloatingCompanionView: View {
             if lower.contains("action") || busy {
                 return ((word.isEmpty ? String(localized: "ACTION") : word.uppercased()), MSDesign.sky, true)
             }
-            if !word.isEmpty && vm.phase == .listening {
-                return (String(localized: "LISTENING"), MSDesign.emerald, false)
+            if vm.workMode == .copilot && vm.screenWatchEnabled {
+                return (String(localized: "CO-PILOT"), MSDesign.purple, false)
             }
-            return vm.liveEnabled ? (String(localized: "LIVE"), MSDesign.emerald, false) : (String(localized: "PAUSED"), MSDesign.amber, false)
+            if vm.liveEnabled {
+                return (String(localized: "LIVE"), MSDesign.emerald, false)
+            }
+            if vm.screenWatchEnabled {
+                return (String(localized: "WATCHING"), MSDesign.sky, false)
+            }
+            return (String(localized: "PAUSED"), MSDesign.amber, false)
         }
     }
 
     // MARK: - Main Slim 52pt Floating Bar
 
+    private var promptPlaceholder: String {
+        let busy = phaseDisplay.busy
+        if busy { return String(localized: "Ask MiniSkydive…") }
+        switch vm.workMode {
+        case .memo:
+            return String(localized: "Speak to take silent memos, or type a note…")
+        case .copilot:
+            return String(localized: "Mic off · Type in any window on screen, or ask here…")
+        case .act:
+            return String(localized: "Ask MiniSkydive, or just speak…")
+        }
+    }
+
+    private var modeSwitcherPill: some View {
+        let items: [(WorkMode, String, Color)] = [
+            (.act, String(localized: "Act"), MSDesign.indigo),
+            (.memo, String(localized: "Memo"), MSDesign.emerald),
+            (.copilot, String(localized: "Co-Pilot"), MSDesign.purple),
+        ]
+        return HStack(spacing: 2) {
+            ForEach(items, id: \.0) { mode, title, tint in
+                let selected = vm.workMode == mode
+                Button {
+                    vm.selectWorkMode(mode)
+                    if mode == .memo && drawer == .none {
+                        drawer = .memo
+                    }
+                } label: {
+                    Text(title)
+                        .font(.system(size: 10.5, weight: selected ? .bold : .medium))
+                        .foregroundStyle(selected ? .white : .secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 26)
+                        .background(
+                            Capsule()
+                                .fill(selected ? tint : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8))
+    }
+
     private var mainFloatingBar: some View {
         let info = phaseDisplay
         let hasText = !vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 7) {
             FloatingBarDragHandle(onMove: onMove)
-                .frame(width: 24, height: 40)
+                .frame(width: 20, height: 40)
 
-            // Left: Live Voice & Vision toggle pill with animated sine waveform
+            // 1. Independent Microphone toggle (does NOT disable Screen Watch!)
             Button {
-                if vm.liveEnabled {
-                    vm.stopCurrentTask()
-                    vm.setLive(false)
-                } else {
-                    vm.setLive(true)
-                }
+                vm.toggleLive()
             } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 5) {
                     ZStack {
                         Circle()
                             .fill(vm.liveEnabled ? info.color.opacity(0.18) : Color.primary.opacity(0.08))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                         if vm.liveEnabled {
                             BarWaveform(speaking: vm.isSpeaking, level: Double(vm.micLevel), color: info.color)
                         } else {
                             Image(systemName: "mic.slash.fill")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Text(info.label)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(vm.liveEnabled ? info.color : .secondary)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle((vm.liveEnabled || vm.screenWatchEnabled) ? info.color : .secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: 116, alignment: .leading)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.trailing, 4)
+                        .padding(.trailing, 3)
                 }
                 .padding(.leading, 3)
-                .padding(.trailing, 6)
-                .frame(height: 36)
-                .background(Capsule().fill(vm.liveEnabled ? info.color.opacity(0.15) : Color.primary.opacity(0.08)))
-                .overlay(Capsule().strokeBorder(vm.liveEnabled ? info.color.opacity(0.72) : Color.primary.opacity(0.30), lineWidth: 1.2))
+                .padding(.trailing, 5)
+                .frame(height: 34)
+                .background(Capsule().fill((vm.liveEnabled || vm.screenWatchEnabled) ? info.color.opacity(0.13) : Color.primary.opacity(0.08)))
+                .overlay(Capsule().strokeBorder((vm.liveEnabled || vm.screenWatchEnabled) ? info.color.opacity(0.68) : Color.primary.opacity(0.26), lineWidth: 1.1))
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help("\(vm.liveEnabled ? String(localized: "Pause") : String(localized: "Resume")) \(String(localized: "voice and screen watching")) (\(vm.shortcut(for: .toggleVoice).displayName))")
+            .help("\(vm.liveEnabled ? String(localized: "Mute Microphone") : String(localized: "Enable Microphone")) (\(vm.shortcut(for: .toggleVoice).displayName))")
 
-            // Center: Direct inline prompt input
-            TextField(info.busy ? String(localized: "Ask MiniSkydive…") : String(localized: "Ask MiniSkydive, or just speak…"), text: $vm.draftText)
+            // 2. Independent Screen Watch toggle (Eye)
+            Button {
+                vm.toggleScreenWatch()
+            } label: {
+                Image(systemName: vm.screenWatchEnabled ? "eye.fill" : "eye.slash")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(vm.screenWatchEnabled ? MSDesign.sky : .secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(vm.screenWatchEnabled ? MSDesign.sky.opacity(0.16) : Color.primary.opacity(0.06)))
+                    .overlay(Circle().strokeBorder(vm.screenWatchEnabled ? MSDesign.sky.opacity(0.55) : Color.primary.opacity(0.16), lineWidth: 0.9))
+            }
+            .buttonStyle(.plain)
+            .help(vm.screenWatchEnabled
+                ? String(localized: "Live Screen Watch ON — click to pause screen watching")
+                : String(localized: "Live Screen Watch OFF — click to watch screen & typing"))
+
+            // 3. 3-Mode Selector: Act | Memo | Co-Pilot
+            modeSwitcherPill
+
+            // 4. Center: Direct inline prompt / memo input
+            TextField(promptPlaceholder, text: $vm.draftText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .regular))
+                .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(.primary)
                 .focused($inputFocused)
                 .onSubmit {
@@ -249,13 +327,17 @@ struct FloatingCompanionView: View {
                 .help("Stop current action (Esc)")
             } else if hasText {
                 Button { vm.submitDraft() } label: {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: vm.workMode == .memo ? "plus" : "arrow.up")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                         .background(
                             Circle().fill(
-                                LinearGradient(colors: [MSDesign.indigo, MSDesign.sky], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                LinearGradient(
+                                    colors: vm.workMode == .memo ? [MSDesign.emerald, MSDesign.sky] : [MSDesign.indigo, MSDesign.sky],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
                             )
                         )
                 }
@@ -267,8 +349,34 @@ struct FloatingCompanionView: View {
                 .fill(Color.primary.opacity(0.12))
                 .frame(width: 0.8, height: 20)
 
-            // Right: Compact drawer toggles
-            HStack(spacing: 4) {
+            // 5. Right: Compact drawer toggles (including Live Memo Drawer)
+            HStack(spacing: 3) {
+                Button {
+                    drawer = (drawer == .memo) ? .none : .memo
+                    if drawer == .memo {
+                        Task { await vm.refreshMemosFromBackend() }
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "note.text")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle((drawer == .memo || vm.workMode == .memo) ? MSDesign.emerald : .secondary)
+                            .frame(width: 27, height: 27)
+                            .background(Circle().fill((drawer == .memo || vm.workMode == .memo) ? MSDesign.emerald.opacity(0.15) : Color.clear))
+                        if vm.memoSnapshot.pendingTodos > 0 {
+                            Text("\(min(99, vm.memoSnapshot.pendingTodos))")
+                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 3.5)
+                                .frame(minWidth: 13, minHeight: 13)
+                                .background(Capsule().fill(MSDesign.emerald))
+                                .offset(x: 3, y: -2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(String(localized: "Live Memos & To-Dos"))
+
                 barIconButton(
                     vm.ttsEnabled ? "speaker.wave.2.fill" : "speaker.slash",
                     active: vm.ttsEnabled,
@@ -493,6 +601,188 @@ struct FloatingCompanionView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(accent.opacity(0.72), lineWidth: 1.4)
         )
+    }
+
+    // MARK: - Live Memos & To-Dos Drawer
+
+    private var memoDrawerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle().fill(MSDesign.emerald).frame(width: 7, height: 7)
+                Text(String(localized: "LIVE MEMO & TO-DO"))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(MSDesign.emerald)
+                if vm.workMode == .memo {
+                    Text(String(localized: "Silent Listen · Zero Popups · Zero Actions"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button(String(localized: "Enter Memo Mode")) {
+                        vm.selectWorkMode(.memo)
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(MSDesign.emerald)
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                if copiedMemoToast {
+                    Text(String(localized: "Copied!"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MSDesign.emerald)
+                }
+                Button {
+                    vm.copyMemoMarkdown()
+                    copiedMemoToast = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copiedMemoToast = false
+                    }
+                } label: {
+                    Text(String(localized: "Copy Markdown"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MSDesign.indigo)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    vm.openMemoFile()
+                } label: {
+                    Text(String(localized: "Open .md"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MSDesign.sky)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 6)
+
+                if !vm.memoSnapshot.todos.isEmpty || !vm.memoSnapshot.entries.isEmpty {
+                    Button {
+                        vm.clearMemos()
+                    } label: {
+                        Text(String(localized: "Clear"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(MSDesign.rose)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 6)
+                }
+
+                Button { drawer = .none } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 4)
+            }
+
+            if !vm.liveMemoTranscript.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(vm.liveMemoTranscript)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MSDesign.sky)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(MSDesign.sky.opacity(0.10)))
+            }
+
+            if vm.memoSnapshot.todos.isEmpty && vm.memoSnapshot.entries.isEmpty {
+                Text(String(localized: "No memos yet — switch to Memo mode and speak what you plan to do. MiniSkydive will organize To-Dos and operation notes silently without interrupting or touching your mouse."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !vm.memoSnapshot.todos.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("\(String(localized: "TO-DO")) (\(vm.memoSnapshot.pendingTodos)/\(vm.memoSnapshot.totalTodos))")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                ForEach(vm.memoSnapshot.todos) { todo in
+                                    HStack(alignment: .top, spacing: 7) {
+                                        Button {
+                                            vm.toggleMemoTodo(todo)
+                                        } label: {
+                                            Image(systemName: todo.done ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(todo.done ? MSDesign.emerald : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(todo.text)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .strikethrough(todo.done, color: .secondary)
+                                                .foregroundStyle(todo.done ? .secondary : .primary)
+                                                .textSelection(.enabled)
+                                            if !todo.context.isEmpty || !todo.tsStr.isEmpty {
+                                                Text([todo.tsStr, todo.context].filter { !$0.isEmpty }.joined(separator: " · "))
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        Button {
+                                            vm.deleteMemoTodo(todo)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9, weight: .medium))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !vm.memoSnapshot.entries.isEmpty {
+                            if !vm.memoSnapshot.todos.isEmpty {
+                                Divider().opacity(0.35)
+                            }
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(String(localized: "TIMELINE NOTES"))
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                ForEach(vm.memoSnapshot.entries.prefix(15)) { entry in
+                                    HStack(alignment: .top, spacing: 7) {
+                                        Text(entry.tsStr)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 54, alignment: .leading)
+                                        Text(memoSourceLabel(entry.source))
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(entry.source == "screen" ? MSDesign.sky : MSDesign.emerald)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill((entry.source == "screen" ? MSDesign.sky : MSDesign.emerald).opacity(0.14)))
+                                        Text(entry.context.isEmpty ? entry.summary : "\(entry.summary) (\(entry.context))")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(14)
+        .frame(width: barWidth)
+        .background(drawerSurface(stroke: MSDesign.emerald.opacity(0.62)))
+    }
+
+    private func memoSourceLabel(_ source: String) -> String {
+        switch source {
+        case "screen": return String(localized: "Screen")
+        case "text": return String(localized: "Typed")
+        default: return String(localized: "Voice")
+        }
     }
 
     // MARK: - Screen Ink & Captions Drawer

@@ -17,11 +17,17 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidChangeActiveDisplay(_ displayId: CGDirectDisplayID)
     func sessionDidUpdateMicLevel(_ level: Float)
     func sessionDidReceiveError(code: String, message: String)
+    func sessionDidUpdateModeState(workMode: WorkMode, micOn: Bool, screenWatchOn: Bool, copilotTriggerMode: String)
+    func sessionDidReceiveMemoSnapshot(_ snapshot: MemoSnapshot)
+    func sessionDidReceiveMemoTranscript(_ text: String, final: Bool)
 }
 
 public extension SkydiveSessionDelegate {
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
     func sessionDidChangeActiveDisplay(_ displayId: CGDirectDisplayID) {}
+    func sessionDidUpdateModeState(workMode: WorkMode, micOn: Bool, screenWatchOn: Bool, copilotTriggerMode: String) {}
+    func sessionDidReceiveMemoSnapshot(_ snapshot: MemoSnapshot) {}
+    func sessionDidReceiveMemoTranscript(_ text: String, final: Bool) {}
 }
 
 /// Clean-room WebSocket + HTTP client connecting MiniSkydive macOS UI, ScreenCaptureEngine,
@@ -39,6 +45,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private var wsURL: URL
     private var driveMode: Bool = true
     private var wantLive: Bool = true
+    private var workMode: WorkMode = .act
+    private var wantScreenWatch: Bool = true
+    private var copilotTriggerMode: String = "smart"
     private var includeOwnWindows: Bool = false
     private var isStopped: Bool = true
     private var reconnectAttempt: Int = 0
@@ -74,10 +83,20 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    public func connect(liveOn: Bool, driveMode: Bool, includeOwnWindows: Bool) {
+    public func connect(
+        liveOn: Bool,
+        driveMode: Bool,
+        includeOwnWindows: Bool,
+        workMode: WorkMode = .act,
+        screenWatchOn: Bool = true,
+        copilotTriggerMode: String = "smart"
+    ) {
         self.wantLive = liveOn
         self.driveMode = driveMode
         self.includeOwnWindows = includeOwnWindows
+        self.workMode = workMode
+        self.wantScreenWatch = screenWatchOn
+        self.copilotTriggerMode = copilotTriggerMode
         self.isStopped = false
         self.reconnectAttempt = 0
         openSocket()
@@ -98,15 +117,55 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func setLive(_ enabled: Bool) {
-        wantLive = enabled
-        micCapture.isMuted = !enabled
-        if enabled && !isStopped {
+        updateSessionMode(
+            workMode: workMode,
+            micOn: enabled,
+            screenWatchOn: wantScreenWatch,
+            copilotTriggerMode: copilotTriggerMode
+        )
+    }
+
+    public func updateSessionMode(
+        workMode: WorkMode,
+        micOn: Bool,
+        screenWatchOn: Bool,
+        copilotTriggerMode: String = "smart"
+    ) {
+        self.workMode = workMode
+        self.wantLive = micOn
+        self.wantScreenWatch = screenWatchOn
+        self.copilotTriggerMode = copilotTriggerMode
+        micCapture.isMuted = !micOn
+        if micOn && !isStopped {
             micCapture.start()
-            sendJSON(type: "live.start", data: [:])
         } else {
-            speechOutput.stop()
-            sendJSON(type: "live.stop", data: [:])
+            micCapture.stop()
         }
+        if workMode == .memo || !micOn {
+            speechOutput.stop()
+        }
+        sendJSON(type: "session.mode.update", data: [
+            "work_mode": workMode.rawValue,
+            "mic_on": micOn,
+            "screen_watch_on": screenWatchOn,
+            "copilot_trigger_mode": copilotTriggerMode,
+        ])
+    }
+
+    public func sendMemoAction(_ action: String, todoId: String? = nil, done: Bool? = nil) {
+        var payload: [String: Any] = ["action": action]
+        if let todoId, !todoId.isEmpty {
+            payload["todo_id"] = todoId
+        }
+        if let done {
+            payload["done"] = done
+        }
+        sendJSON(type: "memo.action", data: payload)
+    }
+
+    public func sendUserKeyActivity() {
+        guard workMode == .copilot, wantScreenWatch, !isStopped else { return }
+        sendJSON(type: "input.user_activity", data: ["kind": "keydown"])
     }
 
     public func sendText(_ text: String) {
@@ -169,7 +228,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 ttsRate: (tts["rate"] as? NSNumber)?.doubleValue ?? 1.0,
                 ttsHasToken: (tts["has_api_key"] as? Bool) ?? false,
                 captureMaxEdge: (cap["max_edge"] as? Int) ?? 1280,
-                captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58
+                captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58,
+                workMode: WorkMode(rawValue: (obj["work_mode"] as? String ?? "act").lowercased()) ?? .act,
+                micEnabled: (obj["mic_enabled"] as? Bool) ?? true,
+                proactiveScreenWatch: (obj["proactive_screen_watch"] as? Bool) ?? true,
+                copilotTriggerMode: (obj["copilot_trigger_mode"] as? String) ?? "smart",
+                memoDir: (obj["memo_dir"] as? String) ?? "~/Documents/MiniSkydive-Notes"
             )
         } catch {
             return nil
@@ -198,7 +262,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         ttsVoice: String = "",
         ttsRate: Double = 1.0,
         ttsToken: String? = nil,
-        clearTTSToken: Bool = false
+        clearTTSToken: Bool = false,
+        workMode: WorkMode? = nil,
+        micEnabled: Bool? = nil,
+        proactiveScreenWatch: Bool? = nil,
+        copilotTriggerMode: String? = nil,
+        memoDir: String? = nil
     ) async -> Result<BackendRuntimeConfig, Error> {
         let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/config")
         var payload: [String: Any] = [
@@ -208,6 +277,13 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "virtual_cursor": virtualCursor,
             "display_target": displayTarget,
         ]
+        if let workMode { payload["work_mode"] = workMode.rawValue }
+        if let micEnabled { payload["mic_enabled"] = micEnabled }
+        if let proactiveScreenWatch { payload["proactive_screen_watch"] = proactiveScreenWatch }
+        if let copilotTriggerMode { payload["copilot_trigger_mode"] = copilotTriggerMode }
+        if let memoDir, !memoDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["memo_dir"] = memoDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if clearLLMToken {
             payload["token"] = ""
         } else if let tok = llmToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
@@ -375,6 +451,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "modes": ["drive", "dry-run"],
             "displays": displays,
             "capabilities": caps,
+            "work_mode": workMode.rawValue,
+            "mic_on": wantLive,
+            "screen_watch_on": wantScreenWatch,
+            "copilot_trigger_mode": copilotTriggerMode,
         ])
     }
 
@@ -551,6 +631,41 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         return nil
     }
 
+    public static func parseMemoSnapshot(from d: [String: Any]) -> MemoSnapshot {
+        let rawTodos = d["todos"] as? [[String: Any]] ?? []
+        let todos: [MemoTodoItem] = rawTodos.compactMap { item in
+            guard let id = item["id"] as? String, let text = item["text"] as? String else { return nil }
+            return MemoTodoItem(
+                id: id,
+                text: text,
+                done: (item["done"] as? Bool) ?? false,
+                tsStr: (item["ts_str"] as? String) ?? "",
+                context: (item["context"] as? String) ?? ""
+            )
+        }
+        let rawEntries = d["entries"] as? [[String: Any]] ?? []
+        let entries: [MemoTimelineItem] = rawEntries.compactMap { item in
+            guard let id = item["id"] as? String, let summary = item["summary"] as? String else { return nil }
+            return MemoTimelineItem(
+                id: id,
+                summary: summary,
+                source: (item["source"] as? String) ?? "voice",
+                tsStr: (item["ts_str"] as? String) ?? "",
+                context: (item["context"] as? String) ?? ""
+            )
+        }
+        return MemoSnapshot(
+            date: (d["date"] as? String) ?? "",
+            memoDir: (d["memo_dir"] as? String) ?? "",
+            markdownPath: (d["markdown_path"] as? String) ?? "",
+            pendingTodos: (d["pending_todos"] as? Int) ?? todos.filter { !$0.done }.count,
+            totalTodos: (d["total_todos"] as? Int) ?? todos.count,
+            todos: todos,
+            entries: entries,
+            markdown: (d["markdown"] as? String) ?? ""
+        )
+    }
+
     private func handleIncomingJSON(_ rawText: String) {
         guard let data = rawText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -564,21 +679,44 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             sessionId = (d["session"] as? String) ?? ""
             notifyMain { $0.sessionDidChangeConnection(.connected, detail: d["provider"] as? String) }
             Task { await screenCapture.start(includeOwnWindows: includeOwnWindows) }
-            if wantLive {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isStopped, self.wantLive else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isStopped else { return }
+                if self.wantLive {
                     self.micCapture.isMuted = false
                     self.micCapture.start()
-                    self.sendJSON(type: "live.start", data: [:])
+                } else {
+                    self.micCapture.isMuted = true
+                    self.micCapture.stop()
                 }
             }
+
+        case "session.mode.state":
+            let wm = WorkMode(rawValue: ((d["work_mode"] as? String) ?? "act").lowercased()) ?? .act
+            let micOn = (d["mic_on"] as? Bool) ?? wantLive
+            let watchOn = (d["screen_watch_on"] as? Bool) ?? wantScreenWatch
+            let trig = (d["copilot_trigger_mode"] as? String) ?? copilotTriggerMode
+            workMode = wm
+            wantLive = micOn
+            wantScreenWatch = watchOn
+            copilotTriggerMode = trig
+            micCapture.isMuted = !micOn
+            if micOn && !isStopped {
+                micCapture.start()
+            } else {
+                micCapture.stop()
+            }
+            notifyMain { $0.sessionDidUpdateModeState(workMode: wm, micOn: micOn, screenWatchOn: watchOn, copilotTriggerMode: trig) }
+
+        case "memo.updated":
+            let snap = Self.parseMemoSnapshot(from: d)
+            notifyMain { $0.sessionDidReceiveMemoSnapshot(snap) }
 
         case "computer.label.updated":
             let label = (d["label"] as? String) ?? "Idle"
             let detail = d["detail"] as? String
             let phase: AgentPhase = {
                 switch label.lowercased() {
-                case "listening": return .listening
+                case "listening", "memo", "co-pilot", "watching": return .listening
                 case "working", "thinking", "acting": return .working
                 case "paused": return .paused
                 case "error": return .error
@@ -588,10 +726,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             notifyMain { $0.sessionDidUpdatePhase(phase, label: label, detail: detail) }
 
         case "live.state":
-            let on = (d["on"] as? Bool) ?? false
+            let on = (d["mic_on"] as? Bool) ?? (d["on"] as? Bool) ?? false
             wantLive = on
             micCapture.isMuted = !on
-            if on { micCapture.start() }
+            if on { micCapture.start() } else { micCapture.stop() }
             notifyMain { $0.sessionDidChangeLiveState(on, provider: d["provider"] as? String) }
 
         case "live.activity":
@@ -601,8 +739,13 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         case "live.transcript":
             let text = (d["text"] as? String) ?? ""
             let isFinal = (d["final"] as? Bool) ?? true
+            let memoSilent = (d["memo_silent"] as? Bool) ?? false
             if !text.isEmpty {
-                notifyMain { $0.sessionDidReceiveTranscript(text, final: isFinal) }
+                if memoSilent {
+                    notifyMain { $0.sessionDidReceiveMemoTranscript(text, final: isFinal) }
+                } else {
+                    notifyMain { $0.sessionDidReceiveTranscript(text, final: isFinal) }
+                }
             }
 
         case "say":

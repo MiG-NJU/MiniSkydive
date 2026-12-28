@@ -297,6 +297,39 @@ struct SettingsWindowView: View {
                 }
             }
 
+            Section("Interaction Mode & Screen Co-Pilot") {
+                Picker("Work Mode", selection: Binding(
+                    get: { vm.workMode },
+                    set: { vm.selectWorkMode($0) }
+                )) {
+                    Text("Voice & Act (Standard)").tag(WorkMode.act)
+                    Text("Silent Memo (Listen & Log Only)").tag(WorkMode.memo)
+                    Text("Screen Co-Pilot (Mic Off · Watch & Act)").tag(WorkMode.copilot)
+                }
+                Toggle("Enable Microphone Listening", isOn: Binding(
+                    get: { vm.liveEnabled },
+                    set: { vm.setLive($0) }
+                ))
+                Toggle("Enable Live Screen & Typing Watch", isOn: Binding(
+                    get: { vm.screenWatchEnabled },
+                    set: { vm.setScreenWatch($0) }
+                ))
+                Picker("Co-Pilot Screen Trigger", selection: Binding(
+                    get: { vm.copilotTriggerMode },
+                    set: { vm.setCopilotTriggerMode($0) }
+                )) {
+                    Text("Smart Co-Pilot (Respond to on-screen typing & workflow)").tag("smart")
+                    Text("Prefix Only (Require @ai or /ai typed on screen)").tag("prefix")
+                }
+                HStack {
+                    TextField("Memo Save Folder", text: $vm.memoDir)
+                        .font(.system(.body, design: .monospaced))
+                        .onSubmit { vm.applyMemoDir() }
+                    Button("Apply") { vm.applyMemoDir() }
+                    Button("Open Notes") { vm.openMemoFile() }
+                }
+            }
+
             Section("Behavior") {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)

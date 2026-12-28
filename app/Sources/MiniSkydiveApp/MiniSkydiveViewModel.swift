@@ -29,6 +29,12 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var phaseLabel: String = "Listening"
     @Published var phaseDetail: String? = nil
     @Published var liveEnabled: Bool = true
+    @Published var screenWatchEnabled: Bool = true
+    @Published var workMode: WorkMode = .act
+    @Published var copilotTriggerMode: String = "smart" // "smart" | "prefix"
+    @Published var memoDir: String = "~/Documents/MiniSkydive-Notes"
+    @Published var memoSnapshot: MemoSnapshot = MemoSnapshot()
+    @Published var liveMemoTranscript: String = ""
     @Published var isSpeaking: Bool = false
     @Published var micLevel: Float = 0
     @Published var draftText: String = ""
@@ -153,6 +159,17 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
+        let savedModeRaw = defaults.string(forKey: "ms.saved.workMode") ?? "act"
+        let initialMode = WorkMode(rawValue: savedModeRaw) ?? .act
+        self.workMode = initialMode
+        self.liveEnabled = defaults.object(forKey: "ms.saved.micEnabled") == nil
+            ? (initialMode != .copilot)
+            : defaults.bool(forKey: "ms.saved.micEnabled")
+        self.screenWatchEnabled = defaults.object(forKey: "ms.saved.screenWatch") == nil
+            ? true
+            : defaults.bool(forKey: "ms.saved.screenWatch")
+        self.copilotTriggerMode = defaults.string(forKey: "ms.saved.copilotTriggerMode") ?? "smart"
+        self.memoDir = defaults.string(forKey: "ms.saved.memoDir") ?? "~/Documents/MiniSkydive-Notes"
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
@@ -296,6 +313,13 @@ final class MiniSkydiveViewModel: ObservableObject {
         if let savedDT = defaults.string(forKey: "ms.saved.displayTarget"), !savedDT.isEmpty {
             env["SKYDIVE_DISPLAY_TARGET"] = savedDT
         }
+        env["SKYDIVE_WORK_MODE"] = workMode.rawValue
+        env["SKYDIVE_MIC_ENABLED"] = liveEnabled ? "1" : "0"
+        env["SKYDIVE_SCREEN_WATCH"] = screenWatchEnabled ? "1" : "0"
+        env["SKYDIVE_COPILOT_TRIGGER"] = copilotTriggerMode
+        if !memoDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            env["SKYDIVE_MEMO_DIR"] = memoDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if let savedASREndpoint = defaults.string(forKey: "ms.saved.asrEndpoint"), !savedASREndpoint.isEmpty {
             env["SKYDIVE_ASR_URL"] = savedASREndpoint
         }
@@ -336,7 +360,10 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.session.connect(
                     liveOn: self.liveEnabled,
                     driveMode: self.driveMode,
-                    includeOwnWindows: self.letModelSeeOwnWindow
+                    includeOwnWindows: self.letModelSeeOwnWindow,
+                    workMode: self.workMode,
+                    screenWatchOn: self.screenWatchEnabled,
+                    copilotTriggerMode: self.copilotTriggerMode
                 )
             case .failed(let msg):
                 self.connection = .unreachable
@@ -349,6 +376,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         Task { await syncDeviceFromBackend(scanADB: false) }
         Task { await refreshAvailableDisplays() }
         Task { await refreshASRProfiles() }
+        Task { await refreshMemosFromBackend() }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
         llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
@@ -369,8 +397,19 @@ final class MiniSkydiveViewModel: ObservableObject {
         ttsVoice = cfg.ttsVoice
         ttsRate = cfg.ttsRate
         hasSavedTTSToken = cfg.ttsHasToken || (KeychainStore.load(account: ttsKeyAccount) != nil)
+        if !cfg.memoDir.isEmpty {
+            memoDir = cfg.memoDir
+        }
         session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
         session.screenCapture.updateDisplayTarget(cfg.displayTarget)
+    }
+
+    func refreshMemosFromBackend() async {
+        let url = backendHTTPBase.appendingPathComponent("v1/memos")
+        guard let (data, resp) = try? await URLSession.shared.data(from: url),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        self.memoSnapshot = SkydiveSessionClient.parseMemoSnapshot(from: obj)
     }
 
     func refreshAvailableDisplays() async {
@@ -656,11 +695,136 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     func setLive(_ enabled: Bool) {
         liveEnabled = enabled
-        session.setLive(enabled)
+        defaults.set(enabled, forKey: "ms.saved.micEnabled")
         if !enabled {
             isSpeaking = false
             micLevel = 0
+        } else {
+            proactivelyRequestMicIfNeeded()
         }
+        pushSessionModeUpdate()
+        refreshPermissions()
+    }
+
+    func toggleScreenWatch() {
+        setScreenWatch(!screenWatchEnabled)
+    }
+
+    func setScreenWatch(_ enabled: Bool) {
+        screenWatchEnabled = enabled
+        defaults.set(enabled, forKey: "ms.saved.screenWatch")
+        pushSessionModeUpdate()
+        refreshPermissions()
+    }
+
+    func selectWorkMode(_ newMode: WorkMode) {
+        guard workMode != newMode else { return }
+        workMode = newMode
+        defaults.set(newMode.rawValue, forKey: "ms.saved.workMode")
+        switch newMode {
+        case .memo:
+            // Silent Memo Mode: stop any active GUI action, hide bubbles, ensure Mic is ON to listen
+            stopCurrentTask()
+            dismissBubble()
+            liveMemoTranscript = ""
+            if !liveEnabled {
+                liveEnabled = true
+                defaults.set(true, forKey: "ms.saved.micEnabled")
+            }
+            proactivelyRequestMicIfNeeded()
+        case .copilot:
+            // Screen Co-Pilot Mode: automatically mute Mic, enable Screen Watch & Desktop Control
+            liveEnabled = false
+            defaults.set(false, forKey: "ms.saved.micEnabled")
+            isSpeaking = false
+            micLevel = 0
+            screenWatchEnabled = true
+            defaults.set(true, forKey: "ms.saved.screenWatch")
+            if !driveMode {
+                driveMode = true
+            }
+            proactivelyRequestAccessibilityIfNeeded()
+        case .act:
+            if !liveEnabled {
+                liveEnabled = true
+                defaults.set(true, forKey: "ms.saved.micEnabled")
+            }
+            proactivelyRequestMicIfNeeded()
+            proactivelyRequestAccessibilityIfNeeded()
+        }
+        pushSessionModeUpdate()
+        refreshPermissions()
+    }
+
+    func setCopilotTriggerMode(_ trig: String) {
+        let cleaned = (trig == "prefix") ? "prefix" : "smart"
+        copilotTriggerMode = cleaned
+        defaults.set(cleaned, forKey: "ms.saved.copilotTriggerMode")
+        pushSessionModeUpdate()
+    }
+
+    func applyMemoDir() {
+        let cleaned = memoDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        defaults.set(cleaned, forKey: "ms.saved.memoDir")
+        let url = backendHTTPBase.appendingPathComponent("v1/config")
+        Task {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["memo_dir": cleaned])
+            _ = try? await URLSession.shared.data(for: req)
+            await refreshMemosFromBackend()
+        }
+    }
+
+    func pushSessionModeUpdate() {
+        session.updateSessionMode(
+            workMode: workMode,
+            micOn: liveEnabled,
+            screenWatchOn: screenWatchEnabled,
+            copilotTriggerMode: copilotTriggerMode
+        )
+    }
+
+    func toggleMemoTodo(_ item: MemoTodoItem) {
+        let nextDone = !item.done
+        if let idx = memoSnapshot.todos.firstIndex(where: { $0.id == item.id }) {
+            memoSnapshot.todos[idx].done = nextDone
+            memoSnapshot.pendingTodos = memoSnapshot.todos.filter { !$0.done }.count
+        }
+        session.sendMemoAction("toggle", todoId: item.id, done: nextDone)
+    }
+
+    func deleteMemoTodo(_ item: MemoTodoItem) {
+        memoSnapshot.todos.removeAll { $0.id == item.id }
+        memoSnapshot.pendingTodos = memoSnapshot.todos.filter { !$0.done }.count
+        memoSnapshot.totalTodos = memoSnapshot.todos.count
+        session.sendMemoAction("delete", todoId: item.id)
+    }
+
+    func clearMemos() {
+        session.sendMemoAction("clear")
+    }
+
+    func copyMemoMarkdown() {
+        let md = memoSnapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !md.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(md, forType: .string)
+    }
+
+    func openMemoFile() {
+        let mdPath = memoSnapshot.markdownPath
+        if !mdPath.isEmpty, FileManager.default.fileExists(atPath: mdPath) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: mdPath))
+            return
+        }
+        let dirStr = (memoSnapshot.memoDir.isEmpty ? memoDir : memoSnapshot.memoDir) as NSString
+        let expanded = dirStr.expandingTildeInPath
+        try? FileManager.default.createDirectory(atPath: expanded, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: expanded, isDirectory: true))
     }
 
     func submitDraft() {
@@ -706,7 +870,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         screenCaptureBlocked = !hasScreenPermission || session.screenCapture.permissionDenied
         micCaptureBlocked = liveEnabled && !hasMicPermission
         micSilentWarning = liveEnabled && hasMicPermission && session.micCapture.isDeliveringZeroSilence
-        accessibilityBlocked = driveMode && !hasAccessibilityPermission
+        accessibilityBlocked = (driveMode && workMode != .memo) && !hasAccessibilityPermission
         if !screenCaptureBlocked && !micCaptureBlocked && !micSilentWarning && !accessibilityBlocked {
             permissionBannerDismissed = false
         }
@@ -836,6 +1000,9 @@ final class MiniSkydiveViewModel: ObservableObject {
         hotkeys.onToggleDrawMode = { [weak self] in
             Task { @MainActor [weak self] in self?.overlay.toggleDrawMode() }
         }
+        hotkeys.onPhysicalKeyActivity = { [weak self] in
+            Task { @MainActor [weak self] in self?.session.sendUserKeyActivity() }
+        }
         hotkeys.onEscapePressed = { [weak self] isDouble in
             Task { @MainActor in
                 guard let self else { return }
@@ -892,6 +1059,41 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
                 self.isSpeaking = false
                 self.micLevel = 0
             }
+            self.refreshPermissions()
+        }
+    }
+
+    nonisolated func sessionDidUpdateModeState(workMode: WorkMode, micOn: Bool, screenWatchOn: Bool, copilotTriggerMode: String) {
+        Task { @MainActor in
+            self.workMode = workMode
+            self.liveEnabled = micOn
+            self.screenWatchEnabled = screenWatchOn
+            self.copilotTriggerMode = copilotTriggerMode
+            if !micOn {
+                self.isSpeaking = false
+                self.micLevel = 0
+            }
+            self.refreshPermissions()
+        }
+    }
+
+    nonisolated func sessionDidReceiveMemoSnapshot(_ snapshot: MemoSnapshot) {
+        Task { @MainActor in
+            self.memoSnapshot = snapshot
+        }
+    }
+
+    nonisolated func sessionDidReceiveMemoTranscript(_ text: String, final: Bool) {
+        Task { @MainActor in
+            self.liveMemoTranscript = text
+            if final {
+                let captured = text
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    if self?.liveMemoTranscript == captured {
+                        self?.liveMemoTranscript = ""
+                    }
+                }
+            }
         }
     }
 
@@ -903,6 +1105,10 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
 
     nonisolated func sessionDidReceiveTranscript(_ text: String, final: Bool) {
         Task { @MainActor in
+            guard self.workMode != .memo else {
+                self.liveMemoTranscript = text
+                return
+            }
             let useCaption = self.routeRepliesToCaptions && text.count <= 140
             if useCaption {
                 self.overlay.showCaption(text, ttlMs: final ? 4500 : nil, isTranscript: true)
@@ -916,6 +1122,7 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
 
     nonisolated func sessionDidReceiveReply(_ text: String) {
         Task { @MainActor in
+            guard self.workMode != .memo else { return }
             let useCaption = self.routeRepliesToCaptions && text.count <= 180
             if useCaption {
                 self.overlay.showCaption(text, ttlMs: 8000, isTranscript: false)
