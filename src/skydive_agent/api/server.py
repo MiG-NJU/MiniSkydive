@@ -214,6 +214,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "display_target": rt.cfg.agent.display_target,
+                "work_mode": rt.cfg.agent.work_mode,
+                "mic_enabled": bool(rt.cfg.agent.mic_enabled),
+                "proactive_screen_watch": bool(rt.cfg.agent.proactive_screen_watch),
+                "copilot_trigger_mode": rt.cfg.agent.copilot_trigger_mode,
+                "memo_dir": str(rt.memos.root_dir),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -322,6 +327,13 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if disp_in is None and isinstance(body.get("agent"), dict):
             disp_in = body["agent"].get("display_target")
 
+        agent_in = dict(body.get("agent")) if isinstance(body.get("agent"), dict) else {}
+        work_mode_in = body.get("work_mode", agent_in.get("work_mode"))
+        mic_enabled_in = body.get("mic_enabled", agent_in.get("mic_enabled"))
+        screen_watch_in = body.get("proactive_screen_watch", body.get("screen_watch_on", agent_in.get("proactive_screen_watch")))
+        copilot_trig_in = body.get("copilot_trigger_mode", agent_in.get("copilot_trigger_mode"))
+        memo_dir_in = body.get("memo_dir", agent_in.get("memo_dir"))
+
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         asr_mode = asr_in["mode"].strip() if isinstance(asr_in.get("mode"), str) else ""
         profile = asr_in["local_profile"].strip() if isinstance(asr_in.get("local_profile"), str) else ""
@@ -330,6 +342,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if isinstance(work_mode_in, str) and work_mode_in.strip().lower() in ("act", "memo", "copilot"):
+                r.cfg.agent.work_mode = work_mode_in.strip().lower()
+            if isinstance(mic_enabled_in, bool):
+                r.cfg.agent.mic_enabled = mic_enabled_in
+            if isinstance(screen_watch_in, bool):
+                r.cfg.agent.proactive_screen_watch = screen_watch_in
+            if isinstance(copilot_trig_in, str) and copilot_trig_in.strip().lower() in ("smart", "prefix"):
+                r.cfg.agent.copilot_trigger_mode = copilot_trig_in.strip().lower()
+            if isinstance(memo_dir_in, str) and memo_dir_in.strip():
+                r.cfg.agent.memo_dir = memo_dir_in.strip()
+                r.memos.set_memo_dir(r.cfg.agent.memo_dir)
             if isinstance(disp_in, (str, int)) and str(disp_in).strip():
                 val_dt = str(disp_in).strip()
                 set_default_display_target(val_dt)
@@ -392,6 +415,20 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.tts.api_key_value = val
                 r.cfg.tts.api_key_cleared = val == ""
         for sess in list(sessions._app_sessions.values()):
+            if isinstance(work_mode_in, str) and work_mode_in.strip().lower() in ("act", "memo", "copilot"):
+                sess.work_mode = work_mode_in.strip().lower()
+                sess._explicit_decoupled_controls = True
+            if isinstance(mic_enabled_in, bool):
+                sess.mic_on = mic_enabled_in
+                sess._explicit_decoupled_controls = True
+            if isinstance(screen_watch_in, bool):
+                sess.screen_watch_on = screen_watch_in
+                sess._explicit_decoupled_controls = True
+            if isinstance(copilot_trig_in, str) and copilot_trig_in.strip().lower() in ("smart", "prefix"):
+                sess.copilot_trigger_mode = copilot_trig_in.strip().lower()
+            if sess._explicit_decoupled_controls:
+                sess.live_on = sess.mic_on or sess.screen_watch_on
+                await sess.emit_mode_state()
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
@@ -782,6 +819,41 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             await sess.interrupt_tts("api_tts_stop")
         return JSONResponse({"ok": True})
 
+    async def get_memos(_req: Request) -> JSONResponse:
+        return JSONResponse(rt.memos.snapshot())
+
+    async def add_memo(req: Request) -> JSONResponse:
+        body = await req.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return JSONResponse({"error": "missing non-empty text"}, status_code=400)
+        source = str(body.get("source") or "text").strip()
+        snap = await rt.submit_memo_utterance(text, source=source)
+        for sess in list(sessions._app_sessions.values()):
+            await sess.emit("memo.updated", **snap)
+        return JSONResponse(snap)
+
+    async def toggle_memo_todo(req: Request) -> JSONResponse:
+        body = await req.json()
+        todo_id = str(body.get("todo_id") or "").strip()
+        if not todo_id:
+            return JSONResponse({"error": "missing todo_id"}, status_code=400)
+        action = str(body.get("action") or "toggle").strip().lower()
+        if action == "delete":
+            snap = rt.memos.delete_todo(todo_id)
+        else:
+            done_val = body.get("done") if isinstance(body.get("done"), bool) else None
+            snap = rt.memos.toggle_todo(todo_id, done_val)
+        for sess in list(sessions._app_sessions.values()):
+            await sess.emit("memo.updated", **snap)
+        return JSONResponse(snap)
+
+    async def clear_memos(_req: Request) -> JSONResponse:
+        snap = rt.memos.clear_today()
+        for sess in list(sessions._app_sessions.values()):
+            await sess.emit("memo.updated", **snap)
+        return JSONResponse(snap)
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
@@ -796,6 +868,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/asr/models", get_asr_models, methods=["GET"]),
             Route("/v1/asr/models/select", select_asr_model, methods=["POST"]),
             Route("/v1/tts/stop", stop_tts, methods=["POST"]),
+            Route("/v1/memos", get_memos, methods=["GET"]),
+            Route("/v1/memos", add_memo, methods=["POST"]),
+            Route("/v1/memos/toggle", toggle_memo_todo, methods=["POST"]),
+            Route("/v1/memos/clear", clear_memos, methods=["POST"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),

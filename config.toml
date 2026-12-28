@@ -93,6 +93,13 @@ dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
 auto_capture_screen = true
+# Work mode: "act" (standard voice/text action) | "memo" (silent note-taking, no reply/action) | "copilot" (mic-off visual screen & typing co-pilot)
+work_mode = "act"
+mic_enabled = true
+copilot_trigger_mode = "smart"  # "smart" | "prefix" (@ai / /ai on-screen cue)
+copilot_typing_pause_s = 1.15
+memo_dir = "~/Documents/MiniSkydive-Notes"
+memo_watch_interval_s = 12.0
 # Continuous visual screen-change trigger (audio + vision dual-driven)
 proactive_screen_watch = true
 watch_min_interval_s = 0.6

@@ -13,22 +13,49 @@ import threading
 import time
 from typing import Callable
 
-SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD"
+SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD" (Python executor)
+SWIFT_SYNTHETIC_EVENT_TAG = 0x05C7D1FE  # Swift QuartzActionExecutor
 _ESC_KEYCODE = 53
+_MODIFIER_KEYCODES = frozenset({54, 55, 56, 57, 58, 59, 60, 61, 62, 63})
+
+
+def physical_input_idle_seconds() -> tuple[float, float]:
+    """Return `(key_idle_s, pointer_idle_s)` from OS HID state without requiring Accessibility permissions.
+
+    Returns `(999.0, 999.0)` on unsupported platforms so callers never block unexpectedly.
+    """
+    if sys.platform == "darwin":
+        try:
+            import Quartz
+
+            src = Quartz.kCGEventSourceStateHIDSystemState
+            key_idle = float(Quartz.CGEventSourceSecondsSinceLastEventType(src, Quartz.kCGEventKeyDown))
+            ptr_idle = min(
+                float(Quartz.CGEventSourceSecondsSinceLastEventType(src, Quartz.kCGEventMouseMoved)),
+                float(Quartz.CGEventSourceSecondsSinceLastEventType(src, Quartz.kCGEventLeftMouseDown)),
+                float(Quartz.CGEventSourceSecondsSinceLastEventType(src, Quartz.kCGEventRightMouseDown)),
+                float(Quartz.CGEventSourceSecondsSinceLastEventType(src, Quartz.kCGEventScrollWheel)),
+            )
+            return max(0.0, key_idle), max(0.0, ptr_idle)
+        except Exception:
+            return 999.0, 999.0
+    return 999.0, 999.0
 
 
 class GlobalEscMonitor:
-    """Listens globally for physical Escape presses on macOS without blocking OS input."""
+    """Listens globally for physical Escape presses (and optional physical typing timestamps) on macOS."""
 
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
         on_esc: Callable[[bool], None],
         *,
+        on_physical_key: Callable[[], None] | None = None,
         double_window_s: float = 0.65,
     ) -> None:
         self._loop = loop
         self._on_esc = on_esc
+        self._on_physical_key = on_physical_key
         self._double_window_s = double_window_s
         self._thread: threading.Thread | None = None
         self._runloop: object | None = None
@@ -62,11 +89,14 @@ class GlobalEscMonitor:
                             return event
                         if ev_type != Quartz.kCGEventKeyDown:
                             return event
+                        tag = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData))
+                        if tag in (SYNTHETIC_EVENT_TAG, SWIFT_SYNTHETIC_EVENT_TAG):
+                            return event
                         keycode = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
                         if keycode != _ESC_KEYCODE:
-                            return event
-                        tag = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData))
-                        if tag == SYNTHETIC_EVENT_TAG:
+                            if self._on_physical_key is not None and keycode not in _MODIFIER_KEYCODES:
+                                if not self._loop.is_closed():
+                                    self._loop.call_soon_threadsafe(self._on_physical_key)
                             return event
                         now = time.monotonic()
                         is_double = (now - self._last_esc_ts) <= self._double_window_s

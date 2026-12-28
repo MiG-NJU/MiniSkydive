@@ -26,7 +26,7 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from ..actions.esc_monitor import GlobalEscMonitor
+from ..actions.esc_monitor import GlobalEscMonitor, physical_input_idle_seconds
 from ..actions.executor import (
     ActionExecutor,
     MacOSExecutor,
@@ -571,6 +571,18 @@ class SkydiveAppSession:
         self.client_state: dict[str, Any] = {}
 
         self.live_on: bool = True
+        self.work_mode: str = str(base_runtime.cfg.agent.work_mode or "act").strip().lower()
+        if self.work_mode not in ("act", "memo", "copilot"):
+            self.work_mode = "act"
+        self.mic_on: bool = bool(base_runtime.cfg.agent.mic_enabled)
+        self.screen_watch_on: bool = bool(base_runtime.cfg.agent.proactive_screen_watch)
+        self.copilot_trigger_mode: str = str(base_runtime.cfg.agent.copilot_trigger_mode or "smart").strip().lower()
+        self._explicit_decoupled_controls: bool = False
+        self._last_physical_key_at: float = 0.0
+        self._typing_pending_copilot: bool = False
+        self._last_memo_watch_at: float = 0.0
+        self._memo_tasks: set[asyncio.Task[Any]] = set()
+        self._copilot_typing_task: asyncio.Task[Any] | None = None
         self._ptt_audio = bytearray()
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
@@ -642,10 +654,33 @@ class SkydiveAppSession:
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
                 frame_retention=frame_retention_from_config(cfg.context),
             ),
+            memos=base_runtime.memos,
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
         )
         self.runtime.on_event(self._on_runtime_event)
+
+    def _resting_label(self) -> str:
+        if self.work_mode == "memo":
+            return "Memo" if (self.mic_on or self.screen_watch_on) else "Paused"
+        if self.work_mode == "copilot":
+            if self.screen_watch_on:
+                return "Co-Pilot"
+            return "Listening" if self.mic_on else "Paused"
+        if self.mic_on:
+            return "Listening"
+        if self.screen_watch_on and self._explicit_decoupled_controls:
+            return "Watching"
+        return "Idle"
+
+    async def emit_mode_state(self) -> None:
+        await self.emit(
+            "session.mode.state",
+            work_mode=self.work_mode,
+            mic_on=self.mic_on,
+            screen_watch_on=self.screen_watch_on,
+            copilot_trigger_mode=self.copilot_trigger_mode,
+        )
 
     def _now(self) -> float:
         return round(time.monotonic() - self._t0, 6)
@@ -1055,11 +1090,13 @@ class SkydiveAppSession:
                 self._step_fast_said = False
                 if dec.get("should_continue") and not dec.get("task_completed"):
                     await self.set_label("Working", detail="Action")
+            elif ev.type == "memo.updated":
+                await self.emit("memo.updated", **ev.data)
             elif ev.type == "task.completed":
                 status = str(ev.data.get("status", "completed"))
                 if status in ("early_acted", "early_noop"):
                     if self.runtime._state != "running" and self._asr_in_flight == 0:
-                        await self.set_label("Listening" if self.live_on else "Idle")
+                        await self.set_label(self._resting_label())
                     return
                 outcome_map = {
                     "completed": "completed",
@@ -1074,7 +1111,7 @@ class SkydiveAppSession:
                     outcome=mapped_outcome,
                     reason=status,
                 )
-                await self.set_label("Listening" if self.live_on else "Idle")
+                await self.set_label(self._resting_label())
             elif ev.type == "task.stopped":
                 stop_reason = str(ev.data.get("reason") or "user_stop")
                 stop_outcome = (
@@ -1084,7 +1121,7 @@ class SkydiveAppSession:
                 )
                 await self._close_active_tasks("stopped", outcome=stop_outcome, reason=stop_reason)
                 if stop_reason not in ("superseded_by_new_input", "superseded_by_partial_speech"):
-                    await self.set_label("Listening" if self.live_on else "Paused")
+                    await self.set_label(self._resting_label() if (self.mic_on or self.screen_watch_on) else "Paused")
             elif ev.type == "error":
                 stage = str(ev.data.get("stage", "runtime"))
                 msg = str(ev.data.get("message") or "Unknown error")[:200]
@@ -1092,7 +1129,7 @@ class SkydiveAppSession:
                 await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
-                    await self.set_label("Listening" if self.live_on else "Idle")
+                    await self.set_label(self._resting_label())
         except Exception:
             pass
 
@@ -1187,6 +1224,9 @@ class SkydiveAppSession:
                     return
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+                if self.work_mode == "memo":
+                    await self.emit("live.transcript", role="user", text=partial, final=False, memo_silent=True)
+                    return
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
@@ -1235,6 +1275,31 @@ class SkydiveAppSession:
         t = asyncio.create_task(_run_partial())
         self._partial_asr_task = t
 
+    def _spawn_memo_ingest(self, text: str, *, source: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        async def _run_memo() -> None:
+            try:
+                await self.set_label("Memo", detail="Saving")
+                frame = self.latest_app_frame
+                if frame is None and not self.runtime.cfg.agent.dry_run:
+                    try:
+                        frame = await asyncio.to_thread(self._provide_latest_frame, self.latest_app_seq + 1)
+                    except Exception:
+                        frame = None
+                await self.runtime.submit_memo_utterance(cleaned, source=source, frame=frame)
+            except Exception as exc:
+                print(f"[MEMO WARN] {exc}", flush=True)
+            finally:
+                if self.runtime.is_idle:
+                    await self.set_label(self._resting_label())
+
+        t = asyncio.create_task(_run_memo())
+        self._memo_tasks.add(t)
+        t.add_done_callback(self._memo_tasks.discard)
+
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
@@ -1247,6 +1312,11 @@ class SkydiveAppSession:
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
+                    if self.work_mode == "memo":
+                        await self.emit("live.transcript", role="user", text=transcript, final=True, memo_silent=True)
+                        if cancel_gen == self._speech_cancel_gen:
+                            self._spawn_memo_ingest(transcript, source="voice")
+                        return
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
@@ -1255,7 +1325,7 @@ class SkydiveAppSession:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
                     self.runtime.set_soft_pause(False)
-                    await self.set_label("Listening" if self.live_on else "Idle")
+                    await self.set_label(self._resting_label())
             except Exception as exc:
                 if cancel_gen != self._speech_cancel_gen:
                     return
@@ -1266,7 +1336,7 @@ class SkydiveAppSession:
                     code="audio",
                     message=f"Voice transcription unavailable: {str(exc)[:100]}",
                 )
-                await self.set_label("Listening" if self.live_on else "Idle")
+                await self.set_label(self._resting_label())
 
         def done(task: asyncio.Task[Any]) -> None:
             self._asr_tasks.discard(task)
@@ -1310,8 +1380,8 @@ class SkydiveAppSession:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
-            if self.live_on:
-                if self._realtime_active():
+            if self.mic_on:
+                if self._realtime_active() and self.work_mode != "memo":
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
                     return
                 pcm16k = resample_pcm16(payload, 24000, self.runtime.cfg.vad.sample_rate)
@@ -1331,7 +1401,8 @@ class SkydiveAppSession:
                     return
                 for ev in self.runtime.vad.feed(pcm16k):
                     if ev.kind == "speech_start":
-                        await self.interrupt_tts("voice_barge_in")
+                        if self.work_mode != "memo":
+                            await self.interrupt_tts("voice_barge_in")
                         self._utterance_gen += 1
                         self._last_partial_text = ""
                         self._early_acted_count = 0
@@ -1341,10 +1412,10 @@ class SkydiveAppSession:
                         self._cancel_partial_asr()
                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
-                        if self.runtime._state in ("running", "watching"):
+                        if self.work_mode != "memo" and self.runtime._state in ("running", "watching"):
                             self.runtime.set_soft_pause(True)
                         await self.emit("live.activity", who="user", active=True)
-                        await self.set_label("Listening")
+                        await self.set_label("Memo" if self.work_mode == "memo" else "Listening")
                     elif ev.kind == "speech_partial":
                         self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
                     elif ev.kind == "speech_end":
@@ -1387,8 +1458,27 @@ class SkydiveAppSession:
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
-                if not self.live_on:
+                self.mic_on = d["live"]
+                if not d["live"]:
+                    self.screen_watch_on = False
                     self.status_label = "Paused"
+            has_decoupled_handshake = any(k in d for k in ("work_mode", "mic_on", "screen_watch_on"))
+            if has_decoupled_handshake:
+                self._explicit_decoupled_controls = True
+                if isinstance(d.get("work_mode"), str) and d["work_mode"].strip().lower() in ("act", "memo", "copilot"):
+                    self.work_mode = d["work_mode"].strip().lower()
+                    self.runtime.cfg.agent.work_mode = self.work_mode
+                if isinstance(d.get("mic_on"), bool):
+                    self.mic_on = d["mic_on"]
+                    self.runtime.cfg.agent.mic_enabled = self.mic_on
+                if isinstance(d.get("screen_watch_on"), bool):
+                    self.screen_watch_on = d["screen_watch_on"]
+                    self.runtime.cfg.agent.proactive_screen_watch = self.screen_watch_on
+                if isinstance(d.get("copilot_trigger_mode"), str) and d["copilot_trigger_mode"].strip().lower() in ("smart", "prefix"):
+                    self.copilot_trigger_mode = d["copilot_trigger_mode"].strip().lower()
+                    self.runtime.cfg.agent.copilot_trigger_mode = self.copilot_trigger_mode
+                self.live_on = self.mic_on or self.screen_watch_on
+                self.status_label = self._resting_label()
 
             await self.emit(
                 "session.created",
@@ -1398,6 +1488,9 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            if has_decoupled_handshake:
+                await self.emit_mode_state()
+                await self.emit("memo.updated", **self.runtime.memos.snapshot())
             return
 
         if etype == "media.frame.meta":
@@ -1446,8 +1539,8 @@ class SkydiveAppSession:
                     self._app_frames_by_seq[seq] = frame
                 if self.latest_app_frame is not None and seq == self.latest_app_seq:
                     self.latest_app_frame = frame
-            if self._realtime_active():
-                if self.live_on:
+            if self._realtime_active() and self.work_mode != "memo":
+                if self.screen_watch_on or self.live_on:
                     await self._ensure_realtime_bridge().push_frame(
                         frame,
                         float(d.get("change_ratio") or 0.0),
@@ -1517,7 +1610,73 @@ class SkydiveAppSession:
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
-                await self._start_task(text, source="text")
+                if self.work_mode == "memo":
+                    self._spawn_memo_ingest(text, source="text")
+                else:
+                    await self._start_task(text, source="text")
+            return
+
+        if etype == "session.mode.update":
+            self._explicit_decoupled_controls = True
+            prev_mic = self.mic_on
+            prev_watch = self.screen_watch_on
+            prev_mode = self.work_mode
+
+            if isinstance(d.get("work_mode"), str) and d["work_mode"].strip().lower() in ("act", "memo", "copilot"):
+                self.work_mode = d["work_mode"].strip().lower()
+                self.runtime.cfg.agent.work_mode = self.work_mode
+            if isinstance(d.get("mic_on"), bool):
+                self.mic_on = d["mic_on"]
+                self.runtime.cfg.agent.mic_enabled = self.mic_on
+            if isinstance(d.get("screen_watch_on"), bool):
+                self.screen_watch_on = d["screen_watch_on"]
+                self.runtime.cfg.agent.proactive_screen_watch = self.screen_watch_on
+            if isinstance(d.get("copilot_trigger_mode"), str) and d["copilot_trigger_mode"].strip().lower() in ("smart", "prefix"):
+                self.copilot_trigger_mode = d["copilot_trigger_mode"].strip().lower()
+                self.runtime.cfg.agent.copilot_trigger_mode = self.copilot_trigger_mode
+
+            self.live_on = self.mic_on or self.screen_watch_on
+            if self.mic_on or self.screen_watch_on:
+                self._watch_paused_by_escape = False
+            if self.work_mode != prev_mode:
+                self._consecutive_watch_noops = 0
+                if self.work_mode == "memo":
+                    await self.interrupt_tts("switch_to_memo")
+                    if not self.runtime.is_idle:
+                        await self.runtime.stop_current(reason="switch_to_memo")
+            if prev_mic and not self.mic_on:
+                self._discard_pending_speech()
+            if not prev_mic and self.mic_on:
+                self.runtime.vad.reset()
+                if hasattr(self.runtime.asr, "prewarm"):
+                    asyncio.create_task(self._prewarm_asr())
+            if prev_watch and not self.screen_watch_on and self.runtime._state == "watching":
+                await self.runtime.stop_current(reason="screen_watch_off")
+
+            await self.emit_mode_state()
+            await self.emit("memo.updated", **self.runtime.memos.snapshot())
+            if self.runtime.is_idle:
+                await self.set_label(self._resting_label())
+            return
+
+        if etype == "memo.action":
+            act = str(d.get("action") or "get").strip().lower()
+            todo_id = str(d.get("todo_id") or "").strip()
+            if act == "toggle" and todo_id:
+                snap = self.runtime.memos.toggle_todo(todo_id, d.get("done") if isinstance(d.get("done"), bool) else None)
+            elif act == "delete" and todo_id:
+                snap = self.runtime.memos.delete_todo(todo_id)
+            elif act == "clear":
+                snap = self.runtime.memos.clear_today()
+            else:
+                snap = self.runtime.memos.snapshot()
+            await self.emit("memo.updated", **snap)
+            return
+
+        if etype == "input.user_activity":
+            if d.get("kind") == "keydown":
+                self._last_physical_key_at = time.monotonic()
+                self._typing_pending_copilot = True
             return
 
         if etype == "input.audio.end":
@@ -1525,12 +1684,17 @@ class SkydiveAppSession:
                 return
             pcm24k = bytes(self._ptt_audio)
             self._ptt_audio.clear()
-            await self.set_label("Working", detail="Action")
+            await self.set_label("Memo" if self.work_mode == "memo" else "Working", detail=None if self.work_mode == "memo" else "Action")
             pcm16k = resample_pcm16(pcm24k, 24000, self.runtime.cfg.vad.sample_rate)
             self._spawn_asr_job(pcm16k)
             return
 
         if etype == "live.start":
+            mic_only = bool(d.get("mic_only", False))
+            self.mic_on = True
+            self.runtime.cfg.agent.mic_enabled = True
+            if not mic_only and not self._explicit_decoupled_controls:
+                self.screen_watch_on = bool(self.runtime.cfg.agent.proactive_screen_watch)
             self.live_on = True
             self._watch_paused_by_escape = False
             self.runtime.vad.reset()
@@ -1540,10 +1704,14 @@ class SkydiveAppSession:
             await self.emit(
                 "live.state",
                 on=True,
+                mic_on=self.mic_on,
+                screen_watch_on=self.screen_watch_on,
                 provider=f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
                 fps=1.0,
             )
-            await self.set_label("Listening")
+            if self._explicit_decoupled_controls:
+                await self.emit_mode_state()
+            await self.set_label(self._resting_label())
             return
 
         if etype == "tts.state":
@@ -1554,19 +1722,28 @@ class SkydiveAppSession:
             return
 
         if etype == "live.stop":
+            mic_only = bool(d.get("mic_only", False))
             await self.interrupt_tts("live_stop")
-            self.live_on = False
+            self.mic_on = False
+            self.runtime.cfg.agent.mic_enabled = False
             if self._tts_synth_task is not None and not self._tts_synth_task.done():
                 self._tts_synth_task.cancel()
                 await asyncio.gather(self._tts_synth_task, return_exceptions=True)
             self._tts_synth_task = None
             self._discard_pending_speech()
-            if self._realtime is not None:
-                await self._realtime.cancel_current(reason="live_stop")
-            if self.runtime._state == "watching":
-                await self.runtime.stop_current(reason="live_stop")
-            await self.emit("live.state", on=False)
-            await self.set_label("Idle")
+            if not mic_only and not self._explicit_decoupled_controls:
+                self.live_on = False
+                self.screen_watch_on = False
+                if self._realtime is not None:
+                    await self._realtime.cancel_current(reason="live_stop")
+                if self.runtime._state == "watching":
+                    await self.runtime.stop_current(reason="live_stop")
+            else:
+                self.live_on = self.mic_on or self.screen_watch_on
+            await self.emit("live.state", on=False, mic_on=self.mic_on, screen_watch_on=self.screen_watch_on)
+            if self._explicit_decoupled_controls:
+                await self.emit_mode_state()
+            await self.set_label(self._resting_label())
             return
 
         if etype == "computer.command.results":
@@ -1661,8 +1838,56 @@ class SkydiveAppSession:
             self.runtime.push_live_stream_update(frame=watch_frame, change_ratio=ratio)
             return
 
-        # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
-        if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
+        # 1) Memo Mode passive screen-operation logging (zero reply, zero GUI action):
+        if self.work_mode == "memo":
+            if not self.screen_watch_on or self._watch_paused_by_escape:
+                return
+            if self.runtime.vad.in_speech or self._asr_in_flight > 0:
+                return
+            if ratio >= 0.06 and (now - self._last_memo_watch_at) >= max(4.0, float(ag.memo_watch_interval_s)):
+                self._last_memo_watch_at = now
+                t_mw = asyncio.create_task(self.runtime.submit_memo_screen_watch(watch_frame))
+                self._memo_tasks.add(t_mw)
+                t_mw.add_done_callback(self._memo_tasks.discard)
+            return
+
+        # 2) Screen Co-Pilot Mode (works with Microphone OFF; watches screen operations & on-screen typing):
+        if self.work_mode == "copilot":
+            if not self.screen_watch_on or self._watch_paused_by_escape:
+                return
+            if self.runtime.vad.in_speech or self._asr_in_flight > 0:
+                return
+            if self.runtime.last_action_finished_at > 0 and (now - self.runtime.last_action_finished_at) < ag.watch_post_action_cooldown_s:
+                return
+            key_idle, _ = physical_input_idle_seconds()
+            local_key_age = (now - self._last_physical_key_at) if self._last_physical_key_at > 0 else 999.0
+            eff_key_idle = min(key_idle, local_key_age)
+            pause_s = max(0.35, float(ag.copilot_typing_pause_s))
+            if eff_key_idle < pause_s:
+                # User is actively typing right now; mark pending so `_copilot_typing_watch_loop` fires right after pause!
+                self._typing_pending_copilot = True
+                return
+            if ratio < 0.002:
+                return
+            if (now - self._last_watch_at) < max(0.85, ag.watch_min_interval_s):
+                return
+            seq_num = int(meta.get("seq") or self.latest_app_seq)
+            self._last_watch_at = now
+            self._typing_pending_copilot = False
+            print(f"[COPILOT] Screen/typing updated {ratio * 100:.2f}% (seq={seq_num}) -> visual co-pilot check", flush=True)
+            await self.runtime.submit_screen_watch(
+                watch_frame,
+                change_ratio=ratio,
+                wait=False,
+                copilot_mode=True,
+                trigger_kind="screen_change",
+                copilot_trigger_mode=self.copilot_trigger_mode,
+            )
+            return
+
+        # 3) Standard Act Mode proactive screen watch:
+        watch_enabled = self.screen_watch_on if self._explicit_decoupled_controls else (ag.proactive_screen_watch and self.live_on)
+        if not watch_enabled or self._watch_paused_by_escape:
             return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
@@ -1753,7 +1978,8 @@ class SkydiveAppSession:
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
         while True:
             await asyncio.sleep(0.65)
-            if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
+            watch_gate = self.screen_watch_on if self._explicit_decoupled_controls else self.live_on
+            if not watch_gate or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
                 continue
             # Do not compete with slow-thinking frame recorder; only poll when idle or waiting in fast stream
             if not self.runtime.is_idle and not getattr(self.runtime, "_waiting_for_stream", False):
@@ -1793,6 +2019,59 @@ class SkydiveAppSession:
         except Exception as exc:
             print(f"[ASR] Background prewarm warning: {exc}", flush=True)
 
+    def _on_physical_key(self) -> None:
+        self._last_physical_key_at = time.monotonic()
+        if self.work_mode == "copilot" and self.screen_watch_on:
+            self._typing_pending_copilot = True
+
+    async def _copilot_typing_watch_loop(self) -> None:
+        """Detects when the user finishes typing anywhere on screen in Co-Pilot mode (even with Mic OFF
+        or tiny <0.2% pixel area edits) and pulls a crisp fresh screenshot for visual interaction."""
+        while True:
+            await asyncio.sleep(0.28)
+            if self.work_mode != "copilot" or not self.screen_watch_on or self._watch_paused_by_escape:
+                continue
+            if not self.runtime.is_idle or self.runtime.vad.in_speech or self._asr_in_flight > 0:
+                continue
+            now = time.monotonic()
+            ag = self.runtime.cfg.agent
+            if self.runtime.last_action_finished_at > 0 and (now - self.runtime.last_action_finished_at) < max(0.9, ag.watch_post_action_cooldown_s):
+                continue
+            key_idle, _ = physical_input_idle_seconds()
+            local_key_age = (now - self._last_physical_key_at) if self._last_physical_key_at > 0 else 999.0
+            eff_key_idle = min(key_idle, local_key_age)
+            pause_s = max(0.45, float(ag.copilot_typing_pause_s))
+            if eff_key_idle < pause_s:
+                # Ignore synthetic keystrokes right after our own action
+                if self.runtime.last_action_finished_at <= 0 or (now - self.runtime.last_action_finished_at) > 0.5:
+                    self._typing_pending_copilot = True
+                continue
+            if not self._typing_pending_copilot:
+                continue
+            if (now - self._last_watch_at) < 0.85:
+                continue
+
+            self._typing_pending_copilot = False
+            self._last_watch_at = now
+            frame = await self._capture_fresh_frame(self.latest_app_seq + 1)
+            if frame is None:
+                frame = self.latest_app_frame
+            if frame is None and not ag.dry_run:
+                try:
+                    frame = await asyncio.to_thread(self._provide_latest_frame, self.latest_app_seq + 1)
+                except Exception:
+                    frame = None
+            if frame is not None and self.runtime.is_idle:
+                print(f"[COPILOT] Typing paused ({eff_key_idle:.2f}s idle) -> inspecting fresh screen", flush=True)
+                await self.runtime.submit_screen_watch(
+                    frame,
+                    change_ratio=0.01,
+                    wait=False,
+                    copilot_mode=True,
+                    trigger_kind="typing_pause",
+                    copilot_trigger_mode=self.copilot_trigger_mode,
+                )
+
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc on macOS."""
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self._is_tts_speaking()
@@ -1823,11 +2102,16 @@ class SkydiveAppSession:
         if not self.base_runtime.cfg.agent.dry_run and (
             sys.platform in ("darwin", "win32") or sys.platform.startswith("linux") or self._resolved_target() == "android"
         ):
-            mon = GlobalEscMonitor(asyncio.get_running_loop(), self._on_global_esc)
+            mon = GlobalEscMonitor(
+                asyncio.get_running_loop(),
+                self._on_global_esc,
+                on_physical_key=self._on_physical_key,
+            )
             if mon.start():
                 self._esc_monitor = mon
                 print("[ESC] Global physical Esc monitor active (Esc=stop task, Esc×2=pause 24/7)", flush=True)
             self._local_watch_task = asyncio.create_task(self._local_screen_watch_loop())
+            self._copilot_typing_task = asyncio.create_task(self._copilot_typing_watch_loop())
         try:
             while True:
                 msg = await self.ws.receive()
@@ -1840,6 +2124,15 @@ class SkydiveAppSession:
         except WebSocketDisconnect:
             pass
         finally:
+            if self._copilot_typing_task is not None:
+                self._copilot_typing_task.cancel()
+                await asyncio.gather(self._copilot_typing_task, return_exceptions=True)
+                self._copilot_typing_task = None
+            for mt in list(self._memo_tasks):
+                mt.cancel()
+            if self._memo_tasks:
+                await asyncio.gather(*self._memo_tasks, return_exceptions=True)
+                self._memo_tasks.clear()
             if self._local_watch_task is not None:
                 self._local_watch_task.cancel()
                 await asyncio.gather(self._local_watch_task, return_exceptions=True)

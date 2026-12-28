@@ -457,9 +457,9 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         let h = cgImage.height
         let metrics = diffEstimator.changedMetrics(for: cgImage, frameWidth: w, frameHeight: h)
 
-        // Always emit the first frame; afterwards emit on genuine visual change (>=0.4% tiles) or 2.0s heartbeat
+        // Always emit the first frame; afterwards emit on genuine visual change (>=0.12% tiles, catching small typed text) or 2.0s heartbeat
         let isFirst = !hasEmittedFirstFrame
-        let hasChange = metrics.ratio >= 0.004
+        let hasChange = metrics.ratio >= 0.0012
         if !isFirst && !hasChange && (now - lastEmitTime) < 2.0 {
             return
         }

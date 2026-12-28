@@ -261,4 +261,36 @@ struct MiniSkydiveKitTests {
         tts.stop()
         #expect(tts.isSpeaking == false)
     }
+
+    @Test("MemoSnapshot and WorkMode parse decoupled Memo & Screen Co-Pilot payloads accurately")
+    func memoSnapshotAndWorkModeParsing() {
+        #expect(WorkMode(rawValue: "act") == .act)
+        #expect(WorkMode(rawValue: "memo") == .memo)
+        #expect(WorkMode(rawValue: "copilot") == .copilot)
+
+        let payload: [String: Any] = [
+            "date": "2026-12-28",
+            "memo_dir": "/Users/test/Documents/MiniSkydive-Notes",
+            "markdown_path": "/Users/test/Documents/MiniSkydive-Notes/2026-12-28.md",
+            "pending_todos": 1,
+            "total_todos": 2,
+            "todos": [
+                ["id": "t_1", "text": "修复登录超时", "done": false, "ts_str": "17:30", "context": "VS Code"],
+                ["id": "t_2", "text": "发送排期邮件", "done": true, "ts_str": "17:32", "context": "Mail"],
+            ],
+            "entries": [
+                ["id": "m_1", "summary": "计划修复登录超时并发送邮件", "source": "voice", "ts_str": "17:30:12", "context": "VS Code"],
+            ],
+            "markdown": "# MiniSkydive 实时纪要",
+        ]
+        let snap = SkydiveSessionClient.parseMemoSnapshot(from: payload)
+        #expect(snap.date == "2026-12-28")
+        #expect(snap.pendingTodos == 1)
+        #expect(snap.totalTodos == 2)
+        #expect(snap.todos.count == 2)
+        #expect(snap.todos[0].text == "修复登录超时")
+        #expect(snap.todos[1].done == true)
+        #expect(snap.entries.count == 1)
+        #expect(snap.entries[0].source == "voice")
+    }
 }

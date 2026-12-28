@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 from PIL import Image, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.esc_monitor import physical_input_idle_seconds
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -33,6 +34,7 @@ from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
+from ..context.memo_store import MemoStore
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
@@ -59,10 +61,12 @@ class SkyDiveRuntime:
         asr: FastASR | None = None,
         executor: ActionExecutor | None = None,
         history: HistoryStore | None = None,
+        memos: MemoStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
     ):
         self.cfg = cfg or AppConfig()
+        self.memos: MemoStore = memos or MemoStore(self.cfg.agent.memo_dir)
         if history is not None:
             self.history: HistoryStore = history
         elif self.cfg.context.persistent_desktop_memory:
@@ -301,6 +305,11 @@ class SkyDiveRuntime:
             "asr_endpoint": self.cfg.asr.endpoint,
             "asr_model": self.cfg.asr.model,
             "dry_run": self.cfg.agent.dry_run,
+            "work_mode": self.cfg.agent.work_mode,
+            "mic_enabled": self.cfg.agent.mic_enabled,
+            "proactive_screen_watch": self.cfg.agent.proactive_screen_watch,
+            "copilot_trigger_mode": self.cfg.agent.copilot_trigger_mode,
+            "memo_dir": str(self.memos.root_dir),
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "device_target": normalize_device_target(self.cfg.agent.device_target),
             "executor": type(self.executor).__name__,
@@ -376,6 +385,11 @@ class SkyDiveRuntime:
             self.cfg.agent.auto_capture_screen = bool(auto_capture_screen)
         return {
             "dry_run": self.cfg.agent.dry_run,
+            "work_mode": self.cfg.agent.work_mode,
+            "mic_enabled": self.cfg.agent.mic_enabled,
+            "proactive_screen_watch": self.cfg.agent.proactive_screen_watch,
+            "copilot_trigger_mode": self.cfg.agent.copilot_trigger_mode,
+            "memo_dir": str(self.memos.root_dir),
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "executor": type(self.executor).__name__,
         }
@@ -833,14 +847,65 @@ class SkyDiveRuntime:
         if updated:
             self._live_stream_event.set()
 
+    async def submit_memo_utterance(
+        self,
+        text: str,
+        *,
+        source: str = "voice",
+        frame: ScreenFrame | None = None,
+    ) -> dict[str, Any]:
+        """Silently distill a spoken or typed note into `MemoStore` without replying or executing GUI actions."""
+        cleaned = text.strip()
+        if not cleaned:
+            return self.memos.snapshot()
+        self.history.log_user_input(cleaned, source=f"memo_{source}")
+        use_frame = frame
+        if use_frame is None:
+            use_frame = self._latest_frame
+        if use_frame is not None:
+            use_frame = self._downscale_frame(use_frame, 1024, jpeg_quality=55)
+            self.history.save_frame(use_frame, label="memo_context")
+        snap = await self.memos.ingest_utterance(
+            cleaned,
+            source=source,
+            llm=self.llm,
+            frame=use_frame,
+        )
+        await self._emit("memo.updated", **snap)
+        return snap
+
+    async def submit_memo_screen_watch(self, frame: ScreenFrame) -> dict[str, Any]:
+        """Silently summarize a major screen operation milestone into `MemoStore` when Screen Watch is ON in Memo Mode."""
+        compact = self._downscale_frame(frame, 1024, jpeg_quality=55)
+        self._frame_seq += 1
+        archived = ScreenFrame(
+            jpeg_bytes=compact.jpeg_bytes,
+            width=compact.width,
+            height=compact.height,
+            seq=self._frame_seq,
+            ts=compact.ts,
+            mime_type=compact.mime_type,
+            display_bounds=compact.display_bounds,
+            display_id=compact.display_id,
+        )
+        self.history.save_frame(archived, label="memo_watch")
+        self._latest_frame = archived
+        added, snap = await self.memos.ingest_screen_operation(archived, llm=self.llm)
+        if added:
+            await self._emit("memo.updated", **snap)
+        return snap
+
     async def submit_screen_watch(
         self,
         frame: ScreenFrame,
         *,
         change_ratio: float = 0.0,
         wait: bool = False,
+        copilot_mode: bool = False,
+        trigger_kind: str = "screen_change",
+        copilot_trigger_mode: str = "smart",
     ) -> dict[str, Any]:
-        """Proactively inspect a significant screen change ONLY when idle and user is silent."""
+        """Proactively inspect a screen change or typing pause when idle (works with microphone muted in Co-Pilot mode)."""
         if not self.is_idle or self.vad.in_speech:
             return {"status": "skipped", "reason": "busy_or_speaking"}
 
@@ -851,20 +916,27 @@ class SkyDiveRuntime:
 
         self._cancel_event.clear()
         self._resume_event.set()
-        self._current_goal = "[proactive screen watch]"
+        self._current_goal = "[screen copilot]" if copilot_mode else "[proactive screen watch]"
         self._state = "watching"
         self._active_task = asyncio.create_task(
             self._run_goal(
-                "Observe screen change and assist proactively only if needed",
+                (
+                    "Observe user's live screen activity & on-screen typing, interact/respond and assist with GUI actions when appropriate"
+                    if copilot_mode
+                    else "Observe screen change and assist proactively only if needed"
+                ),
                 source="screen_watch",
                 proactive_watch=True,
+                copilot_mode=copilot_mode,
+                copilot_trigger_kind=trigger_kind,
+                copilot_trigger_mode=copilot_trigger_mode,
                 watch_frame=frame,
                 change_ratio=change_ratio,
             )
         )
         if wait:
             return await self._active_task
-        return {"status": "watching", "change_ratio": round(change_ratio, 4)}
+        return {"status": "watching", "change_ratio": round(change_ratio, 4), "copilot_mode": copilot_mode}
 
     def _schedule_background_prefill(self) -> None:
         """After model output finishes & window rolled over, warm-prefill the new compacted prefix in background."""
@@ -920,6 +992,9 @@ class SkyDiveRuntime:
         *,
         source: str,
         proactive_watch: bool = False,
+        copilot_mode: bool = False,
+        copilot_trigger_kind: str = "screen_change",
+        copilot_trigger_mode: str = "smart",
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
         early_partial: bool = False,
@@ -1059,6 +1134,41 @@ class SkyDiveRuntime:
                         "If an immediate response is warranted right now, emit ONE safe action (`say \"...\"` for a timely reply, "
                         "or a reversible prep action like `open_app`, `open_url`, `scroll`, `click`). "
                         "Emit `noop` if still incomplete, nothing needs action yet, or the intent is destructive/irreversible."
+                    )
+                elif step == 1 and proactive_watch and copilot_mode:
+                    attach_frame = initial_frame
+                    pin_turn = False
+                    active_watch_block = (
+                        "Active pending watches/tasks:\n"
+                        + "\n".join(f"- {item}" for item in self._active_watch_items)
+                        + "\n"
+                        if self._active_watch_items
+                        else ""
+                    )
+                    if copilot_trigger_mode == "prefix":
+                        copilot_rule = (
+                            "Trigger policy (`prefix`): ONLY respond or act if you see a NEW explicit on-screen cue typed by the user "
+                            "(such as `@ai ...`, `/ai ...`, `AI: ...`, `ai: ...`, `// ai ...`, `# ai ...`) or an active watch condition above "
+                            "that has NOT already been answered in the conversation history. Otherwise output `noop`.\n"
+                        )
+                    else:
+                        copilot_rule = (
+                            "Trigger policy (`smart` Screen Co-Pilot — user's microphone may be OFF):\n"
+                            "1. Carefully read what the user is currently doing AND any text/question/instruction the user just typed anywhere on screen "
+                            "(in Notes, editors, documents, chat/input boxes, terminal comments, forms, or `@ai` prompts).\n"
+                            "2. If the user typed a message, question, or task request on screen, OR encountered an obvious blocker/dialog/repetitive operation "
+                            "where real-time interaction or desktop action helps — AND you have NOT already answered/executed this exact item in recent turns above — "
+                            "immediately reply in the user's language via `say \"...\"` AND/OR execute 1 concrete GUI command (`click`, `type`, `open_app`, `open_url`, `scroll`, etc.).\n"
+                            "3. Output ONLY `noop` when the user is passively reading/browsing with no new question or actionable assistance needed, "
+                            "or when the visible text on screen was already handled in an earlier turn.\n"
+                        )
+                    fast_user_text = (
+                        f"[MODE: FAST_ACTION]\n"
+                        f"Timestamp: {format_ts()}\n"
+                        f"Trigger: screen_copilot (event={copilot_trigger_kind}, changed_area={change_ratio * 100:.1f}%)\n"
+                        f"{_res_note(attach_frame)}"
+                        f"{active_watch_block}"
+                        + copilot_rule
                     )
                 elif step == 1 and proactive_watch:
                     attach_frame = initial_frame
@@ -1292,6 +1402,21 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
+                            # Anti-cursor-fight guard in proactive / Screen Co-Pilot mode:
+                            # If the user's physical fingers just hit a key (<0.55s ago, not our own synthetic event),
+                            # wait briefly for them to finish typing before moving the pointer or typing.
+                            if (
+                                proactive_watch
+                                and not self.cfg.agent.dry_run
+                                and cmd.verb.lower() not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS)
+                                and (time.monotonic() - self.last_action_finished_at) > 0.4
+                            ):
+                                wait_deadline = time.monotonic() + 1.2
+                                while time.monotonic() < wait_deadline and not self._cancel_event.is_set():
+                                    key_idle, _ = physical_input_idle_seconds()
+                                    if key_idle >= 0.55:
+                                        break
+                                    await asyncio.sleep(0.12)
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())

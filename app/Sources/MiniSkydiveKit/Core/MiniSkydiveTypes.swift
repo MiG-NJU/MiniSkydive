@@ -51,6 +51,75 @@ public enum AgentPhase: String, Equatable, Sendable {
     }
 }
 
+public enum WorkMode: String, CaseIterable, Codable, Equatable, Sendable {
+    case act = "act"
+    case memo = "memo"
+    case copilot = "copilot"
+}
+
+public struct MemoTodoItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public var text: String
+    public var done: Bool
+    public var tsStr: String
+    public var context: String
+
+    public init(id: String, text: String, done: Bool = false, tsStr: String = "", context: String = "") {
+        self.id = id
+        self.text = text
+        self.done = done
+        self.tsStr = tsStr
+        self.context = context
+    }
+}
+
+public struct MemoTimelineItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public var summary: String
+    public var source: String
+    public var tsStr: String
+    public var context: String
+
+    public init(id: String, summary: String, source: String = "voice", tsStr: String = "", context: String = "") {
+        self.id = id
+        self.summary = summary
+        self.source = source
+        self.tsStr = tsStr
+        self.context = context
+    }
+}
+
+public struct MemoSnapshot: Equatable, Sendable {
+    public var date: String
+    public var memoDir: String
+    public var markdownPath: String
+    public var pendingTodos: Int
+    public var totalTodos: Int
+    public var todos: [MemoTodoItem]
+    public var entries: [MemoTimelineItem]
+    public var markdown: String
+
+    public init(
+        date: String = "",
+        memoDir: String = "",
+        markdownPath: String = "",
+        pendingTodos: Int = 0,
+        totalTodos: Int = 0,
+        todos: [MemoTodoItem] = [],
+        entries: [MemoTimelineItem] = [],
+        markdown: String = ""
+    ) {
+        self.date = date
+        self.memoDir = memoDir
+        self.markdownPath = markdownPath
+        self.pendingTodos = pendingTodos
+        self.totalTodos = totalTodos
+        self.todos = todos
+        self.entries = entries
+        self.markdown = markdown
+    }
+}
+
 public struct DisplayDescriptor: Codable, Equatable, Sendable {
     public let id: Int
     public let width: Int
@@ -291,6 +360,11 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var ttsHasToken: Bool
     public var captureMaxEdge: Int
     public var captureJpegQuality: Int
+    public var workMode: WorkMode
+    public var micEnabled: Bool
+    public var proactiveScreenWatch: Bool
+    public var copilotTriggerMode: String
+    public var memoDir: String
 
     public init(
         llmDialect: String = "deepseek",
@@ -312,7 +386,12 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         ttsRate: Double = 1.0,
         ttsHasToken: Bool = false,
         captureMaxEdge: Int = 1280,
-        captureJpegQuality: Int = 58
+        captureJpegQuality: Int = 58,
+        workMode: WorkMode = .act,
+        micEnabled: Bool = true,
+        proactiveScreenWatch: Bool = true,
+        copilotTriggerMode: String = "smart",
+        memoDir: String = "~/Documents/MiniSkydive-Notes"
     ) {
         self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
@@ -334,6 +413,11 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.ttsHasToken = ttsHasToken
         self.captureMaxEdge = captureMaxEdge
         self.captureJpegQuality = captureJpegQuality
+        self.workMode = workMode
+        self.micEnabled = micEnabled
+        self.proactiveScreenWatch = proactiveScreenWatch
+        self.copilotTriggerMode = copilotTriggerMode
+        self.memoDir = memoDir
     }
 }
 
