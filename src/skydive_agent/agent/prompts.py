@@ -145,7 +145,13 @@ You operate in TWO strictly separated modes indicated by the final user message 
 """
 
 
-def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", host_platform: str | None = None) -> str:
+def build_system_prompt(
+    target: str = "macos",
+    *,
+    coord_space: str = "pixel",
+    host_platform: str | None = None,
+    user_rules_block: str = "",
+) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
     `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
@@ -154,7 +160,7 @@ def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", ho
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
     shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
-    return (
+    base = (
         _SYSTEM_PROMPT_TEMPLATE
         .replace("__COORD_RULE__", "**normalized to 0..1000 independently on each axis** regardless of screenshot size" if normalized else "**exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot")
         .replace("__BOTTOM_RIGHT__", "`1000 1000`" if normalized else "`W H`")
@@ -167,6 +173,10 @@ def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", ho
         .replace("__OVERLAY_SURFACE_RULE__", profile["overlay_surface_rule"])
         .replace("__CANVAS_APP_EXAMPLE__", profile["canvas_app_example"])
     )
+    rules_text = user_rules_block.strip()
+    if rules_text:
+        return f"{base.rstrip()}\n\n{rules_text}\n"
+    return base
 
 
 SHARED_SYSTEM_PROMPT: str = build_system_prompt("macos")
