@@ -164,7 +164,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 ```
 
 > **模型与协议说明：**
-> - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
+> - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。对固定 `temperature` 的模型（如 Kimi K3 系）会自动兼容（遇到温度 HTTP 400 自动省略重试，也可设 `action_temperature = -1` / `reflect_temperature = -1`；Kimi/月之暗面端点自动使用顶层 `reasoning_effort`，CLI/配置也可显式指定 `dialect: "kimi"`）。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-2.0-flash-live-001`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
 > - **语音识别模型（ASR）**：默认内置本地 `SenseVoice-Small int8` 流式语音模型（零 API Key 开箱即用），也支持随时切换 **Remote API**（使用原生 Realtime 语音流模式时音频直连实时大模型，无需额外 ASR）。
 
@@ -187,7 +187,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
       <img src="assets/platforms/windows.svg" width="38" height="38" alt="Windows" /><br />
       <strong>Windows</strong><br />
       <sub>仅供体验（Preview）</sub><br />
-      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe">Windows 10/11 (.exe)</a> · <a href="docs/windows.zh-CN.md">指南</a>
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.2.1-windows-preview/MiniSkydive-Windows-x64-Setup.exe">Windows 10/11 (.exe)</a> · <a href="docs/windows.zh-CN.md">指南</a>
     </td>
     <td align="center" width="20%">
       <img src="assets/platforms/linux.svg" width="38" height="38" alt="Linux" /><br />
@@ -214,7 +214,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 **方式一 · 直接下载桌面端安装包（macOS `.dmg` / Windows `.exe` / Linux `.run`）**
 
 - **macOS 14+（Apple Silicon 与 Intel）**：下载 [**`MiniSkydive-macOS-arm64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg)（Apple 芯片）或 [**`MiniSkydive-macOS-x86_64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-x86_64.dmg)（Intel 芯片），将 `MiniSkydive.app` 拖入 **应用程序（Applications）** 打开，在 **Settings → API &amp; Model** 中配置模型即可（语音识别默认内置本地 `SenseVoice-Small int8`）。
-- **Windows 10/11 (x64)**：下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [`.zip`](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)）双击安装启动，点击底部悬浮栏 **`⚙`** 即可一键切换 **HTTP VLM / OpenAI Realtime / Gemini Live**、填入 API Key 并开关**虚拟 AI 鼠标**（详见 [Windows 指南](docs/windows.zh-CN.md)）。
+- **Windows 10/11 (x64)**：下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.2.1-windows-preview/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [`.zip`](https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.2.1-windows-preview/MiniSkydive-Windows-x64.zip)）双击安装启动，点击底部悬浮栏 **`⚙`** 即可一键切换 **HTTP VLM / OpenAI Realtime / Gemini Live**、填入 API Key 并开关**虚拟 AI 鼠标**（详见 [Windows 指南](docs/windows.zh-CN.md)）。
 - **Linux (x86_64)**：下载 [**`MiniSkydive-Linux-x86_64.run`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Linux-x86_64.run)（或便携包 [`.tar.gz`](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Linux-x86_64.tar.gz)），执行 `chmod +x MiniSkydive-Linux-x86_64.run && ./MiniSkydive-Linux-x86_64.run` 即可一键安装（详见 [Linux 指南](docs/linux.zh-CN.md)）。
 
 **方式二 · 从源码编译运行**
@@ -240,6 +240,8 @@ cp .env.example .env.local
 <br />
 
 ## 快捷键与常用命令
+
+在 macOS 上，可在 **设置 → 快捷键** 中修改监听、悬浮条和绘图的默认按键。按住悬浮条左侧的点阵把手即可移动，重新打开应用时会恢复上次的位置。
 
 | 快捷键 | 功能 | 命令 | 说明 |
 | :--- | :--- | :--- | :--- |

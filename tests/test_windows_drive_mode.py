@@ -136,6 +136,31 @@ def test_mode_change_closes_old_session_without_a_late_stop_reply(monkeypatch, e
     assert [msg["type"] for msg in ws.sent] == expected
 
 
+def test_settings_drive_controls_do_not_change_target_or_cursor(tmp_path, monkeypatch):
+    monkeypatch.setattr(win, "_win_settings_path", lambda: tmp_path / "settings.json")
+    monkeypatch.setattr(win.MiniSkydiveWindowsClient, "_build_overlay_window", Mock())
+    monkeypatch.setattr(win, "list_windows_displays", lambda: [])
+    monkeypatch.setattr(win, "get_windows_primary_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(win._NO_PROXY_OPENER, "open", Mock(side_effect=OSError("offline")))
+    controls = {}
+
+    class Radio(win._HeadlessTkStub.Radiobutton):
+        def __init__(self, parent, **kw):
+            super().__init__(parent, **kw)
+            controls[kw["text"]] = kw
+
+    monkeypatch.setattr(win._HeadlessTkStub, "Radiobutton", Radio)
+    client = win.MiniSkydiveWindowsClient("ws://test.invalid/v1/session", tk_module=win._HeadlessTkStub)
+    client._open_settings_dialog()
+    for label, enabled in (("Dry run (no input)", False), ("Allow desktop control", True)):
+        radio = controls[label]
+        radio["variable"].set(radio["value"])
+        radio["command"]()
+        assert client.drive_mode is enabled
+        assert controls["■ Windows Desktop"]["variable"].get() == "windows"
+        assert controls["↖ AI Cursor ON"]["variable"].get() == "1"
+
+
 def test_drive_preference_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(win, "_win_settings_path", lambda: tmp_path / "settings.json")
     cls = win.MiniSkydiveWindowsClient
