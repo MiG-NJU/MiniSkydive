@@ -97,6 +97,7 @@ class SessionManager:
                     session_id=sid,
                     frame_retention=frame_retention_from_config(cfg.context),
                 ),
+                user_rules=self.base.user_rules,
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt
@@ -782,6 +783,71 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             await sess.interrupt_tts("api_tts_stop")
         return JSONResponse({"ok": True})
 
+    def _refresh_all_rule_prompts() -> None:
+        for r in [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]:
+            r.refresh_system_prompt()
+
+    async def list_rules(_req: Request) -> JSONResponse:
+        if rt.user_rules is None:
+            return JSONResponse({"enabled": False, "rules": []})
+        return JSONResponse({"enabled": True, "rules": [r.to_dict() for r in rt.user_rules.list_rules()]})
+
+    async def create_rule(req: Request) -> JSONResponse:
+        if rt.user_rules is None:
+            return JSONResponse({"error": "user_rules_disabled"}, status_code=400)
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid_body"}, status_code=400)
+        try:
+            rule, created = rt.user_rules.add_rule(str(body.get("text", "")), kind=body.get("kind"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        _refresh_all_rule_prompts()
+        return JSONResponse({"ok": True, "created": created, "rule": rule.to_dict()}, status_code=201 if created else 200)
+
+    async def patch_rule(req: Request) -> JSONResponse:
+        if rt.user_rules is None:
+            return JSONResponse({"error": "user_rules_disabled"}, status_code=400)
+        rule_id = req.path_params.get("rule_id", "")
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid_body"}, status_code=400)
+        try:
+            updated = rt.user_rules.update_rule(
+                rule_id,
+                text=body.get("text") if "text" in body else None,
+                kind=body.get("kind") if "kind" in body else None,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if updated is None:
+            return JSONResponse({"error": "rule_not_found"}, status_code=404)
+        _refresh_all_rule_prompts()
+        return JSONResponse({"ok": True, "rule": updated.to_dict()})
+
+    async def remove_rule(req: Request) -> JSONResponse:
+        if rt.user_rules is None:
+            return JSONResponse({"error": "user_rules_disabled"}, status_code=400)
+        rule_id = req.path_params.get("rule_id", "")
+        if not rt.user_rules.delete_rule(rule_id):
+            return JSONResponse({"error": "rule_not_found"}, status_code=404)
+        _refresh_all_rule_prompts()
+        return JSONResponse({"ok": True, "deleted": rule_id})
+
+    async def clear_all_rules(_req: Request) -> JSONResponse:
+        if rt.user_rules is None:
+            return JSONResponse({"error": "user_rules_disabled"}, status_code=400)
+        cleared = rt.user_rules.clear()
+        if cleared:
+            _refresh_all_rule_prompts()
+        return JSONResponse({"ok": True, "cleared": cleared})
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
@@ -803,6 +869,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/context", context_stats, methods=["GET"]),
             Route("/v1/context/clear", context_clear, methods=["POST"]),
             Route("/v1/history", history_tail, methods=["GET"]),
+            Route("/v1/rules", list_rules, methods=["GET"]),
+            Route("/v1/rules", create_rule, methods=["POST"]),
+            Route("/v1/rules", clear_all_rules, methods=["DELETE"]),
+            Route("/v1/rules/{rule_id}", patch_rule, methods=["PATCH"]),
+            Route("/v1/rules/{rule_id}", remove_rule, methods=["DELETE"]),
             Route("/v1/input/frame", input_frame, methods=["POST"]),
             Route("/v1/input/text", input_text, methods=["POST"]),
             Route("/v1/input/audio", input_audio, methods=["POST"]),

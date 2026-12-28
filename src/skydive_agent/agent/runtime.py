@@ -32,8 +32,10 @@ from ..actions.parser import LineActionParser, match_instant_clear, match_instan
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
+from pathlib import Path
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
+from ..context.user_rules import UserRulesStore, parse_rule_command
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
@@ -59,6 +61,7 @@ class SkyDiveRuntime:
         asr: FastASR | None = None,
         executor: ActionExecutor | None = None,
         history: HistoryStore | None = None,
+        user_rules: UserRulesStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
     ):
@@ -84,7 +87,23 @@ class SkyDiveRuntime:
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
-        self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space), self.cfg.context)
+        if user_rules is not None:
+            self.user_rules: UserRulesStore | None = user_rules
+        elif getattr(self.cfg.context, "enable_user_rules", True):
+            rules_path = getattr(self.cfg.context, "user_rules_path", "") or str(
+                Path(self.cfg.context.runs_dir) / "user_rules.json"
+            )
+            self.user_rules = UserRulesStore(rules_path)
+        else:
+            self.user_rules = None
+        self.memory = SharedKVCacheMemory32K(
+            build_system_prompt(
+                self._resolved_target(),
+                coord_space=self.cfg.agent.coord_space,
+                user_rules_block=self._user_rules_prompt_block(),
+            ),
+            self.cfg.context,
+        )
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
@@ -312,9 +331,24 @@ class SkyDiveRuntime:
     def _resolved_target(self) -> str:
         return normalize_device_target(self.cfg.agent.device_target)
 
+    def _user_rules_prompt_block(self) -> str:
+        if self.user_rules is None:
+            return ""
+        return self.user_rules.format_for_system_prompt()
+
     def sync_target_prompt(self) -> bool:
-        """Keep Message 0 aligned with the active resolved device target."""
-        return self.memory.set_system_prompt(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space))
+        """Keep Message 0 aligned with the active resolved device target and user rules."""
+        return self.memory.set_system_prompt(
+            build_system_prompt(
+                self._resolved_target(),
+                coord_space=self.cfg.agent.coord_space,
+                user_rules_block=self._user_rules_prompt_block(),
+            )
+        )
+
+    def refresh_system_prompt(self) -> bool:
+        """Refresh Message 0 after persistent user rules change."""
+        return self.sync_target_prompt()
 
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
@@ -624,6 +658,11 @@ class SkyDiveRuntime:
         if not goal:
             raise ValueError("empty input text")
 
+        if self.user_rules is not None:
+            rule_cmd = parse_rule_command(goal)
+            if rule_cmd is not None:
+                return await self._handle_rule_command(rule_cmd, raw_text=goal, source=source)
+
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)
@@ -647,6 +686,61 @@ class SkyDiveRuntime:
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
+
+    async def _handle_rule_command(
+        self,
+        cmd: Any,
+        *,
+        raw_text: str,
+        source: str,
+    ) -> dict[str, Any]:
+        self.history.log_user_input(raw_text, source=source)
+        await self._emit("input.accepted", source=source, text=raw_text)
+        assert self.user_rules is not None
+        if cmd.action == "add":
+            try:
+                rule, created = self.user_rules.add_rule(cmd.text, kind=cmd.kind)
+            except ValueError as exc:
+                await self._emit("rules.rejected", error=str(exc))
+                return {"status": "rejected", "rule_command": "add", "error": str(exc)}
+            self.refresh_system_prompt()
+            await self._emit("rules.updated", action="add", created=created, rule=rule.to_dict())
+            return {
+                "status": "completed",
+                "rule_command": "add",
+                "created": created,
+                "rule": rule.to_dict(),
+                "rules_count": len(self.user_rules.list_rules()),
+            }
+        if cmd.action == "delete":
+            removed = self.user_rules.delete_by_query(cmd.text)
+            if removed:
+                self.refresh_system_prompt()
+            await self._emit("rules.updated", action="delete", removed=[r.to_dict() for r in removed])
+            return {
+                "status": "completed",
+                "rule_command": "delete",
+                "removed": [r.to_dict() for r in removed],
+                "rules_count": len(self.user_rules.list_rules()),
+            }
+        if cmd.action == "clear":
+            cleared = self.user_rules.clear()
+            if cleared:
+                self.refresh_system_prompt()
+            await self._emit("rules.updated", action="clear", cleared=cleared)
+            return {
+                "status": "completed",
+                "rule_command": "clear",
+                "cleared": cleared,
+                "rules_count": 0,
+            }
+        rules = [r.to_dict() for r in self.user_rules.list_rules()]
+        return {
+            "status": "completed",
+            "rule_command": "list",
+            "rules": rules,
+            "rules_count": len(rules),
+        }
 
     async def submit_partial_speech(
         self,

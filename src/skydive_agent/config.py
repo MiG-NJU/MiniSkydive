@@ -111,6 +111,9 @@ class ContextConfig:
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
+    # Persistent user preferences & forbidden-action rules (`user_rules.json`).
+    enable_user_rules: bool = True
+    user_rules_path: str = ""  # Empty = <runs_dir>/user_rules.json
     # Bounded on-disk screenshot retention for 7x24 sessions (`frames/`); 0 disables a dimension.
     frame_retention_max_files: int = 4000
     frame_retention_max_bytes: int = 1073741824  # 1 GiB
