@@ -50,6 +50,26 @@ def test_global_actions_do_not_steal_modal_input():
     keys.app._toggle_manual_ink.assert_called_once_with()
 
 
+def test_quit_cancels_first_tick_and_joins_hotkeys(monkeypatch):
+    from windows import miniskydive_win as ui
+
+    app = ui.MiniSkydiveWindowsClient.__new__(ui.MiniSkydiveWindowsClient)
+    app._rich_ui = False
+    app.root = Mock()
+    app.root.after.return_value = "first-tick"
+    app.root.mainloop.side_effect = app._quit_app
+    app.hotkeys = Mock()
+    app.stop_flag = ui.threading.Event()
+    app.tts_player = Mock()
+    app._wake_live_event = Mock()
+    app._request_owned_backend_shutdown = Mock()
+    monkeypatch.setattr(ui.threading, "Thread", Mock())
+    app.run()
+    app.root.after_cancel.assert_called_once_with("first-tick")
+    assert app._tick_after_id is None and app.stop_flag.is_set()
+    app.hotkeys.worker.join.assert_called_once_with(timeout=1)
+
+
 def walk(parent):
     for child in parent.winfo_children():
         yield child
