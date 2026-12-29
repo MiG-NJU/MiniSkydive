@@ -599,26 +599,43 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             body = await req.json()
         except Exception:
             body = {}
-        if "device_target" in body and isinstance(body["device_target"], str):
+        cfg = rt.cfg.agent
+        target, serial = cfg.device_target, cfg.adb_serial
+        if isinstance(body.get("device_target"), str):
             val = body["device_target"].strip().lower()
             if val == "phone":
                 val = "android"
             if val in ("auto", "macos", "windows", "linux", "android"):
-                rt.cfg.agent.device_target = val
-        if "adb_serial" in body and isinstance(body["adb_serial"], str):
-            rt.cfg.agent.adb_serial = body["adb_serial"].strip()
-        if not rt._custom_executor:
+                target = val
+        if isinstance(body.get("adb_serial"), str):
+            serial = body["adb_serial"].strip()
+
+        resolved = normalize_device_target(target)
+        changed = resolved != rt._resolved_target() or (resolved == "android" and serial != cfg.adb_serial)
+        if changed:
+            # Keep the old executors bound until work based on their frames has stopped.
+            current = set(sessions._app_sessions.values())
+            if not rt.is_idle:
+                await rt.stop_current(reason="device_changed")
+            for sess in current:
+                await sess.stop_for_device_change()
+            # A new session or request may have started while cancellation was in progress.
+            if not rt.is_idle or any(
+                s not in current or not s.runtime.is_idle for s in sessions._app_sessions.values()
+            ):
+                return JSONResponse({"ok": False, "error": "device_busy"}, status_code=409)
+            rt._latest_frame = None
+
+        cfg.device_target, cfg.adb_serial = target, serial
+        if not rt._custom_executor and changed:
             rt.executor = rt._build_default_executor()
         rt.sync_target_prompt()
-        # Propagate updated target/serial to all live app/console sessions
-        for sess in list(sessions._app_sessions.values()):
-            sess.runtime.cfg.agent.device_target = rt.cfg.agent.device_target
-            sess.runtime.cfg.agent.adb_serial = rt.cfg.agent.adb_serial
+        for sess in sessions._app_sessions.values():
+            if changed:
+                sess.clear_device_frames()
+            sess.runtime.cfg.agent.device_target = target
+            sess.runtime.cfg.agent.adb_serial = serial
             sess.runtime.sync_target_prompt()
-            sess._local_watch_prev_gray = None
-            if rt._resolved_target() == "android":
-                sess.latest_app_frame = None
-                sess._last_app_frame_at = 0.0
         return await get_device(req)
 
     async def device_screenshot(_req: Request) -> Response:

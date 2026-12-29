@@ -363,6 +363,14 @@ class _SkydiveWireExecutor:
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
+        # Never drive a newly selected device from a synthetic fallback image.
+        if (
+            self._session.mode != "dry-run"
+            and verb not in ("done", "wait", "mouse_up")
+            and self._session._captured_generation != self._session._device_generation
+        ):
+            return ActionResult(command=cmd, ok=False, error="waiting_for_device_frame")
+
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print(f"[APP] open_app {app_name}", flush=True)
@@ -597,6 +605,8 @@ class SkydiveAppSession:
         self.client_capabilities: set[str] = set()
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
+        self._device_generation = 0
+        self._captured_generation = 0
         self._local_watch_seq: int = 0
         self._local_watch_prev_gray: np.ndarray | None = None
         self._local_watch_task: asyncio.Task[Any] | None = None
@@ -823,11 +833,11 @@ class SkydiveAppSession:
         )
         if can_local and not self.runtime.cfg.agent.dry_run:
             try:
-                return self._capture_local_target(
-                    max_edge=max_edge,
-                    jpeg_quality=quality,
-                    seq=seq,
-                )
+                generation = self._device_generation
+                frame = self._capture_local_target(max_edge=max_edge, jpeg_quality=quality, seq=seq)
+                if generation == self._device_generation:
+                    self._captured_generation = generation
+                    return frame
             except Exception as exc:
                 print(f"[SCREEN] Local {target} capture fallback failed: {exc}", flush=True)
         # Fallback synthetic empty frame only if neither App nor local device capture succeeded
@@ -1098,6 +1108,7 @@ class SkydiveAppSession:
 
     async def _start_task(self, text: str, *, source: str) -> None:
         goal = text.strip()
+        device_generation = self._device_generation
         if not goal:
             return
         await self.interrupt_tts("new_input")
@@ -1144,6 +1155,8 @@ class SkydiveAppSession:
                 await asyncio.wait_for(self._frame_ready.wait(), timeout=0.4)
             except TimeoutError:
                 pass
+        if device_generation != self._device_generation:
+            return
         if self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return
@@ -1154,7 +1167,8 @@ class SkydiveAppSession:
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        if device_generation == self._device_generation:
+            await self.runtime.submit_text(goal, source=source, wait=False)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1302,6 +1316,7 @@ class SkydiveAppSession:
             if seq >= self.latest_app_seq:
                 self.latest_app_seq = seq
                 self.latest_app_frame = frame
+                self._captured_generation = self._device_generation
                 self._last_app_frame_at = time.monotonic()
             self._frame_ready.set()
             return
@@ -1356,6 +1371,23 @@ class SkydiveAppSession:
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
+
+    async def stop_for_device_change(self) -> None:
+        self._discard_pending_speech()
+        if self._realtime is not None:
+            await self._realtime.cancel_current(reason="device_changed")
+        if not self.runtime.is_idle or self._active_task_id is not None:
+            await self.runtime.stop_current(reason="device_changed")
+
+    def clear_device_frames(self) -> None:
+        self._device_generation += 1
+        self.latest_app_frame = None
+        self._app_frames_by_seq.clear()
+        self._frame_ready.clear()
+        self._last_app_frame_at = 0.0
+        self._local_watch_prev_gray = None
+        self.runtime._latest_frame = None
+        self.runtime._live_stream_frames.clear()
 
     def _apply_mode(self, mode: str) -> None:
         self.mode = mode
@@ -1798,6 +1830,7 @@ class SkydiveAppSession:
                 self._local_watch_prev_gray = None
                 continue
             try:
+                device_generation = self._device_generation
                 self._local_watch_seq += 1
                 seq = self._local_watch_seq
                 frame = await asyncio.to_thread(
@@ -1811,6 +1844,9 @@ class SkydiveAppSession:
                     self._local_watch_prev_gray,
                     frame.jpeg_bytes,
                 )
+                if device_generation != self._device_generation:
+                    continue
+                self._captured_generation = device_generation
                 self._local_watch_prev_gray = gray
                 if true_ratio > 0.0:
                     await self._maybe_trigger_screen_watch(
