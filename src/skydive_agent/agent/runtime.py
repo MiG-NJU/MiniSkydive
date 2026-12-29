@@ -1315,15 +1315,16 @@ class SkyDiveRuntime:
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
                     await worker
-                except BaseException:
+                except BaseException as exc:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
                     executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
+                    reason = "interrupted by user" if isinstance(exc, asyncio.CancelledError) else "fast action failed"
                     partial_reply = (
-                        "\n".join(executed_lines) + "\n# interrupted by user"
+                        "\n".join(executed_lines) + f"\n# {reason}"
                         if executed_lines
-                        else "# interrupted by user before any action executed"
+                        else f"# {reason} before any action executed"
                     )
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
                     if not ephemeral_probe or executed_lines:

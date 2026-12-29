@@ -330,11 +330,14 @@ class UnifiedDualModeLLM:
                             continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
                     self._uploaded_img_keys.update(newly_sent)
+                    # A normal return lets the runtime flush an unterminated action line.
+                    completed = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            completed = True
                             break
                         try:
                             ev = json.loads(data_str)
@@ -348,6 +351,11 @@ class UnifiedDualModeLLM:
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
+                        reason = choices[0].get("finish_reason")
+                        if reason:
+                            if reason != "stop":
+                                raise RuntimeError(f"Fast action LLM stream interrupted ({reason})")
+                            completed = True
                         delta = choices[0].get("delta") or {}
                         content = delta.get("content")
                         if content:
@@ -355,6 +363,8 @@ class UnifiedDualModeLLM:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
                             yield content
+                    if not completed:
+                        raise RuntimeError("Fast action LLM stream ended without a completion marker")
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):

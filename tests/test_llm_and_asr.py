@@ -136,6 +136,62 @@ def test_sse_stream_and_low_reflection_mock_transport():
     assert ref.usage["prompt_tokens_details"]["cached_tokens"] == 1024
 
 
+@pytest.mark.parametrize("reason,done,ok", [
+    ("length", True, False), ("content_filter", False, False), (None, False, False),
+    ("stop", False, True), (None, True, True),
+])
+def test_fast_stream_requires_normal_end_before_flushing_a_tail(reason, done, ok):
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        events = [
+            {"choices": [{"delta": {"content": "click 24 3"}}]},
+            {"choices": [{"delta": {}, "finish_reason": reason}]},
+            {"choices": [], "usage": {"prompt_tokens": 101}},
+        ]
+        sse = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, text=sse + ("data: [DONE]\n\n" if done else ""))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(), http_client=http)
+            stream = llm.stream_fast_action([{"role": "user", "content": "click"}])
+            assert await anext(stream) == "click 24 3"
+            if ok:
+                assert [chunk async for chunk in stream] == []
+                assert llm.last_usage == {"prompt_tokens": 101}
+            else:
+                with pytest.raises(RuntimeError, match="Fast action LLM stream"):
+                    await anext(stream)
+
+    asyncio.run(run())
+
+
+def test_truncation_keeps_completed_action_but_does_not_dispatch_tail(tmp_path):
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"say \\"ready\\"\\nclick 24 3"}}]}\n\n'
+            await asyncio.sleep(0)  # Let the complete line reach the executor.
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
+
+    def handler(request):
+        return httpx.Response(404) if request.method == "GET" else httpx.Response(200, stream=Stream())
+
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(cfg.llm, http_client=http)
+            rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR())
+            result = await rt.submit_text("check")
+            assert result["status"] == "error"
+            assert rt.memory.messages()[-1]["content"] == 'say "ready"\n# fast action failed'
+            assert "click 24" not in rt.history.events_path.read_text(encoding="utf-8")
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
 def test_fast_stream_raises_on_error_after_partial_action():
     def handler(request: httpx.Request):
         if request.method == "GET":
