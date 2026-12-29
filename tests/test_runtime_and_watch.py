@@ -63,6 +63,43 @@ def test_fast_actions_execute_while_stream_is_still_generating(tmp_path):
     assert marks["first_cmd_executed"] < marks["second_line_yielded"]
 
 
+def test_fast_terminal_command_drops_queued_and_streamed_tail(tmp_path):
+    async def run(terminal, held=False):
+        seen = []
+        first = "mouse_down 20 30" if held else 'say "checking"'
+
+        class Model:
+            last_usage = {}
+            last_ttft_ms = 0
+
+            async def stream_fast_action(self, messages):
+                yield f'{first}\n{terminal} "end"\nclick 24 30\n'
+                await asyncio.sleep(0)
+                yield 'type "late"\nmouse_up 20 30\npress enter'
+
+            async def reflect_low_thinking(self, messages):
+                return LLMCallResult(content='{"task_completed":true,"should_continue":false}')
+
+        async def execute(cmd, frame):
+            seen.append(cmd.verb)
+            return ActionResult(cmd)
+
+        rt = SkyDiveRuntime(AppConfig(vad=VADConfig(backend="energy")), llm=Model(), asr=MockASR(),
+                            history=HistoryStore(tmp_path, session_id=f"{terminal}-{held}"), executor=CallbackExecutor(execute))
+        result = await rt.submit_text("check")
+        expected = [first, f'{terminal} "end"'] + (["mouse_up 20 30"] if held else [])
+        assert seen == [line.split()[0] for line in expected]
+        assert bool(result["steps"][0]["reflection"]) == (terminal == "escalate" or held)
+        events = [json.loads(line) for line in rt.history.events_path.read_text(encoding="utf-8").splitlines()]
+        assert [e["raw"] for e in events if e["kind"] == "fast_action"] == ["\n".join(expected)]
+        assert rt.memory.messages()[2]["content"] == "\n".join(expected)
+        await rt.aclose()
+
+    for terminal in ("done", "escalate"):
+        asyncio.run(run(terminal))
+    asyncio.run(run("done", held=True))
+
+
 def test_drawing_primitives_stroke_circle_and_mouse_hold() -> None:
     from skydive_agent.actions.parser import parse_action_line
 
