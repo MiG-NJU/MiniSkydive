@@ -11,6 +11,8 @@ from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
+_TYPE_RE = re.compile(r"^type\s+", re.IGNORECASE)
+_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’", "„": "”"}
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
 
@@ -58,11 +60,13 @@ def _clean_line(raw: str) -> str:
     if "<｜DSML｜" in s or "<|DSML|" in s:
         s = _DSML_INVOKE_RE.sub(r"\1 ", s)
         s = _DSML_CLOSE_RE.sub("", s).strip()
-    for a, b in (("“", '"'), ("”", '"'), ("„", '"'), ("‘", "'"), ("’", "'")):
-        s = s.replace(a, b)
     s = _PREFIX_RE.sub("", s).strip()
     while s.endswith("`"):
         s = s[:-1].strip()
+    if _TYPE_RE.match(s):
+        return s
+    for a, b in (("“", '"'), ("”", '"'), ("„", '"'), ("‘", "'"), ("’", "'")):
+        s = s.replace(a, b)
     return s
 
 
@@ -249,7 +253,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         except (ValueError, OverflowError):
             return None
     if first_verb in _STRING_VERBS and len(parts) == 2:
-        text = _unquote(parts[1])
+        value = parts[1]
+        if first_verb == "type" and value[0] in ("“", "‘", "„") and value[-1] == _QUOTES[value[0]]:
+            value = '"' + value[1:-1] + '"'
+        text = _unquote(value)
         if text:
             if first_verb in ("say", "reply", "answer", "popup", "speak"):
                 norm_verb = "say"
@@ -384,9 +391,31 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
 class LineActionParser:
     def __init__(self) -> None:
         self._buf = ""
+        self._type_lines: list[str] = []
+        self._closing_quote = ""
         self._dsml_buf = ""
 
     def _consume_line(self, line: str) -> list[ActionCommand]:
+        # Keep command-looking lines inside a quoted type payload until its closing quote.
+        if not self._dsml_buf:
+            if self._type_lines:
+                tail = line.rstrip()
+            else:
+                cleaned = _clean_line(line)
+                match = _TYPE_RE.match(cleaned)
+                tail = cleaned[match.end():] if match else ""
+                self._closing_quote = _QUOTES.get(tail[:1], "")
+                tail = tail[1:]
+            if self._closing_quote:
+                self._type_lines.append(line)
+                prefix = tail[:-1]
+                if not tail.endswith(self._closing_quote) or (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+                    return []
+                line = "\n".join(self._type_lines)
+                self._type_lines.clear()
+                self._closing_quote = ""
+                cmd = parse_action_line(line)
+                return [cmd] if cmd else []
         s = line.strip()
         if not s:
             return []
@@ -412,7 +441,7 @@ class LineActionParser:
         out: list[ActionCommand] = []
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            out.extend(self._consume_line(line))
+            out.extend(self._consume_line(line.removesuffix("\r")))
         return out
 
     def flush(self) -> list[ActionCommand]:
@@ -420,6 +449,9 @@ class LineActionParser:
         if self._buf.strip():
             out.extend(self._consume_line(self._buf))
             self._buf = ""
+        # A truncated stream must not type a fragment or dispatch its embedded lines.
+        self._type_lines.clear()
+        self._closing_quote = ""
         if self._dsml_buf.strip():
             for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
                 synthesized = _dsml_block_to_line(m.group(1), m.group(2))
