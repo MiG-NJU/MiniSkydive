@@ -735,6 +735,51 @@ def test_fast_escalate_hands_project_inspection_directly_to_slow_bash(tmp_path: 
     assert any(t == "assistant.reply" and "DemoWidget" in d["text"] for t, d in events)
 
 
+def test_unavailable_planner_tools_replan_once_without_forwarding_to_fast(tmp_path):
+    async def run(name, plans, expected, reason):
+        fast, slow = [], []
+        replies = iter(plans)
+
+        class Model:
+            last_usage = {}
+            last_ttft_ms = 0
+
+            async def stream_fast_action(self, messages):
+                fast.append(messages[-1]["content"])
+                yield 'escalate "check data"\n' if len(fast) == 1 else 'say "need help"\ndone "asked"\n'
+
+            async def reflect_low_thinking(self, messages):
+                slow.append(messages[-1]["content"])
+                return LLMCallResult(content=json.dumps({
+                    "task_completed": name == "false_success" and len(slow) == 2,
+                    "should_continue": True, "next_action_plan": next(replies),
+                }))
+
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.agent.allow_slow_bash = False
+        cfg.agent.slow_max_tool_rounds = 1
+        history = HistoryStore(tmp_path, session_id=name)
+        rt = SkyDiveRuntime(cfg, llm=Model(), asr=MockASR(), history=history)
+        result = await rt.submit_text("check data")
+        assert result["status"] == expected
+        assert len(slow) == len(plans) and reason in slow[-1].lower()
+        if expected == "paused":
+            assert len(fast) == 1
+            assert not result["last_reflection"]["should_continue"]
+        else:
+            assert len(fast) == 2 and "ask the user" in fast[-1]
+        events = [json.loads(line)["kind"] for line in history.events_path.read_text(encoding="utf-8").splitlines()]
+        assert "bash" not in events
+        assert events.count("recall") == (1 if name == "limit" else 0)
+        await rt.aclose()
+
+    query = "recall_history last 1m"
+    asyncio.run(run("limit", [query, query, query], "paused", "limit"))
+    asyncio.run(run("disabled", ["run_bash echo demo", "ask the user"], "completed", "disabled"))
+    asyncio.run(run("retry", ["bash echo demo"] * 2, "paused", "disabled"))
+    asyncio.run(run("false_success", ["run_bash echo demo", ""], "paused", "disabled"))
+
+
 def test_slow_task_completed_with_say_plan_still_delivers_reply_and_noop_triggers_slow(tmp_path: Path) -> None:
     """1) Fast `noop` on a real user task must still invoke slow verifier;
     2) If slow sets `task_completed=true` with `say "..."` in `next_action_plan`, the reply is delivered."""

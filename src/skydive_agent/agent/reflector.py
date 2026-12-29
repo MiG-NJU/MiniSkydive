@@ -145,6 +145,22 @@ class PostActionReflector:
             tag_prefix=f"reflect_step_{step}",
         )
 
+    async def evaluate_tool_unavailable(
+        self, *, goal: str, step: int, memory: SharedKVCacheMemory32K, reason: str
+    ) -> ReflectionReport:
+        return await self._run_reflect_turn(
+            prompt=(
+                f"[MODE: LOW_THINK_REFLECT]\nGoal: {goal}\n"
+                f"The requested tool did not run: {reason}. No result was obtained.\n"
+                "Set task_completed=false. Give a feasible next action without tools, or pause with "
+                "should_continue=false and explain the blocker in next_action_plan. Return strict JSON."
+            ),
+            memory=memory,
+            frame=None,
+            extra_frames=None,
+            tag_prefix=f"reflect_tool_unavailable_step_{step}",
+        )
+
     async def evaluate_with_recall(
         self,
         *,
