@@ -1108,12 +1108,12 @@ class SkydiveAppSession:
 
     async def _start_task(self, text: str, *, source: str) -> None:
         goal = text.strip()
-        device_generation = self._device_generation
         if not goal:
             return
         await self.interrupt_tts("new_input")
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
+        device_generation = self._device_generation
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
