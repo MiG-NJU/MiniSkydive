@@ -1430,3 +1430,100 @@ def test_task_summary_includes_total_steps(tmp_path):
     assert res["status"] == "completed"
     assert res["total_steps"] == 1
     assert len(res["steps"]) == 1
+
+
+class _SingleActionThenDoneLLM:
+    def __init__(self, action_line: str) -> None:
+        self.action_line = action_line
+        self.last_usage: dict[str, Any] = {}
+        self.last_ttft_ms = 1.0
+        self.calls = 0
+
+    async def stream_fast_action(self, messages):
+        self.calls += 1
+        if self.calls == 1:
+            yield self.action_line + "\n"
+        else:
+            yield 'done "ok"\n'
+
+    async def reflect_low_thinking(self, messages) -> LLMCallResult:
+        return LLMCallResult(
+            content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}),
+            elapsed_ms=1.0,
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _measure_action_to_capture_ms(tmp_path, action_line: str) -> float:
+    action_t: list[float] = []
+    capture_t: list[float] = []
+
+    async def execute(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        action_t.append(time.perf_counter())
+        return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+    def fresh(seq: int) -> ScreenFrame:
+        capture_t.append(time.perf_counter())
+        return ScreenFrame(jpeg_bytes=_fresh_jpeg((30, 120, 220)), width=320, height=180, seq=seq, ts=time.time())
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.dry_run = False
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.post_action_settle_ms = 180
+    cfg.context.persistent_desktop_memory = False
+    cfg.context.restore_recent_memory = False
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=_SingleActionThenDoneLLM(action_line),
+        asr=MockASR(),
+        executor=CallbackExecutor(execute),
+        history=HistoryStore(tmp_path, session_id=f"settle-{len(action_line)}"),
+        fresh_frame_provider=fresh,
+    )
+    rt.update_frame(_fresh_jpeg((10, 10, 10)), 320, 180)
+    res = asyncio.run(rt.submit_text("test", wait=True))
+    assert res["status"] == "completed"
+    assert action_t and capture_t
+    return (capture_t[0] - action_t[0]) * 1000.0
+
+
+def test_navigation_actions_wait_longer_than_regular_clicks_before_screenshot(tmp_path):
+    click_ms = _measure_action_to_capture_ms(tmp_path / "click", "click 10 10")
+    open_url_ms = _measure_action_to_capture_ms(tmp_path / "url", 'open_url "https://www.baidu.com"')
+    press_enter_ms = _measure_action_to_capture_ms(tmp_path / "enter", "press enter")
+
+    assert 140 <= click_ms < 500
+    assert open_url_ms >= 760
+    assert press_enter_ms >= 760
+
+
+def test_long_wait_is_not_clamped_to_2500ms(tmp_path):
+    from skydive_agent.actions.parser import parse_action_line
+
+    assert parse_action_line("wait 15000").args["ms"] == 15_000
+    assert parse_action_line("wait 20000").args["ms"] == 15_000
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.dry_run = False
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.post_action_settle_ms = 0
+    cfg.context.persistent_desktop_memory = False
+    cfg.context.restore_recent_memory = False
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=_SingleActionThenDoneLLM("wait 2600"),
+        asr=MockASR(),
+        executor=CallbackExecutor(lambda cmd, frame: asyncio.sleep(0, result=ActionResult(command=cmd, ok=True, elapsed_ms=1.0))),
+        history=HistoryStore(tmp_path, session_id="long-wait"),
+    )
+    rt.update_frame(_fresh_jpeg((20, 20, 20)), 320, 180)
+
+    t0 = time.perf_counter()
+    res = asyncio.run(rt.submit_text("wait for page", wait=True))
+    elapsed = time.perf_counter() - t0
+
+    assert res["status"] == "completed"
+    assert elapsed >= 2.5
+    assert elapsed < 6.0

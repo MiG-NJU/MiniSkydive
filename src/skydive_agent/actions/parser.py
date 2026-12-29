@@ -336,7 +336,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
+            return ActionCommand(verb="wait", args={"ms": max(0, min(15_000, int(round(float(rest[0])))))}, raw=line)
         if verb == "noop":
             return ActionCommand(verb="noop", args={}, raw=line)
         if verb in ("escalate", "plan"):
