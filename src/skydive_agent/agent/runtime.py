@@ -1672,17 +1672,27 @@ class SkyDiveRuntime:
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
                     tool_rounds = 0
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+                    while decision.should_continue and not decision.task_completed:
                         recall_req = parse_recall_directive(decision.next_action_plan)
-                        bash_cmd = (
-                            parse_bash_directive(decision.next_action_plan)
-                            if (recall_req is None and self.cfg.agent.allow_slow_bash)
-                            else None
-                        )
+                        bash_cmd = parse_bash_directive(decision.next_action_plan)
                         if recall_req is None and bash_cmd is None:
                             break
                         tool_rounds += 1
-                        if recall_req is not None:
+                        if tool_rounds > max_tool_rounds or (bash_cmd and not self.cfg.agent.allow_slow_bash):
+                            # Request one tool-free plan. Never hand a slow-only directive to Fast.
+                            reason = "Tool round limit reached" if tool_rounds > max_tool_rounds else "Bash is disabled"
+                            report = await self.reflector.evaluate_tool_unavailable(
+                                goal=goal, step=step, memory=self.memory, reason=reason,
+                            )
+                            retry = report.decision
+                            plan = retry.next_action_plan.strip()
+                            if retry.task_completed or (
+                                retry.should_continue and (not plan or parse_recall_directive(plan) or parse_bash_directive(plan))
+                            ):
+                                report.decision = ReflectionDecision(
+                                    task_completed=False, should_continue=False, next_action_plan=reason,
+                                )
+                        elif recall_req is not None:
                             await self._emit("history.recalling", step=step, request=decision.next_action_plan[:80])
                             recalled = self.history.recall_window(
                                 recall_req["start"],
