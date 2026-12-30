@@ -12,12 +12,14 @@ import base64
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from .actions import windows_form
 from .actions.executor import (
     DryRunExecutor,
     MacOSExecutor,
@@ -122,6 +124,16 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "computer_fill_form",
+        "description": (
+            "Fill 2 to 4 empty native Windows Edit fields in one call. Use only independent visible fields "
+            "and values the user provided. Pass the latest Windows screenshot seq as frame_seq and each "
+            "field's pixel coordinates and text. Do not use for credentials, web forms or auto-submit forms. "
+            "Inspect the returned screenshot before continuing. Escape stops subsequent input."
+        ),
+        "inputSchema": windows_form.FormRequest.model_json_schema(),
+    },
+    {
         "name": "computer_open",
         "description": "Open an application by name/package or open a URL on macOS, Windows, or Android Phone.",
         "inputSchema": {
@@ -173,6 +185,7 @@ class SkydiveMCPServer:
                 adb_serial=self._adb_serial,
             )
         self._latest_frame: ScreenFrame | None = None
+        self._form_focus: tuple[int, int] | None = None
         self._latest_target: str = self._target
         self._seq = 0
         self._executors: dict[tuple[str, str], Any] = {}
@@ -208,6 +221,7 @@ class SkydiveMCPServer:
         jq = max(20, min(95, int(jpeg_quality)))
         eff_target = target or self._target
         eff_serial = self._adb_serial if adb_serial is None else adb_serial
+        focus = windows_form._focus() if eff_target == "windows" and not self._dry_run else None
         if eff_target == "macos":
             frame = capture_macos_screen(max_edge=me, jpeg_quality=jq, seq=self._seq)
         else:
@@ -220,6 +234,8 @@ class SkydiveMCPServer:
             )
         self._latest_frame = frame
         self._latest_target = eff_target
+        self._form_focus = focus if focus and windows_form._focus() == focus else None
+        self._capture_size = (me, jq)
         return frame
 
     @staticmethod
@@ -250,6 +266,32 @@ class SkydiveMCPServer:
                     p.write_bytes(frame.jpeg_bytes)
                     note = f"Saved screenshot to {p}"
                 return {"content": self._frame_content(frame, note), "isError": False}
+
+            if name == "computer_fill_form":
+                request = windows_form.FormRequest.model_validate(args)
+                fields = request.fields
+                if self._dry_run or request.dry_run:
+                    text = f"Dry run. Validated {len(fields)} field descriptions only."
+                    return {"content": [{"type": "text", "text": text}], "isError": False}
+                frame = self._latest_frame
+                focus = self._form_focus
+                if (not frame or self._latest_target != "windows" or frame.seq != request.frame_seq
+                        or not frame.display_bounds or not frame.display_id or not focus
+                        or not 0 <= time.time() - frame.ts <= 30):
+                    raise ValueError("Take a fresh Windows screenshot of the active form first")
+                if any(f.x >= frame.width or f.y >= frame.height for f in fields):
+                    raise ValueError("Coordinates outside the screenshot")
+                edge, quality = self._capture_size
+                current = self._capture(edge, quality, target="windows")
+                if (focus != self._form_focus or current.display_bounds != frame.display_bounds
+                        or current.display_id != frame.display_id or current.jpeg_bytes != frame.jpeg_bytes):
+                    raise ValueError("Screen or focus changed. Inspect a new screenshot first")
+                await windows_form.fill_form(fields, current, focus)
+                try:
+                    after = self._capture(edge, quality, target="windows")
+                except Exception as exc:
+                    raise RuntimeError(f"Verified {len(fields)} fields. Post-action screenshot failed") from exc
+                return {"content": self._frame_content(after, f"Verified {len(fields)} fields."), "isError": False}
 
             if name == "computer_action":
                 eff_target, eff_serial = self._resolve_call_target(args)
