@@ -1,6 +1,7 @@
 """Offline reflection protocol and verification tests. No real actions or model calls."""
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -76,7 +77,8 @@ def run_task(tmp_path, check, *, first=BAD, stale=False):
     rt = SkyDiveRuntime(
         cfg, llm=Model(), asr=MockASR(), executor=CallbackExecutor(execute),
         history=HistoryStore(tmp_path, session_id="recovery"),
-        fresh_frame_provider=lambda seq: frame or ScreenFrame(b"new-image", 40, 40, seq=seq),
+        # Simulate delivery after the request even on a coarse Windows clock.
+        fresh_frame_provider=lambda seq: frame or ScreenFrame(b"new-image", 40, 40, seq=seq, ts=time.time() + 0.05),
     )
     rt.on_event(events.append)
     result = asyncio.run(rt.submit_text("Check the search results", wait=True))

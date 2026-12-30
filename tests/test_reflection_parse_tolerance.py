@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -75,7 +76,8 @@ def _runtime(tmp_path: Path, llm: Any) -> SkyDiveRuntime:
     cfg.agent.fast_burst_max_steps = 12
     rt = SkyDiveRuntime(
         cfg, llm=llm, asr=MockASR(),
-        fresh_frame_provider=lambda seq: ScreenFrame(b"fresh", 320, 180, seq=seq),
+        # Simulate delivery after the request even on a coarse Windows clock.
+        fresh_frame_provider=lambda seq: ScreenFrame(b"fresh", 320, 180, seq=seq, ts=time.time() + 0.05),
     )
     rt.update_frame(b"fake-jpeg-bytes", 320, 180, label="init")
     return rt
