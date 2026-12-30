@@ -21,6 +21,7 @@ runs/
 .env.local
 
 # Release archives & Android binary build caches
+/SkyDive-Arena.html
 dist/
 *.zip
 *.dmg
@@ -32,3 +33,7 @@ android/app/build/
 android/app/libs/*.aar
 android/app/src/main/assets/models/
 android/keystore/
+
+# Windows PyInstaller build outputs
+windows/build/
+windows/*.spec

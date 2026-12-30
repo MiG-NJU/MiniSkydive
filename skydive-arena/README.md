@@ -2,7 +2,7 @@
   <h1>Skydive-Arena</h1>
   <p><strong>A Controlled Real-Time Desktop Benchmark for Full-Duplex Human–AI Collaboration</strong></p>
   <p>
-    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a> &nbsp;|&nbsp; <a href="../README.md">← Back to MiniSkydive</a>
+    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a> &nbsp;|&nbsp; <a href="https://huggingface.co/spaces/lxysl/skydive-arena">🤗 Try Online</a> &nbsp;|&nbsp; <a href="../README.md">← Back to MiniSkydive</a>
   </p>
 </div>
 
@@ -16,16 +16,18 @@
 
 ## Quick Start
 
+**Try online:** all 13 tasks run on [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena). For a full-page view, which is also the one to point an agent at, open [lxysl-skydive-arena.static.hf.space](https://lxysl-skydive-arena.static.hf.space/?lang=en).
+
 ### 1. Run in Browser (100% Offline, Zero Setup)
 
 All 13 interactive tasks—including WebGL 2 + MuJoCo 3D physics (`E4 Robot`), embedded Univer Sheets (`E2 Desk`), and pre-synthesized English/Chinese speech—run completely offline in any modern desktop browser without an API key, account, or backend server:
 
 ```bash
-# Open directly in your desktop browser (English track: ?lang=en, Chinese track: ?lang=zh)
-open skydive-arena/index.html?lang=en        # macOS
+# On macOS, open the file from the repository root and select English if needed.
+open skydive-arena/index.html
 # or serve locally over HTTP:
 python3 -m http.server 8765 -d skydive-arena
-# Visit http://127.0.0.1:8765/?lang=en
+# Visit http://127.0.0.1:8765/?lang=en or http://127.0.0.1:8765/?lang=zh
 ```
 
 - Turn **sound ON** before starting audio-visual or spoken-collaboration tasks.
