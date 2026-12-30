@@ -11,7 +11,8 @@ import pytest
 from skydive_agent.agent.reflector import parse_reflection_json
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
-from skydive_agent.config import AppConfig
+from skydive_agent.config import AppConfig, VADConfig
+from skydive_agent.types import ScreenFrame
 from skydive_agent.llm.client import LLMCallResult
 
 
@@ -23,22 +24,17 @@ def test_parse_reflection_json_accepts_common_model_variants() -> None:
     assert d.task_completed is False and d.should_continue is True
     assert d.next_action_plan == "click 10 20\ntype hello"
 
-    # Missing task_completed is inferred from the plan instead of raising
-    d = parse_reflection_json('{"should_continue": true, "next_action_plan": "click 10 20"}')
-    assert d.task_completed is False and d.should_continue is True and d.next_action_plan == "click 10 20"
-
-    # Missing should_continue is inferred from task_completed + plan
-    d = parse_reflection_json('{"task_completed": false, "next_action_plan": "press return"}')
-    assert d.should_continue is True
-    d = parse_reflection_json('{"task_completed": true, "next_action_plan": ""}')
-    assert d.should_continue is False
-
-    # Trailing prose with braces / two JSON objects -> first valid object wins
-    d = parse_reflection_json(
-        '{"task_completed": false, "should_continue": true, "next_action_plan": "click 10 20"}\n'
-        'Note: fallback schema is {"task_completed": true}'
-    )
-    assert d.should_continue is True and d.next_action_plan == "click 10 20"
+    # Ambiguous partial decisions must go through visual verification.
+    for ambiguous in (
+        '{"should_continue": true, "next_action_plan": "click 10 20"}',
+        '{"task_completed": false, "next_action_plan": "press return"}',
+        '{"task_completed": true, "next_action_plan": ""}',
+        '{"task_completed": false, "should_continue": true, "next_action_plan": "click 10 20"}'
+        ' Note: fallback schema is {"task_completed": true}',
+        "{'task_completed': True, 'task_completed': False, 'should_continue': False}",
+    ):
+        with pytest.raises(ValueError):
+            parse_reflection_json(ambiguous)
 
     # Nested envelope
     d = parse_reflection_json(
@@ -72,12 +68,15 @@ def test_parse_reflection_json_accepts_common_model_variants() -> None:
 
 
 def _runtime(tmp_path: Path, llm: Any) -> SkyDiveRuntime:
-    cfg = AppConfig()
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
     cfg.context.runs_dir = str(tmp_path / "runs")
     cfg.agent.dry_run = True
     cfg.agent.auto_capture_screen = False
     cfg.agent.fast_burst_max_steps = 12
-    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR())
+    rt = SkyDiveRuntime(
+        cfg, llm=llm, asr=MockASR(),
+        fresh_frame_provider=lambda seq: ScreenFrame(b"fresh", 320, 180, seq=seq),
+    )
     rt.update_frame(b"fake-jpeg-bytes", 320, 180, label="init")
     return rt
 
@@ -106,6 +105,9 @@ class _OneBadReflectLLM:
             return LLMCallResult(content="I think we should keep going but this is not JSON")
         return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
 
+    async def verify_reflection(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        return LLMCallResult(content='{"outcome":"continue","evidence":"Results shown","plan":"Read results"}')
+
     async def aclose(self) -> None:
         return None
 
@@ -121,11 +123,12 @@ def test_malformed_reflection_does_not_abort_runnable_task(tmp_path: Path) -> No
 
     # The stored assistant reply for the failed reflection is valid JSON, not the raw garbage.
     assistant_texts = [t.text for t in rt.memory._turns if t.role == "assistant"]
-    fallback_replies = [t for t in assistant_texts if "not valid JSON" in t]
+    assert all("not JSON" not in t for t in assistant_texts)
+    fallback_replies = [t for t in assistant_texts if "Read results" in t]
     assert len(fallback_replies) == 1
     parsed = json.loads(fallback_replies[0])
     assert parsed["task_completed"] is False and parsed["should_continue"] is True
-    assert "not valid JSON" in parsed["next_action_plan"]
+    assert parsed["next_action_plan"] == "Read results"
 
 
 class _AlwaysBadReflectLLM:
@@ -137,7 +140,7 @@ class _AlwaysBadReflectLLM:
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.fast_calls += 1
-        yield "click 40 50\n"
+        yield 'click 40 50\ndone "check"\n'
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         self.reflect_calls += 1
@@ -154,4 +157,5 @@ def test_two_consecutive_malformed_reflections_pause_instead_of_looping(tmp_path
     assert res["status"] == "paused"
     assert llm.reflect_calls == 2  # paused after the second consecutive parse failure
     assert res["last_reflection"]["should_continue"] is False
-    assert "unparseable" in res["last_reflection"]["next_action_plan"]
+    assert "已暂停" in res["message"]
+    assert llm.fast_calls == 1
