@@ -14,27 +14,55 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidUpdateTask(_ task: TaskRecord)
     func sessionDidExecuteClick(atDisplayPoint point: CGPoint)
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String)
+    func sessionDidChangeActiveDisplay(_ displayId: CGDirectDisplayID)
     func sessionDidUpdateMicLevel(_ level: Float)
     func sessionDidReceiveError(code: String, message: String)
 }
 
 public extension SkydiveSessionDelegate {
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
+    func sessionDidChangeActiveDisplay(_ displayId: CGDirectDisplayID) {}
+}
+
+/// A batch may outlive an off/on cycle, so the current toggle alone isn't enough.
+struct SessionDriveMode {
+    private(set) var enabled = true
+    private(set) var revision = 0
+    var wireValue: String { enabled ? "drive" : "dry-run" }
+
+    // Explicit, because a memberwise initializer takes the private access of the setters.
+    init(enabled: Bool = true) {
+        self.enabled = enabled
+    }
+
+    mutating func update(_ enabled: Bool) -> [String: Any]? {
+        guard self.enabled != enabled else { return nil }
+        self.enabled = enabled
+        revision += 1
+        return ["mode": wireValue, "drive_consent": enabled]
+    }
+
+    func allows(_ mode: String, receivedAt revision: Int) -> Bool {
+        mode == "dry-run" || (enabled && self.revision == revision)
+    }
 }
 
 /// Clean-room WebSocket + HTTP client connecting MiniSkydive macOS UI, ScreenCaptureEngine,
-/// MicCaptureEngine, and QuartzActionExecutor to the Python `skydive-agent` backend.
+/// MicCaptureEngine, SpeechOutputEngine, and QuartzActionExecutor to the Python `skydive-agent` backend.
 public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public weak var delegate: SkydiveSessionDelegate?
 
     public let screenCapture = ScreenCaptureEngine()
     public let micCapture = MicCaptureEngine()
+    public let speechOutput = SpeechOutputEngine()
     public let executor = QuartzActionExecutor()
 
     private var urlSession: URLSession!
     private var webSocket: URLSessionWebSocketTask?
     private var wsURL: URL
-    private var driveMode: Bool = true
+    private let driveLock = NSLock()
+    private var driveMode = SessionDriveMode()
+    private var handshakeSent = false
     private var wantLive: Bool = true
     private var includeOwnWindows: Bool = false
     private var isStopped: Bool = true
@@ -60,7 +88,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func setDriveMode(_ enabled: Bool) {
-        driveMode = enabled
+        driveLock.withLock {
+            guard let change = driveMode.update(enabled), handshakeSent else { return }
+            sendJSON(type: "client.state", data: change)
+        }
     }
 
     public func setIncludeOwnWindows(_ include: Bool) {
@@ -73,7 +104,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public func connect(liveOn: Bool, driveMode: Bool, includeOwnWindows: Bool) {
         self.wantLive = liveOn
-        self.driveMode = driveMode
+        driveLock.withLock { self.driveMode = SessionDriveMode(enabled: driveMode) }
         self.includeOwnWindows = includeOwnWindows
         self.isStopped = false
         self.reconnectAttempt = 0
@@ -89,6 +120,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
         micCapture.stop()
+        speechOutput.stop()
         Task { await screenCapture.stop() }
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
     }
@@ -100,6 +132,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             micCapture.start()
             sendJSON(type: "live.start", data: [:])
         } else {
+            speechOutput.stop()
             sendJSON(type: "live.stop", data: [:])
         }
     }
@@ -107,10 +140,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public func sendText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        speechOutput.stop()
         sendJSON(type: "input.text.append", data: ["text": trimmed])
     }
 
     public func sendStop(scope: String = "user") {
+        speechOutput.stop()
         sendJSON(type: "computer.input.nack", data: ["scope": scope])
     }
 
@@ -140,6 +175,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             }
             let llm = obj["llm"] as? [String: Any] ?? [:]
             let asr = obj["asr"] as? [String: Any] ?? [:]
+            let tts = obj["tts"] as? [String: Any] ?? [:]
             let cap = obj["capture"] as? [String: Any] ?? [:]
             return BackendRuntimeConfig(
                 llmDialect: (llm["dialect"] as? String) ?? "deepseek",
@@ -147,10 +183,19 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
+                displayTarget: (cap["display_target"] as? String) ?? (obj["display_target"] as? String) ?? "auto",
                 asrMode: (asr["mode"] as? String) ?? "local",
-                asrEndpoint: (asr["endpoint"] as? String) ?? "https://api.siliconflow.cn/v1/audio/transcriptions",
-                asrModel: (asr["model"] as? String) ?? "FunAudioLLM/SenseVoiceSmall",
+                asrLocalProfile: (asr["local_profile"] as? String) ?? "sensevoice-small",
+                asrEndpoint: (asr["endpoint"] as? String) ?? "",
+                asrModel: (asr["model"] as? String) ?? "",
                 asrHasToken: (asr["has_api_key"] as? Bool) ?? (obj["asr_has_token"] as? Bool) ?? false,
+                ttsEnabled: (tts["enabled"] as? Bool) ?? false,
+                ttsMode: (tts["mode"] as? String) ?? "native",
+                ttsEndpoint: (tts["endpoint"] as? String) ?? "",
+                ttsModel: (tts["model"] as? String) ?? "",
+                ttsVoice: (tts["voice"] as? String) ?? "",
+                ttsRate: (tts["rate"] as? NSNumber)?.doubleValue ?? 1.0,
+                ttsHasToken: (tts["has_api_key"] as? Bool) ?? false,
                 captureMaxEdge: (cap["max_edge"] as? Int) ?? 1280,
                 captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58
             )
@@ -167,11 +212,21 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         llmToken: String?,
         clearLLMToken: Bool,
         virtualCursor: Bool = true,
+        displayTarget: String = "auto",
         asrMode: String,
+        asrLocalProfile: String = "sensevoice-small",
         asrEndpoint: String,
         asrModel: String,
         asrToken: String?,
-        clearASRToken: Bool
+        clearASRToken: Bool,
+        ttsEnabled: Bool = false,
+        ttsMode: String = "native",
+        ttsEndpoint: String = "",
+        ttsModel: String = "",
+        ttsVoice: String = "",
+        ttsRate: Double = 1.0,
+        ttsToken: String? = nil,
+        clearTTSToken: Bool = false
     ) async -> Result<BackendRuntimeConfig, Error> {
         let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/config")
         var payload: [String: Any] = [
@@ -179,6 +234,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
             "virtual_cursor": virtualCursor,
+            "display_target": displayTarget,
         ]
         if clearLLMToken {
             payload["token"] = ""
@@ -188,6 +244,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
         var asrPayload: [String: Any] = [
             "mode": asrMode,
+            "local_profile": asrLocalProfile,
             "endpoint": asrEndpoint.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": asrModel.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
@@ -197,6 +254,21 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             asrPayload["token"] = atok
         }
         payload["asr"] = asrPayload
+
+        var ttsPayload: [String: Any] = [
+            "enabled": ttsEnabled,
+            "mode": ttsMode,
+            "endpoint": ttsEndpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": ttsModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            "voice": ttsVoice.trimmingCharacters(in: .whitespacesAndNewlines),
+            "rate": ttsRate,
+        ]
+        if clearTTSToken {
+            ttsPayload["token"] = ""
+        } else if let ttok = ttsToken?.trimmingCharacters(in: .whitespacesAndNewlines), !ttok.isEmpty {
+            ttsPayload["token"] = ttok
+        }
+        payload["tts"] = ttsPayload
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -218,14 +290,58 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmModel: llmModel,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
                 virtualCursor: virtualCursor,
+                displayTarget: displayTarget,
                 asrMode: asrMode,
+                asrLocalProfile: asrLocalProfile,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
-                asrHasToken: !clearASRToken && !(asrToken ?? "").isEmpty
+                asrHasToken: !clearASRToken && !(asrToken ?? "").isEmpty,
+                ttsEnabled: ttsEnabled,
+                ttsMode: ttsMode,
+                ttsEndpoint: ttsEndpoint,
+                ttsModel: ttsModel,
+                ttsVoice: ttsVoice,
+                ttsRate: ttsRate,
+                ttsHasToken: !clearTTSToken && !(ttsToken ?? "").isEmpty
             ))
         } catch {
             return .failure(error)
         }
+    }
+
+    public static func fetchLocalASRProfiles(wsURL: URL) async -> [LocalASRProfileInfo] {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/asr/models")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let list = obj["local_profiles"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String, let title = item["title"] as? String else { return nil }
+            return LocalASRProfileInfo(
+                id: id,
+                title: title,
+                description: (item["description"] as? String) ?? "",
+                approxMB: (item["approx_mb"] as? Int) ?? 220,
+                installed: (item["installed"] as? Bool) ?? false,
+                downloading: (item["downloading"] as? Bool) ?? false,
+                progress: (item["progress"] as? NSNumber)?.doubleValue ?? 0.0
+            )
+        }
+    }
+
+    public static func selectLocalASRProfile(wsURL: URL, profileId: String) async -> [LocalASRProfileInfo] {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/asr/models/select")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 5.0
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["profile": profileId, "download_async": true])
+        _ = try? await URLSession.shared.data(for: req)
+        return await fetchLocalASRProfiles(wsURL: wsURL)
     }
 
     // MARK: - Internal Socket Management
@@ -241,7 +357,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         audioSeq = 0
         let task = urlSession.webSocketTask(with: wsURL)
         task.maximumMessageSize = 32 * 1024 * 1024
-        self.webSocket = task
+        driveLock.withLock {
+            handshakeSent = false
+            self.webSocket = task
+        }
         task.resume()
     }
 
@@ -277,13 +396,20 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         let displays = screenCapture.currentDisplays().map { d -> [String: Any] in
             ["id": d.id, "width": d.width, "height": d.height, "scale": d.scale]
         }
-        sendJSON(type: "session.create", data: [
-            "client": MiniSkydiveConstants.clientName,
-            "mode": driveMode ? "drive" : "dry-run",
-            "modes": ["drive", "dry-run"],
-            "displays": displays,
-            "capabilities": ["fresh_frame", "virtual_cursor"],
-        ])
+        var caps = ["fresh_frame", "virtual_cursor", "tts"]
+        if micCapture.echoCancellation {
+            caps.append("hardware_aec")
+        }
+        driveLock.withLock {
+            sendJSON(type: "session.create", data: [
+                "client": MiniSkydiveConstants.clientName,
+                "mode": driveMode.wireValue,
+                "modes": ["drive", "dry-run"],
+                "displays": displays,
+                "capabilities": caps,
+            ])
+            handshakeSent = true
+        }
     }
 
     private func startReceiving(on task: URLSessionWebSocketTask) {
@@ -345,11 +471,20 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             self.sendJSON(type: "media.frame.meta", data: [
                 "seq": Int(meta.sequence),
                 "display": meta.displayId,
+                "display_bounds": meta.displayBounds,
                 "width": meta.width,
                 "height": meta.height,
                 "changed_rect": meta.changedRect,
                 "change_ratio": meta.changeRatio,
             ])
+        }
+
+        screenCapture.onActiveDisplayChanged = { [weak self] displayId in
+            self?.notifyMain { $0.sessionDidChangeActiveDisplay(displayId) }
+        }
+
+        speechOutput.onSpeakingChanged = { [weak self] speaking in
+            self?.sendJSON(type: "tts.state", data: ["speaking": speaking])
         }
 
         micCapture.onPCMChunk = { [weak self] pcmData, level in
@@ -510,6 +645,28 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notifyMain { $0.sessionDidReceiveReply(text) }
             }
 
+        case "tts.speak":
+            let mode = (d["mode"] as? String) ?? "native"
+            let text = (d["text"] as? String) ?? ""
+            let rate = (d["rate"] as? NSNumber)?.doubleValue ?? 1.0
+            let voice = (d["voice"] as? String) ?? ""
+            if mode == "http",
+               let b64 = d["audio_base64"] as? String,
+               let audioData = Data(base64Encoded: b64),
+               !audioData.isEmpty {
+                speechOutput.playAudioData(audioData)
+            } else if !text.isEmpty {
+                speechOutput.speakNative(text: text, rate: rate, preferredVoice: voice)
+            }
+
+        case "tts.stop":
+            speechOutput.stop()
+
+        case "display.target.updated":
+            if let dt = d["display_target"] as? String {
+                screenCapture.updateDisplayTarget(dt)
+            }
+
         case "ink.draw":
             if let instruction = Self.parseInkInstruction(from: d) {
                 notifyMain { $0.sessionDidReceiveInk(instruction) }
@@ -558,17 +715,20 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                         "request_id": requestId,
                         "ok": true,
                         "seq": Int(meta.sequence),
+                        "display": meta.displayId,
+                        "display_bounds": meta.displayBounds,
                     ])
                 }
             }
 
         case "computer.commands":
+            let receivedMode = driveLock.withLock { driveMode }
             let cmdsRaw = d["cmds"] as? [[String: Any]] ?? []
             let cmds: [IncomingCommand] = cmdsRaw.compactMap { item in
                 guard let cmdId = item["cmd_id"] as? String,
                       let line = item["line"] as? String else { return nil }
                 let seq = UInt32((item["frame_seq"] as? NSNumber)?.intValue ?? 0)
-                let mode = (item["mode"] as? String) ?? (driveMode ? "drive" : "dry-run")
+                let mode = (item["mode"] as? String) ?? receivedMode.wireValue
                 let target = item["target"] as? [String: Any]
                 let disp = (target?["display"] as? NSNumber)?.intValue
                 return IncomingCommand(cmdId: cmdId, line: line, frameSeq: seq, mode: mode, displayId: disp)
@@ -578,6 +738,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self else { return }
                 var results: [[String: Any]] = []
                 for cmd in cmds {
+                    let current = self.driveLock.withLock { self.driveMode }
+                    guard current.allows(cmd.mode, receivedAt: receivedMode.revision) else {
+                        results.append(["cmd_id": cmd.cmdId, "ok": false, "error": "drive_mode_changed"])
+                        continue
+                    }
                     let frameSz = self.screenCapture.latestFrameSize
                     let dispId = self.screenCapture.activeDisplayId
                     if let parsed = QuartzActionExecutor.parse(line: cmd.line) {

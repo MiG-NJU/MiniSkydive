@@ -2,7 +2,7 @@
   <h1>Skydive-Arena</h1>
   <p><strong>面向全双工实时人机桌面协作的受控交互评测基准</strong></p>
   <p>
-    <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 论文 (arXiv)</a> &nbsp;|&nbsp; <a href="../README.zh-CN.md">← 返回 MiniSkydive 主页</a>
+    <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 论文 (arXiv)</a> &nbsp;|&nbsp; <a href="https://huggingface.co/spaces/lxysl/skydive-arena">🤗 在线试玩</a> &nbsp;|&nbsp; <a href="../README.zh-CN.md">← 返回 MiniSkydive 主页</a>
   </p>
 </div>
 
@@ -16,16 +16,18 @@
 
 ## 快速开始
 
+**在线试玩**：全部 13 款任务已部署在 [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena)。整页版本请打开 [lxysl-skydive-arena.static.hf.space](https://lxysl-skydive-arena.static.hf.space/?lang=zh)，让 Agent 测评时也用这个地址。
+
 ### 1. 浏览器直接运行与评测（100% 离线运行，零依赖）
 
 全部 13 款交互任务（含 `E4` WebGL 2 + MuJoCo 三维物理机械臂、`E2` 本地 Univer 电子表格以及预合成中英双语语音）均可在现代桌面浏览器中直接离线运行，无需联网、无需 API Key 或启动后端：
 
 ```bash
-# 直接在桌面浏览器中打开（默认中文，加 ?lang=en 切换英文轨道）
-open skydive-arena/index.html                # macOS（英文版：open skydive-arena/index.html?lang=en）
+# 在 macOS 上，从仓库根目录打开文件。如需切换到英文，点击 English。
+open skydive-arena/index.html
 # 或通过本地 HTTP 服务启动：
 python3 -m http.server 8765 -d skydive-arena
-# 浏览器访问 http://127.0.0.1:8765/
+# 浏览器访问 http://127.0.0.1:8765/?lang=zh 或 http://127.0.0.1:8765/?lang=en
 ```
 
 - 运行音视频同步与语音协作任务前请**开启系统声音**。
