@@ -79,3 +79,23 @@ def test_compact_wrapper_and_multiline_text():
     assert streamed(invoke("type", text="a\n\n  b")) == ['type "a\\n\\n  b"']
     assert streamed(invoke("click", x="1 2", y="3")) == []
     assert streamed(invoke("click", x="inf", y="3")) == []
+
+
+def test_variants_and_dsml_share_the_same_stream():
+    raw = "\n".join([
+        invoke("click", x=1, y=2, button="right"),
+        invoke("wait", duration="0.25s"),
+        "scroll 1,2 -30",
+        invoke("mouse_up", x=3, y=4),
+        '{"action":"move","parameters":{"x":5,"y":6}}',
+    ])
+    parser = LineActionParser()
+    out = [cmd for char in raw for cmd in parser.feed(char)] + parser.flush()
+    assert [(cmd.verb, cmd.args) for cmd in out] == [
+        ("click", {"x": 1, "y": 2, "button": "right"}),
+        ("wait", {"ms": 250}),
+        ("scroll", {"x": 1, "y": 2, "dx": 0, "dy": -30}),
+        ("mouse_up", {"x": 3, "y": 4}),
+        ("move", {"x": 5, "y": 6}),
+    ]
+    assert streamed(invoke("click", x="1,2", y="3")) == []

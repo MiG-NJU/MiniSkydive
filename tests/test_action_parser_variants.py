@@ -81,3 +81,22 @@ def test_streaming_parser_emits_variant_lines_in_order() -> None:
     assert out[0].args == {"x": 500, "y": 500, "dx": 0, "dy": -300}
     assert out[1].args == {"ms": 250}
     assert out[2].args == {"x": 100, "y": 200, "button": "right"}
+
+
+def test_invalid_durations_do_not_interrupt_streaming():
+    parser = LineActionParser()
+    out = parser.feed('wait xs\nwait NaNs\nwait infs\n{"action":"wait","args":{"ms":"oops"}}\nwait 2s\n')
+    assert [cmd.args for cmd in out] == [{"ms": 2000}]
+    assert parse_action_line('{"action":"wait","parameters":{"ms":"0.25s"}}').args == {"ms": 250}
+
+
+def test_trailing_comments_are_not_pointer_arguments():
+    assert parse_action_line("click (1, 2) # right").args == {"x": 1, "y": 2}
+    assert parse_action_line("scroll 1,2 -30 # test").args == {"x": 1, "y": 2, "dx": 0, "dy": -30}
+    assert parse_action_line("click 1 2 unknown").args == {"x": 1, "y": 2}
+
+
+def test_ambiguous_json_does_not_dispatch():
+    assert parse_action_line('{"verb":"click","action":"move","x":1,"y":2}') is None
+    assert parse_action_line('{"action":"click","x":1,"args":{"x":2,"y":3}}') is None
+    assert parse_action_line('{"action":"click","args":"oops"}') is None

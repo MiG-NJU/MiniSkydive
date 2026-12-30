@@ -79,7 +79,7 @@ def _parse_wait_ms(raw: str) -> int:
     elif s.endswith("s"):
         s = s[:-1].strip()
         scale = 1000.0
-    return int(round(float(s) * scale))
+    return max(0, min(10_000, int(round(float(s) * scale))))
 
 
 def _clean_line(raw: str) -> str:
@@ -268,20 +268,22 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     if line.startswith("{") and line.endswith("}"):
         try:
             obj = json.loads(line)
-            verb_val = obj.get("verb") if isinstance(obj, dict) else None
-            if not isinstance(verb_val, str) and isinstance(obj, dict):
-                verb_val = obj.get("action") if isinstance(obj.get("action"), str) else None
-            if isinstance(verb_val, str):
-                verb = verb_val.strip().lower()
-                args = {k: v for k, v in obj.items() if k not in ("verb", "action")}
-                # Tolerate OpenAI-style nested payloads: {"verb": "click", "args": {"x": 1, "y": 2}}
-                for nested_key in ("args", "arguments", "parameters"):
-                    nested = args.pop(nested_key, None)
-                    if isinstance(nested, dict):
-                        args = {**nested, **args}
-                return ActionCommand(verb=verb, args=args, raw=line)
-        except json.JSONDecodeError:
-            pass
+            verb = obj.get("verb", obj.get("action"))
+            if not isinstance(verb, str) or not verb.strip() or obj.get("action", verb) != verb:
+                return None
+            verb = verb.strip().lower()
+            containers = ("args", "arguments", "parameters")
+            args = {k: v for k, v in obj.items() if k not in ("verb", "action", *containers)}
+            for key in containers:
+                nested = obj.get(key, {})
+                if not isinstance(nested, dict) or any(k in args and args[k] != v for k, v in nested.items()):
+                    return None
+                args.update(nested)
+            if verb == "wait" and "ms" in args:
+                args["ms"] = _parse_wait_ms(str(args["ms"]))
+            return ActionCommand(verb=verb, args=args, raw=line)
+        except (ValueError, OverflowError):
+            return None
 
     # Handle string-argument verbs BEFORE shlex.split so contractions (It's) or unclosed quotes never drop replies!
     parts = line.split(None, 1)
@@ -311,15 +313,12 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
 
     try:
-        tokens = shlex.split(line)
+        tokens = shlex.split(line if first_verb in ("press", "hotkey") else _strip_inline_comment(line))
     except ValueError:
         return None
     if not tokens:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
-    if verb == "wait" and rest and rest[0].strip().strip("(),[]").lower().endswith(("ms", "s")):
-        # Normalize unit-suffixed durations before the existing numeric clamp line runs.
-        rest = [str(_parse_wait_ms(rest[0])), *rest[1:]]
     try:
         if verb in ("move", "click", "double_click", "right_click"):
             nums = _coord_tokens(rest)
@@ -327,7 +326,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 x, y = _parse_xy(nums[0], nums[1])
                 args = {"x": x, "y": y}
                 if verb == "click":
-                    for extra in (*rest[2:], *nums[2:]):
+                    for extra in nums[2:]:
                         tok = extra.strip().lower()
                         if tok.startswith("button="):
                             tok = tok.split("=", 1)[1].strip()
@@ -405,7 +404,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
+            return ActionCommand(verb="wait", args={"ms": _parse_wait_ms(rest[0])}, raw=line)
         if verb == "noop":
             return ActionCommand(verb="noop", args={}, raw=line)
         if verb in ("escalate", "plan"):
@@ -429,7 +428,10 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         if key in params or inner[pos:field.start()].strip():
             return None
         value = field[2].strip()
-        if key in {"x", "y", "x1", "y1", "x2", "y2", "dx", "dy"} and len(value.split()) != 1:
+        # A named coordinate is one scalar, even when positional pairs accept commas.
+        if key in {"x", "y", "x1", "y1", "x2", "y2", "dx", "dy"} and (
+            len(value.split()) != 1 or "," in value or ";" in value
+        ):
             return None
         params[key] = value
         pos = field.end()
@@ -438,7 +440,12 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
             return f"{verb} {inner.strip()}"
         return None
     v = verb.strip().lower()
-    if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
+    if v == "click" and "button" in params and "x" in params and "y" in params:
+        button = params["button"].lower()
+        if button not in ("left", "right", "middle"):
+            return None
+        return f"click {params['x']} {params['y']} {button}"
+    if v in ("click", "double_click", "right_click", "move", "mouse_down", "mouse_up") and "x" in params and "y" in params:
         return f"{v} {params['x']} {params['y']}"
     if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
