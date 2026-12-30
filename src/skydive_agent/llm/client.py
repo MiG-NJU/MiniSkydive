@@ -330,31 +330,46 @@ class UnifiedDualModeLLM:
                             continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
                     self._uploaded_img_keys.update(newly_sent)
+                    pending_line = False
+                    stopped = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
+                        if not data_str:
+                            continue
                         if data_str == "[DONE]":
                             break
                         try:
                             ev = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
+                        except json.JSONDecodeError as exc:
+                            raise RuntimeError("Fast action LLM returned an invalid stream chunk") from exc
                         if ev.get("error") is not None:
                             # Normal stream completion would flush a potentially truncated action.
                             raise RuntimeError("Fast action LLM stream error")
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
-                        choices = ev.get("choices") or []
-                        if not choices:
+                        if stopped or not ev.get("choices"):
                             continue
-                        delta = choices[0].get("delta") or {}
+                        choice = ev["choices"][0]
+                        finish = choice.get("finish_reason")
+                        if finish not in (None, "stop"):
+                            raise RuntimeError("Fast action LLM did not finish normally")
+                        delta = choice.get("delta") or {}
                         content = delta.get("content")
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
+                            pending_line = not content.endswith("\n")
                             yield content
+                        if finish == "stop":
+                            stopped = True
+                            if pending_line:
+                                yield "\n"
+                    else:
+                        if pending_line and not stopped:
+                            raise RuntimeError("Fast action LLM stream ended before the last action was complete")
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):

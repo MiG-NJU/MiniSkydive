@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 
+from skydive_agent.actions.parser import LineActionParser
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
@@ -134,6 +135,64 @@ def test_sse_stream_and_low_reflection_mock_transport():
     assert text == "click 500 500\n"
     assert usage_fast["prompt_tokens_details"]["cached_tokens"] == 900
     assert ref.usage["prompt_tokens_details"]["cached_tokens"] == 1024
+
+
+@pytest.mark.parametrize("end, finish", [("00", "stop"), ("00\n", "stop"), ("00", None)])
+def test_fast_stream_respects_action_boundaries_and_collects_usage(end, finish):
+    actions = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"click 100 2"}}]}\n\n'
+            assert actions == []
+            choice = {"delta": {"content": end}, "finish_reason": finish}
+            yield b"data: " + json.dumps({"choices": [choice]}).encode() + b"\n\n"
+            assert actions == (["click 100 200"] if finish else [])
+            yield b'data: {"choices":[],"usage":{"completion_tokens":5}}\n\ndata: [DONE]\n\n'
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        return httpx.Response(200, stream=Stream())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(), http_client=http)
+            parser = LineActionParser()
+            async for chunk in llm.stream_fast_action([]):
+                actions.extend(cmd.raw for cmd in parser.feed(chunk))
+            actions.extend(cmd.raw for cmd in parser.flush())
+            assert actions == ["click 100 200"]
+            assert llm.last_usage == {"completion_tokens": 5}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    [
+        "",
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n',
+        'data: {broken\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    ],
+    ids=["eof", "length", "filtered", "invalid-json"],
+)
+def test_fast_stream_rejects_incomplete_last_action(trailer):
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"click 100 2"}}]}\n\n' + trailer)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(), http_client=http)
+            parser = LineActionParser()
+            with pytest.raises(RuntimeError, match="Fast action LLM"):
+                async for chunk in llm.stream_fast_action([]):
+                    assert parser.feed(chunk) == []
+
+    asyncio.run(run())
 
 
 def test_fast_stream_raises_on_error_after_partial_action():
