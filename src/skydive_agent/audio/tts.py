@@ -13,6 +13,7 @@ import base64
 import io
 import os
 import re
+import struct
 import shutil
 import subprocess
 import sys
@@ -65,6 +66,42 @@ def contains_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+def fix_wav_header_sizes(audio: bytes) -> bytes:
+    """Repair placeholder RIFF/data chunk sizes (some streaming TTS APIs emit 0xFFFFFFF* sizes)."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return audio
+    riff_size = struct.unpack_from("<I", audio, 4)[0]
+    pos = 12
+    data_pos: int | None = None
+    data_declared = 0
+    while pos + 8 <= len(audio):
+        cid = audio[pos : pos + 4]
+        csz = struct.unpack_from("<I", audio, pos + 4)[0]
+        if cid == b"data":
+            data_pos = pos
+            data_declared = csz
+            break
+        if cid == b"RIFF" or csz > len(audio) - (pos + 8):
+            # Non-data metadata chunk with impossible size: cannot safely walk further.
+            return audio
+        pos += 8 + csz + (csz & 1)
+    if data_pos is None:
+        return audio
+    avail_data = len(audio) - (data_pos + 8)
+    if riff_size == len(audio) - 8 and data_declared == avail_data:
+        return audio
+    # Pad odd PCM byte count to word alignment if needed.
+    body = audio
+    real_data = len(body) - (data_pos + 8)
+    if real_data & 1:
+        body += b"\x00"
+        real_data += 1
+    out = bytearray(body)
+    struct.pack_into("<I", out, 4, len(out) - 8)
+    struct.pack_into("<I", out, data_pos + 4, real_data)
+    return bytes(out)
+
+
 async def synthesize_http_speech(
     text: str,
     cfg: TTSConfig,
@@ -104,7 +141,8 @@ async def synthesize_http_speech(
             raise RuntimeError(f"TTS returned {ctype} instead of audio")
         if not ctype.startswith("audio/"):
             ctype = "audio/wav"
-        return (resp.content, ctype)
+        payload_bytes = fix_wav_header_sizes(resp.content) if ctype == "audio/wav" else resp.content
+        return (payload_bytes, ctype)
     finally:
         if owns:
             await client.aclose()
