@@ -4,6 +4,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Native Windows / Git Bash: delegate to the PowerShell builder (handles .venv\Scripts, CRLF, SHA-256 and native zip).
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$SCRIPT_DIR/package_windows.ps1" "$@"
+    ;;
+esac
+
 OUT_DIR="$ROOT/dist"
 ZIP_NAME="${SKYDIVE_WIN_ZIP_NAME:-MiniSkydive-Windows-x64.zip}"
 ZIP_PATH="$OUT_DIR/$ZIP_NAME"
@@ -258,15 +266,18 @@ MiniSkydive for Windows 10/11 & Android Phone
 4. Optional: Run "build_exe.bat" on Windows to compile a single-file PyInstaller bundle.
 TXT
 
-# Convert .bat/.ps1/.txt to Windows CRLF line endings
+# Convert .bat/.ps1 and root *.txt to Windows CRLF (never model tokens.txt vocabularies)
 "$ROOT/.venv/bin/python" - "$PKG" <<'PY'
 import sys
 from pathlib import Path
 pkg = Path(sys.argv[1])
-for ext in ("*.bat", "*.ps1", "*.txt"):
+for ext in ("*.bat", "*.ps1"):
     for p in pkg.rglob(ext):
         data = p.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         p.write_bytes(data)
+for p in pkg.glob("*.txt"):
+    data = p.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    p.write_bytes(data)
 PY
 
 # Cross-compile native Windows x86-64 GUI executable `MiniSkydive.exe` (windowless subsystem)

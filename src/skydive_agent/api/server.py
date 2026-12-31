@@ -573,7 +573,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             sessions.unregister_app_session(session.session_id)
 
     async def console_page(_req: Request) -> HTMLResponse:
-        return HTMLResponse(CONSOLE_HTML)
+        return HTMLResponse(
+            CONSOLE_HTML,
+            headers={
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                    "img-src 'self' data: blob:; connect-src 'self' ws: wss:; media-src 'self' blob:; "
+                    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     async def get_device(req: Request) -> JSONResponse:
         cfg_a = rt.cfg.agent

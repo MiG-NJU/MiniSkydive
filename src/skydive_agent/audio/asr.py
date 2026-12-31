@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -22,10 +23,29 @@ import numpy as np
 from ..config import ASRConfig
 
 _SENSEVOICE_FILES = ("tokens.txt", "model.int8.onnx")
+_SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+_SENSEVOICE_REV = "2365baeacb507f821a0c8120fcee3d484dba7a07"
 _SENSEVOICE_MIRRORS = (
-    "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
-    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
+    f"https://hf-mirror.com/{_SENSEVOICE_REPO}/resolve/{_SENSEVOICE_REV}",
+    f"https://huggingface.co/{_SENSEVOICE_REPO}/resolve/{_SENSEVOICE_REV}",
 )
+_SENSEVOICE_SHA256 = {
+    "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+    "model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+}
+_PARAFORMER_REPO = "csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09"
+_PARAFORMER_REV = "906992d326ebf0c5171cde675aa0902be9e5bc6c"
+_PARAFORMER_SHA256 = {
+    "tokens.txt": "6c0e3b35cece259829e6cb5b8d90d13db88f61ea3a2953d11898e4b2bfd7a2e2",
+    "model.int8.onnx": "90bc03034ae1bef9575f8cc798cd1519c8be8aa9e8b458a033e32017ff4d584c",
+}
+_WHISPER_REPO = "csukuangfj/sherpa-onnx-whisper-small"
+_WHISPER_REV = "8f3c18b358db4d1f2fc1eae49d75cd20989e4309"
+_WHISPER_SHA256 = {
+    "small-tokens.txt": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+    "small-encoder.int8.onnx": "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9",
+    "small-decoder.int8.onnx": "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+}
 
 LOCAL_ASR_PROFILES: dict[str, dict[str, Any]] = {
     "sensevoice-small": {
@@ -37,6 +57,7 @@ LOCAL_ASR_PROFILES: dict[str, dict[str, Any]] = {
         "approx_mb": 228,
         "files": ("tokens.txt", "model.int8.onnx"),
         "mirrors": _SENSEVOICE_MIRRORS,
+        "sha256": dict(_SENSEVOICE_SHA256),
         "description": "Fast ~20ms partial streaming across Chinese, English, Japanese, Korean & Cantonese.",
     },
     "paraformer-zh": {
@@ -48,9 +69,10 @@ LOCAL_ASR_PROFILES: dict[str, dict[str, Any]] = {
         "approx_mb": 217,
         "files": ("tokens.txt", "model.int8.onnx"),
         "mirrors": (
-            "https://hf-mirror.com/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09/resolve/main",
-            "https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09/resolve/main",
+            f"https://hf-mirror.com/{_PARAFORMER_REPO}/resolve/{_PARAFORMER_REV}",
+            f"https://huggingface.co/{_PARAFORMER_REPO}/resolve/{_PARAFORMER_REV}",
         ),
+        "sha256": dict(_PARAFORMER_SHA256),
         "description": "Higher Mandarin & Chinese-English mixed speech accuracy with stronger background-noise robustness.",
     },
     "whisper-small": {
@@ -62,9 +84,10 @@ LOCAL_ASR_PROFILES: dict[str, dict[str, Any]] = {
         "approx_mb": 357,
         "files": ("small-tokens.txt", "small-encoder.int8.onnx", "small-decoder.int8.onnx"),
         "mirrors": (
-            "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-small/resolve/main",
-            "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main",
+            f"https://hf-mirror.com/{_WHISPER_REPO}/resolve/{_WHISPER_REV}",
+            f"https://huggingface.co/{_WHISPER_REPO}/resolve/{_WHISPER_REV}",
         ),
+        "sha256": dict(_WHISPER_SHA256),
         "description": "Stronger English technical terminology & 99-language recognition on local CPU ONNX.",
     },
 }
@@ -87,6 +110,18 @@ REMOTE_ASR_PRESETS: list[dict[str, str]] = [
 _DOWNLOAD_STATUS_LOCK = threading.Lock()
 _DOWNLOAD_STATUS: dict[str, dict[str, Any]] = {}
 _PROFILE_DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+class _ModelIntegrityError(RuntimeError):
+    pass
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 _QWEN_ASR_PREFIX_RE = re.compile(r"^(?:language\s+[^<\r\n]{1,32})?<asr_text>", re.IGNORECASE)
 _ASR_SPECIAL_TAG_RE = re.compile(r"<\|[^|>]{1,24}\|>")
 
@@ -197,6 +232,7 @@ def ensure_local_asr_profile_model(profile: str, model_dir: Path | None = None, 
             for idx, fname in enumerate(missing):
                 dst = target_dir / fname
                 tmp = target_dir / f".{fname}.part"
+                expected_sha = str(spec.get("sha256", {}).get(fname, "")).lower()
                 last_err: Exception | None = None
                 for base in spec["mirrors"]:
                     url = f"{base}/{fname}"
@@ -219,9 +255,15 @@ def ensure_local_asr_profile_model(profile: str, model_dir: Path | None = None, 
                                                 "file": fname,
                                                 "error": "",
                                             }
+                            if expected_sha and _sha256_file(tmp) != expected_sha:
+                                raise _ModelIntegrityError(f"SHA-256 mismatch for {url} (expected {expected_sha})")
                             tmp.replace(dst)
                             last_err = None
                             break
+                        except _ModelIntegrityError as exc:
+                            last_err = exc
+                            tmp.unlink(missing_ok=True)
+                            break  # deterministic content mismatch: switch mirror immediately
                         except Exception as exc:
                             last_err = exc
                             tmp.unlink(missing_ok=True)
@@ -330,6 +372,7 @@ def ensure_sensevoice_model(model_dir: Path) -> Path:
     missing = [f for f in _SENSEVOICE_FILES if not (model_dir / f).is_file() or (model_dir / f).stat().st_size == 0]
     if not missing:
         return model_dir
+    expected_hashes = LOCAL_ASR_PROFILES["sensevoice-small"]["sha256"]
     for fname in missing:
         dst = model_dir / fname
         tmp = model_dir / f".{fname}.part"
@@ -342,8 +385,14 @@ def ensure_sensevoice_model(model_dir: Path) -> Path:
                 with urllib.request.urlopen(req, timeout=15) as resp, tmp.open("wb") as out:
                     while chunk := resp.read(256 * 1024):
                         out.write(chunk)
+                if _sha256_file(tmp) != expected_hashes[fname]:
+                    raise _ModelIntegrityError(f"SHA-256 mismatch for {url} (expected {expected_hashes[fname]})")
                 tmp.replace(dst)
                 last_err = None
+                break
+            except _ModelIntegrityError as exc:
+                last_err = exc
+                tmp.unlink(missing_ok=True)
                 break
             except Exception as exc:
                 last_err = exc

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -515,6 +516,14 @@ def test_asr_profile_dual_mirror_download_and_hotswap(tmp_path, monkeypatch):
             "mirrors",
             (f"http://127.0.0.1:{port}/broken", f"http://127.0.0.1:{port}/good"),
         )
+        monkeypatch.setitem(
+            LOCAL_ASR_PROFILES["paraformer-zh"],
+            "sha256",
+            {
+                "tokens.txt": hashlib.sha256(b"<blk> 0\nhello 1\n").hexdigest(),
+                "model.int8.onnx": hashlib.sha256(b"ONNX_PARAFORMER_INT8_WEIGHTS").hexdigest(),
+            },
+        )
         monkeypatch.setattr("time.sleep", lambda _s: None)
 
         dest = tmp_path / "models" / "paraformer-zh"
@@ -887,5 +896,4 @@ def test_audit_regressions_display_bounds_windows_adapter_and_asr_sibling_dirs(t
     assert done_event.wait(timeout=1.5), "Win32 WAV duration watcher did not invoke on_done()"
     assert player.is_speaking is False
     assert played_files and not Path(played_files[0]).exists()
-
 

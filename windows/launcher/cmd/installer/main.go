@@ -15,7 +15,7 @@ func psSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func createShortcuts(installDir string) {
+func createShortcuts(installDir string) error {
 	exe := filepath.Join(installDir, "MiniSkydive.exe")
 	ico := filepath.Join(installDir, "assets", "MiniSkydive.ico") + ",0"
 	ps := fmt.Sprintf(`
@@ -31,16 +31,25 @@ foreach ($dir in @($sh.SpecialFolders('Desktop'), $sh.SpecialFolders('Programs')
   }
 }
 `, psSingleQuote(exe), psSingleQuote(installDir), psSingleQuote(ico))
-	_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps).Run()
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("shortcut creation failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func main() {
 	extractOnly := flag.String("extract-to", "", "Extract payload to directory without launching (for testing/CI)")
+	installDirFlag := flag.String("install-dir", "", "Install directory (overrides MINISKYDIVE_INSTALL_DIR and default)")
 	noShortcut := flag.Bool("no-shortcut", false, "Skip Desktop/Start Menu shortcut creation")
+	noLaunch := flag.Bool("no-launch", false, "Install and create shortcuts without launching the app")
 	phone := flag.Bool("phone", false, "Launch in Android Phone ADB mode after install")
 	flag.Parse()
 
 	installDir := *extractOnly
+	if installDir == "" {
+		installDir = *installDirFlag
+	}
 	if installDir == "" {
 		var err error
 		installDir, err = launcher.ResolveInstallDir()
@@ -63,7 +72,13 @@ func main() {
 	}
 
 	if !*noShortcut {
-		createShortcuts(installDir)
+		if err := createShortcuts(installDir); err != nil {
+			fmt.Fprintf(os.Stderr, "[MiniSkydive] Warning: %v\n", err)
+		}
+	}
+
+	if *noLaunch {
+		return
 	}
 
 	exe := filepath.Join(installDir, "MiniSkydive.exe")

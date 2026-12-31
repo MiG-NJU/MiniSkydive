@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--config", default="config.toml")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
+    s.add_argument("--allow-remote", action="store_true", help="Allow non-loopback bind of the unauthenticated API")
     s.add_argument("--dialect", choices=["qwen4", "deepseek", "kimi", "openai", "openai_realtime", "gemini", "gemini_live"])
     s.add_argument("--llm-base-url")
     s.add_argument("--model")
@@ -59,6 +60,7 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("asr-serve", help="Start Qwen3-ASR-1.7B HTTP + WS streaming ASR server")
     a.add_argument("--host", default="127.0.0.1")
     a.add_argument("--port", type=int, default=8001)
+    a.add_argument("--allow-remote", action="store_true", help="Allow non-loopback bind of the unauthenticated ASR API")
     a.add_argument("--backend", choices=["qwen3-asr", "faster-whisper", "funasr", "mock"], default="qwen3-asr")
     a.add_argument("--model", default="Qwen/Qwen3-ASR-1.7B")
     a.add_argument("--device", default="auto")
@@ -124,8 +126,15 @@ def main(argv: list[str] | None = None) -> None:
                     flush=True,
                 )
                 cfg.vad.backend = "energy"
+        from .api.security import ensure_safe_bind_host, is_loopback_host
+
+        allow_remote = bool(args.allow_remote) or os.environ.get("SKYDIVE_ALLOW_REMOTE", "").strip().lower() in ("1", "true", "yes")
+        try:
+            ensure_safe_bind_host(cfg.server.host, allow_remote=allow_remote)
+        except ValueError as exc:
+            print(f"[MiniSkydive] ERROR: {exc}", flush=True)
+            raise SystemExit(2) from None
         app = create_app(cfg)
-        from .api.security import is_loopback_host
 
         if not is_loopback_host(cfg.server.host):
             print(
@@ -142,6 +151,14 @@ def main(argv: list[str] | None = None) -> None:
         import uvicorn
 
         from .audio.asr_server import ASRServerConfig, create_asr_app
+        from .api.security import ensure_safe_bind_host
+
+        allow_remote = bool(args.allow_remote) or os.environ.get("SKYDIVE_ALLOW_REMOTE", "").strip().lower() in ("1", "true", "yes")
+        try:
+            ensure_safe_bind_host(args.host, allow_remote=allow_remote)
+        except ValueError as exc:
+            print(f"[MiniSkydive] ERROR: {exc}", flush=True)
+            raise SystemExit(2) from None
 
         app = create_asr_app(
             ASRServerConfig(backend=args.backend, model=args.model, device=args.device, language=args.language)
