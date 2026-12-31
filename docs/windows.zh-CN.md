@@ -24,3 +24,9 @@ cd MiniSkydive
 windows\install_windows.bat
 windows\start_windows.bat
 ```
+
+## Windows 桌面端的 API 密钥
+
+首次读取旧版 `%LOCALAPPDATA%\MiniSkydive\settings.json` 时，客户端会用当前 Windows 用户的 DPAPI 分别加密视觉模型和语音识别密钥。验证能解密后才原子替换原文件，其他设置保留。若迁移失败，原文件可能仍含明文，请检查文件权限和当前账户后重试。
+
+在设置中，密钥留空会保留原值。要删除某一项，请点该项的“清除”并保存。更换电脑或 Windows 账户时可能需要重新输入密钥。旧版客户端无法读取新密文，请避免交替使用。此保护仅适用于桌面端配置文件，无法阻止以同一用户身份运行的程序解密。

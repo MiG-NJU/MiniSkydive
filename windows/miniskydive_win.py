@@ -49,6 +49,7 @@ from skydive_agent.audio.mic import enqueue_audio_chunk
 from skydive_agent.types import ActionCommand, ScreenFrame
 
 if __package__:
+    from . import credential_store
     from .ui_components import RichWindowsUIMixin
     from .ui_i18n import resolve_language, tr
     from .ui_theme import is_rich_tk
@@ -56,6 +57,7 @@ else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
     if _WIN_DIR not in sys.path:
         sys.path.insert(0, _WIN_DIR)
+    import credential_store
     from ui_components import RichWindowsUIMixin
     from ui_i18n import resolve_language, tr
     from ui_theme import is_rich_tk
@@ -115,26 +117,11 @@ def _win_settings_path() -> Path:
 
 
 def _load_saved_win_settings() -> dict[str, Any]:
-    p = _win_settings_path()
-    try:
-        if p.is_file():
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
-    return {}
+    return credential_store.load(_win_settings_path())
 
 
-def _save_win_settings(data: dict[str, Any]) -> None:
-    p = _win_settings_path()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        existing = _load_saved_win_settings()
-        existing.update({k: v for k, v in data.items() if v is not None})
-        p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as exc:
-        print(f"[WIN-SETTINGS] Persist warning: {exc}", flush=True)
+def _save_win_settings(data: dict[str, Any]) -> bool:
+    return credential_store.save(_win_settings_path(), data)
 
 
 def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) -> float:
@@ -1557,7 +1544,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 persist_rec["capture_max_edge"] = cap_payload["max_edge"]
             if "jpeg_quality" in cap_payload:
                 persist_rec["capture_jpeg_quality"] = cap_payload["jpeg_quality"]
-            _save_win_settings(persist_rec)
+            if not _save_win_settings(persist_rec):
+                status_notice_lbl.configure(text=tr(resolve_language(self.ui_language_pref), "settings_save_failed"))
+                return
             ok, err_msg = self._push_settings_to_backend(payload, tgt_var.get())
             if ok:
                 self._sync_runtime_config_from_backend()
@@ -1947,7 +1936,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):
             cfg_payload["model"] = _clean_ascii_field(str(saved["model"]))
-        if saved.get("token"):
+        if "token" in saved:
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
@@ -1979,7 +1968,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             asr_sec["endpoint"] = _clean_ascii_field(str(saved["asr_endpoint"]))
         if saved.get("asr_model"):
             asr_sec["model"] = _clean_ascii_field(str(saved["asr_model"]))
-        if saved.get("asr_api_key"):
+        if "asr_api_key" in saved:
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
             cfg_payload["asr"] = asr_sec

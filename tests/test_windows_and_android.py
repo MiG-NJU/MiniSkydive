@@ -1102,6 +1102,9 @@ def test_windows_settings_persistence_ime_sanitize_and_diff_mask(tmp_path: Path,
     # 2. Settings persistence across restarts
     fake_settings = tmp_path / "settings.json"
     monkeypatch.setattr(mod, "_win_settings_path", lambda: fake_settings)
+    if sys.platform != "win32":
+        # The real Windows DPAPI round trip is covered in test_windows_credentials.py.
+        monkeypatch.setattr(mod.credential_store, "_crypt", lambda data, field, *, decrypt: data[::-1])
     mod._save_win_settings({"url": "https://api.example.com/v1", "model": "vlm-1", "token": "sk-test"})
     loaded = mod._load_saved_win_settings()
     assert loaded["url"] == "https://api.example.com/v1"
