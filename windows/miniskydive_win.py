@@ -106,6 +106,23 @@ def _ensure_loopback_no_proxy() -> None:
             os.environ[key] = ",".join(items)
 
 
+def _drive_off_marker() -> Path:
+    # This empty file can only disable Drive, never grant permission.
+    return _win_settings_path().with_suffix(".drive-off")
+
+
+def _saved_drive_mode(settings: dict[str, Any]) -> bool:
+    if settings.get("drive_mode", True) is not True:
+        return False
+    try:
+        _drive_off_marker().stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _win_settings_path() -> Path:
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "MiniSkydive"
@@ -523,6 +540,9 @@ def _session_task_id(payload: dict[str, Any]) -> str | None:
 
 
 class MiniSkydiveWindowsClient(RichWindowsUIMixin):
+    drive_mode = True  # Match the macOS companion and existing Windows installs.
+    _drive_epoch = 0
+
     def __init__(
         self,
         ws_url: str,
@@ -550,6 +570,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
         saved_init = _load_saved_win_settings()
+        self.drive_mode = _saved_drive_mode(saved_init)
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
         self.ui_language_pref = str(saved_init.get("ui_language") or "auto")
         self.theme_pref = str(saved_init.get("theme") or "auto")
@@ -874,6 +895,51 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         else:
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
+    def _apply_drive_mode(self, enabled: bool) -> None:
+        """Invalidate the current connection before accepting any more desktop input."""
+        if self.drive_mode == enabled:
+            return
+        self._drive_epoch += 1
+        self.drive_mode = enabled
+        self._post_net("drive_changed", None)
+        self.out_queue = None
+        self._apply_status_badge("Reconnecting")
+
+    def _set_drive_mode(self, enabled: bool) -> str | None:
+        """Revoke immediately, grant only after persistence. Return a warning key on failure."""
+        if enabled and self.drive_mode:
+            return None
+        if not enabled:
+            self._apply_drive_mode(False)
+
+        marker = _drive_off_marker()
+        try:
+            saved = self._save_settings_fn({"drive_mode": enabled})
+            # The legacy writer logs errors and returns None even on failure.
+            confirmed = saved is not False and self._load_settings_fn().get("drive_mode") is enabled
+            if confirmed:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            confirmed = False
+
+        if confirmed:
+            if enabled:
+                self._apply_drive_mode(True)
+            return None
+
+        try:
+            marker.touch()
+        except OSError:
+            return "drive_off_unsaved"
+        return "drive_enable_failed" if enabled else "drive_off_backup"
+
+    def _choose_drive_mode(self, enabled: bool, parent: Any) -> None:
+        while warning := self._set_drive_mode(enabled):
+            from tkinter import messagebox
+
+            if not messagebox.askretrycancel(self._t("sw_drive"), self._t(warning), parent=parent):
+                break
+
     def _on_stop_clicked(self) -> None:
         self.tts_player.stop()
         self.clear_ink()
@@ -902,7 +968,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._update_connection()
             self._redraw_rich_bar()
             return
-        self.state_lbl.configure(text=lbl.upper()[:12])
+        self.state_lbl.configure(text=lbl.upper()[:12] if self.drive_mode else "DRY RUN")
         if is_work:
             pill_bg, pill_bd, dot_col, txt_col = "#0C2A42", "#0EA5E9", "#38BDF8", "#BAE6FD"
         elif low == "hearing":
@@ -1433,6 +1499,19 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         tk.Label(tgt_row, text="  Cursor:", fg="#64748B", bg="#121B2E", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(sp(6), sp(4)))
         make_pill_radio(tgt_row, "↖ AI Cursor ON", vcur_var, "1", select_bg="#0284C7")
         make_pill_radio(tgt_row, "OFF", vcur_var, "0", select_bg="#334155")
+
+        drive_var = tk.StringVar(value="1" if self.drive_mode else "0")
+        drive_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
+        drive_row.pack(fill="x", pady=(sp(7), 0))
+        tk.Label(drive_row, text="Drive", fg="#94A3B8", bg="#121B2E",
+                 font=("Segoe UI", 8, "bold"), width=11, anchor="w").pack(side="left")
+
+        def select_drive() -> None:
+            self._choose_drive_mode(drive_var.get() == "1", win)
+            drive_var.set("1" if self.drive_mode else "0")
+
+        make_pill_radio(drive_row, "Allow desktop control", drive_var, "1", select_drive)
+        make_pill_radio(drive_row, "Dry run (no input)", drive_var, "0", select_drive)
 
         cap_sec = cfg_data.get("capture") if isinstance(cfg_data.get("capture"), dict) else {}
         cap_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
@@ -2086,6 +2165,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 await asyncio.to_thread(self._hydrate_saved_settings_to_backend)
                 await asyncio.to_thread(self._sync_runtime_config_from_backend)
                 async with websockets.connect(self.ws_url, max_size=24 * 1024 * 1024) as ws:
+                    epoch, drive = self._drive_epoch, self.drive_mode
                     self.ui_queue.put(("status", "Listening" if self.live_on else "Paused"))
                     await ws.send(json.dumps({
                         "type": "session.create",
@@ -2093,9 +2173,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         "ts": 0.0,
                         "data": {
                             "client": "MiniSkydive-Windows/0.1",
-                            "mode": "drive",
+                            "mode": "drive" if drive else "dry-run",
                             "modes": ["drive", "dry-run"],
-                            "drive_consent": True,
+                            "drive_consent": drive,
                             "live": bool(self.live_on),
                             "capabilities": ["fresh_frame", "virtual_cursor", "tts"],
                             "displays": [{
@@ -2114,6 +2194,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     # Keep pending input scoped to this socket.
                     out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
                     self.out_queue = out_queue
+                    if epoch != self._drive_epoch:  # Toggled during the opening handshake.
+                        out_queue.put_nowait(("drive_changed", None))
 
                     frames = _FramePublisher(ws, t0)
 
@@ -2151,6 +2233,18 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     async def sender_loop() -> None:
                         while not self.stop_flag.is_set():
                             kind, payload = await out_queue.get()
+                            if epoch != self._drive_epoch:
+                                # Revoke before disconnecting. Session teardown cancels work and
+                                # pending speech. A new session also works on servers that cannot
+                                # re-grant Drive in place. Do not request a reply on a closing socket.
+                                try:
+                                    if drive:
+                                        await ws.send(json.dumps({"type": "client.state", "data": {
+                                            "drive_consent": False, "mode": "dry-run",
+                                        }}))
+                                finally:
+                                    await ws.close()
+                                return
                             if kind == "json":
                                 if isinstance(payload, dict) and payload.get("type") == "input.text.append":
                                     await _upload_fresh_baseline()
@@ -2392,6 +2486,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     if not isinstance(item, dict):
                                         item = {}
                                     cid = item.get("cmd_id", "")
+                                    # The server also sends simulated commands for acknowledgement.
+                                    # Check every item, including after awaits within the same batch.
+                                    mode = item.get("mode")
+                                    if epoch != self._drive_epoch or not drive or not self.drive_mode or mode != "drive":
+                                        simulate = epoch == self._drive_epoch and mode == "dry-run"
+                                        results.append({"cmd_id": cid, "ok": simulate, "simulated": simulate,
+                                                        "error": None if simulate else "drive_consent_required",
+                                                        "exec_ms": 0.0, "at": time.time()})
+                                        continue
                                     line = str(item.get("line", ""))
                                     # Wire lines from SkydiveAppSession are translated into frame pixels
                                     wire_norm = line.strip()

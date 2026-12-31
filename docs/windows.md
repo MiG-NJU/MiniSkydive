@@ -16,6 +16,14 @@ MiniSkydive runs natively on Windows 10 & Windows 11 (x64) with a lightweight na
    - Click **`Save & Apply`** — switches protocol/model live without restarting the app.
 4. Speak or type commands — press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening.
 
+## Drive mode
+
+Open **Settings → General → Behavior → Allow desktop control (Drive mode)**. Drive is on by default, matching the macOS companion. Turn it off to simulate actions. The bar shows **DRY RUN**. Screen capture, microphone use and model requests can still continue.
+
+Changing this setting saves the preference locally, interrupts the current task and reconnects this companion in a fresh session. Already dispatched input cannot be undone. Other sessions, the web console and MCP have separate controls.
+
+Turning Drive off takes effect immediately. If saving fails, the companion tries to keep Drive off after restart with an empty `settings.drive-off` file beside `settings.json`. If neither file is writable, the dialog warns that Drive may turn back on after restart. Fix write access and select **Retry**. Enabling Drive requires a verified save and removal of any fallback file.
+
 ## Option 2 · Run from Source on Windows
 
 ```bat
