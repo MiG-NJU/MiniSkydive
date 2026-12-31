@@ -75,6 +75,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
     @Published var llmBaseURL: String = ""
     @Published var llmModel: String = ""
+    @Published var disableDeepSeekThinking = false
     @Published var llmTokenInput: String = ""
     @Published var hasSavedLLMToken: Bool = false
 
@@ -156,6 +157,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
+        self.disableDeepSeekThinking = defaults.bool(forKey: "ms.saved.disableDeepSeekThinking")
         self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
         self.asrLocalProfile = defaults.string(forKey: "ms.saved.asrLocalProfile") ?? "sensevoice-small"
         self.asrEndpoint = defaults.string(forKey: "ms.saved.asrEndpoint") ?? ""
@@ -272,6 +274,9 @@ final class MiniSkydiveViewModel: ObservableObject {
         if let savedModel = defaults.string(forKey: "ms.saved.llmModel"), !savedModel.isEmpty {
             env["SKYDIVE_MODEL"] = savedModel
         }
+        if let disabled = defaults.object(forKey: "ms.saved.disableDeepSeekThinking") as? Bool {
+            env["SKYDIVE_DISABLE_DEEPSEEK_THINKING"] = disabled ? "1" : "0"
+        }
         if let savedASRMode = defaults.string(forKey: "ms.saved.asrMode"), !savedASRMode.isEmpty {
             env["SKYDIVE_ASR_MODE"] = savedASRMode
         }
@@ -353,6 +358,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
+        disableDeepSeekThinking = cfg.disableDeepSeekThinking
         appliedVisionDestination = .init(dialect: cfg.llmDialect, baseURL: cfg.llmBaseURL)
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
         virtualCursorEnabled = cfg.virtualCursor
@@ -578,6 +584,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
+                disableDeepSeekThinking: disableDeepSeekThinking,
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
                 virtualCursor: virtualCursorEnabled,
@@ -613,6 +620,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.llmDialect = updated.llmDialect
                 self.llmBaseURL = updated.llmBaseURL
                 self.llmModel = updated.llmModel
+                self.disableDeepSeekThinking = updated.disableDeepSeekThinking
                 self.virtualCursorEnabled = updated.virtualCursor
                 self.displayTarget = updated.displayTarget
                 self.asrMode = updated.asrMode
@@ -631,6 +639,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
+                self.defaults.set(updated.disableDeepSeekThinking, forKey: "ms.saved.disableDeepSeekThinking")
                 self.defaults.set(updated.displayTarget, forKey: "ms.saved.displayTarget")
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrLocalProfile, forKey: "ms.saved.asrLocalProfile")

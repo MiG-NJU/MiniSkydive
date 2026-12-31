@@ -73,6 +73,7 @@ class LLMConfig:
     fast_reasoning_effort: str = "low"  # Top-level `reasoning_effort` for endpoints that cannot disable thinking (e.g. Kimi K3)
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    disable_deepseek_thinking: bool = False
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -317,6 +318,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             setattr(cfg.llm, attr, None if raw_temp.strip().lower() in ("none", "off", "omit") else float(raw_temp))
     if v := os.environ.get("SKYDIVE_FAST_REASONING_EFFORT"):
         cfg.llm.fast_reasoning_effort = v
+    if v := os.environ.get("SKYDIVE_DISABLE_DEEPSEEK_THINKING"):
+        cfg.llm.disable_deepseek_thinking = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_ASR_MODE") or os.environ.get("SKYDIVE_DS_ASR_MODE")):
         cfg.asr.mode = v
     if v := os.environ.get("SKYDIVE_ASR_PROFILE"):

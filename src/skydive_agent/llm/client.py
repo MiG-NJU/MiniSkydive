@@ -5,7 +5,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
    - Disables CoT/thinking (`enable_thinking=False`) for sub-second token streaming.
    - Streams content deltas immediately so actions execute line-by-line without waiting for full generation.
 2. `reflect_low_thinking(messages)`:
-   - Enables thinking at `low` effort (`enable_thinking=True`, `reasoning_effort="low"`).
+   - Enables low-effort thinking by default, unless disabled for DeepSeek.
    - Requests JSON output (`response_format={"type": "json_object"}`) to decide whether to continue and plan the next step.
 """
 from __future__ import annotations
@@ -278,13 +278,21 @@ class UnifiedDualModeLLM:
         if self._is_deepseek_official():
             # `thinking.type` wins over `reasoning_effort`, and an empty effort is rejected with HTTP 422.
             effort = (self.cfg.reflect_reasoning_effort or "").strip().lower()
-            if effort in ("none", "disabled"):
+            if self.cfg.disable_deepseek_thinking or effort in ("none", "disabled"):
                 payload["thinking"] = {"type": "disabled"}
             else:
                 payload["thinking"] = {"type": "enabled"}
                 if effort:
                     payload["reasoning_effort"] = effort
         elif self._supports_template_kwargs():
+            # HTTP VLM also uses the deepseek dialect for unrelated models.
+            if (
+                self.cfg.disable_deepseek_thinking
+                and self.cfg.dialect.lower() == "deepseek"
+                and "deepseek" in self.cfg.model.lower()
+            ):
+                payload["chat_template_kwargs"] = {"enable_thinking": False, "thinking_mode": "chat"}
+                return payload
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,

@@ -56,12 +56,14 @@ def test_http_and_websocket_endpoints(tmp_path):
 
         cfg_get = client.get("/v1/config")
         assert cfg_get.status_code == 200 and cfg_get.json()["model"] == "your-vision-model"
+        assert cfg_get.json()["llm"]["disable_deepseek_thinking"] is False
         # Flat shorthand (`url`, `model`, `token`, `asr_url`, `asr_model`)
         cfg_flat = client.post(
             "/v1/config",
             json={
                 "url": "https://flat.example.com/v1",
                 "model": "vision-model-v1",
+                "disable_deepseek_thinking": True,
                 "token": "sk-flat-token",
                 "asr_url": "https://asr.example.com/v1/audio/transcriptions",
                 "asr_model": "asr-model-v1",
@@ -70,6 +72,7 @@ def test_http_and_websocket_endpoints(tmp_path):
         assert cfg_flat.status_code == 200
         assert cfg_flat.json()["url"] == "https://flat.example.com/v1"
         assert cfg_flat.json()["model"] == "vision-model-v1"
+        assert client.get("/v1/config").json()["llm"]["disable_deepseek_thinking"] is True
         assert cfg_flat.json()["has_token"] is True
         assert cfg_flat.json()["asr"]["endpoint"] == "https://asr.example.com/v1/audio/transcriptions"
         # Nested format also works
@@ -83,6 +86,9 @@ def test_http_and_websocket_endpoints(tmp_path):
         assert cfg_set.status_code == 200
         assert cfg_set.json()["llm"]["base_url"] == "https://api.example.com/v1"
         assert cfg_set.json()["llm"]["has_api_key"] is True
+        assert cfg_set.json()["llm"]["disable_deepseek_thinking"] is True
+        reset = client.post("/v1/config", json={"llm": {"disable_deepseek_thinking": False}})
+        assert reset.json()["llm"]["disable_deepseek_thinking"] is False
         assert cfg_set.json()["asr"]["endpoint"] == "https://asr2.example.com/v1/audio/transcriptions"
 
         img = base64.b64encode(b"\xff\xd8jpeg").decode("ascii")

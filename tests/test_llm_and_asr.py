@@ -45,6 +45,27 @@ def test_deepseek_official_reflection_respects_configured_effort(effort, thinkin
     assert payload.get("reasoning_effort") == sent
 
 
+def test_disable_deepseek_thinking_preserves_effort_and_other_models(monkeypatch):
+    monkeypatch.setenv("SKYDIVE_DISABLE_DEEPSEEK_THINKING", "1")
+    cfg = load_config().llm
+    cfg.base_url = "https://api.deepseek.com/v1"
+    cfg.model = "deepseek-flash"
+    cfg.reflect_reasoning_effort = "high"
+    llm = UnifiedDualModeLLM(cfg)
+    for payload in (llm.build_fast_action_payload([]), llm.build_low_reflect_payload([])):
+        assert payload["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in payload and "chat_template_kwargs" not in payload
+
+    cfg.disable_deepseek_thinking = False
+    assert llm.build_low_reflect_payload([])["reasoning_effort"] == "high"
+    cfg.disable_deepseek_thinking = True
+    cfg.base_url = "http://127.0.0.1:8000/v1"
+    cfg.model = "deepseek-ai/DeepSeek-V4"
+    assert llm.build_low_reflect_payload([])["chat_template_kwargs"] == {"enable_thinking": False, "thinking_mode": "chat"}
+    cfg.model = "another-vision-model"
+    assert llm.build_low_reflect_payload([])["chat_template_kwargs"]["enable_thinking"] is True
+
+
 def test_deepseek_official_api_skips_prefill():
     requests: list[httpx.Request] = []
 
