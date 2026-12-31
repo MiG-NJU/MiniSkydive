@@ -245,6 +245,7 @@ struct MiniSkydiveKitTests {
         // Calling stop() after skipped start must also remain a safe no-op
         engine.stop()
         #expect(engine.isRunning == false)
+        #expect(engine.echoCancellation == false)
     }
 
     @Test("Secondary display coordinate mapping handles right-side and negative left/top multi-monitor origins")
