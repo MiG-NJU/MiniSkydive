@@ -41,6 +41,7 @@ from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_NON_GUI_VERBS = _OVERLAY_VERBS | {"say", "done", "noop", "escalate"}
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -147,6 +148,8 @@ class SkyDiveRuntime:
             return None, None
         pt: tuple[int, int] | None = None
         for r in reversed(step_results):
+            if not r.ok:
+                continue
             v = r.command.verb.lower()
             a = r.command.args
             if v in ("click", "double_click", "right_click", "move", "scroll") and "x" in a and "y" in a:
@@ -1246,12 +1249,18 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                input_failed = False
 
                 async def executor_worker() -> None:
+                    nonlocal input_failed
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
+                        # Later lines may depend on focus or state the failed action never established.
+                        # Still release a held button, even when the rest of this turn is discarded.
+                        if input_failed and cmd.verb != "mouse_up":
+                            continue
                         if not self._resume_event.is_set():
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
@@ -1303,6 +1312,8 @@ class SkyDiveRuntime:
                             )
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
+                            if not res.ok and cmd.verb not in _NON_GUI_VERBS:
+                                input_failed = True
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1349,7 +1360,10 @@ class SkyDiveRuntime:
                 fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
-                raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if input_failed:
+                    raw_action_text = "\n".join(r.command.raw for r in step_results)
+                else:
+                    raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
@@ -1412,9 +1426,7 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                had_gui_action = any(
-                    r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
-                )
+                had_gui_action = any(r.command.verb not in _NON_GUI_VERBS for r in step_results)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
