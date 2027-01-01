@@ -33,6 +33,7 @@ from ..actions.parser import LineActionParser, match_instant_clear, match_instan
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
+from pathlib import Path
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..context.user_rules import UserRulesStore, parse_rule_command
