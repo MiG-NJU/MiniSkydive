@@ -74,6 +74,8 @@ class InkOverlayView(context: Context) : View(context) {
             val physH = (snap?.physHeight ?: height).coerceAtLeast(1)
             val frameW = snap?.width ?: physW
             val frameH = snap?.height ?: physH
+            val offsetX = (snap?.offsetX ?: 0).toFloat()
+            val offsetY = (snap?.offsetY ?: 0).toFloat()
 
             when (cmd.verb) {
                 "clear" -> {
@@ -88,7 +90,7 @@ class InkOverlayView(context: Context) : View(context) {
                 }
                 "label" -> {
                     val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
-                    labels.add(LabelEntry(px, py, cmd.text, parseNamedColor(cmd.color), now + cmd.ttlMs))
+                    labels.add(LabelEntry(px + offsetX, py + offsetY, cmd.text, parseNamedColor(cmd.color), now + cmd.ttlMs))
                 }
                 "pen", "marker" -> {
                     if (cmd.points.size >= 2) {
@@ -97,6 +99,7 @@ class InkOverlayView(context: Context) : View(context) {
                             val (px, py) = CoordinateMapper.toPhysical(fx, fy, frameW, frameH, physW, physH)
                             if (i == 0) p.moveTo(px, py) else p.lineTo(px, py)
                         }
+                        p.offset(offsetX, offsetY)
                         val exp = now + cmd.ttlMs
                         // Sync nearby multi-stroke drawings (e.g. flowers/diagrams) so all strokes fade together
                         for (s in strokes) {

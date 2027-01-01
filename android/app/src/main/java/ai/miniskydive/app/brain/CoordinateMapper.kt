@@ -48,6 +48,24 @@ object CoordinateMapper {
         return px to py
     }
 
+    /** Map a point on the model's screenshot to display coordinates, including where the captured window sits. */
+    fun toDisplay(x: Float, y: Float, snap: ScreenSnapshot): Pair<Float, Float> {
+        val (px, py) = toPhysical(x, y, snap.width, snap.height, snap.physWidth, snap.physHeight)
+        return px + snap.offsetX to py + snap.offsetY
+    }
+
+    /** Turn a `scroll` on the model's screenshot into a display swipe that stays inside the captured window. */
+    fun scrollSwipeOnDisplay(x: Float, y: Float, dx: Int, dy: Int, snap: ScreenSnapshot): SwipeVector {
+        val (ax, ay) = toPhysical(x, y, snap.width, snap.height, snap.physWidth, snap.physHeight)
+        val swipe = computeNaturalScrollSwipe(ax, ay, dx, dy, snap.physWidth, snap.physHeight)
+        return swipe.copy(
+            startX = swipe.startX + snap.offsetX,
+            startY = swipe.startY + snap.offsetY,
+            endX = swipe.endX + snap.offsetX,
+            endY = swipe.endY + snap.offsetY,
+        )
+    }
+
     /**
      * Convert desktop-style `scroll x y dx dy` (`dy < 0` = scroll down content => finger swipes UP)
      * into an edge-safe touchscreen swipe vector inside `12%..88%` width and `15%..85%` height

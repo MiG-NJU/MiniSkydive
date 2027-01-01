@@ -109,6 +109,32 @@ class SkydiveMobileBrainTest {
     }
 
     @Test
+    fun testGesturesLandInsideAWindowAwayFromTheTopLeft() {
+        val snap = ScreenSnapshot(
+            jpegBytes = ByteArray(0),
+            width = 500,
+            height = 400,
+            physWidth = 1000,
+            physHeight = 800,
+            seq = 1,
+            offsetX = 600,
+            offsetY = 250,
+        )
+        val (left, top) = CoordinateMapper.toDisplay(0f, 0f, snap)
+        assertEquals(600f, left, 0.01f)
+        assertEquals(250f, top, 0.01f)
+        val (cx, cy) = CoordinateMapper.toDisplay(250f, 200f, snap)
+        assertEquals(1100f, cx, 1f)
+        assertEquals(650f, cy, 1f)
+
+        val swipe = CoordinateMapper.scrollSwipeOnDisplay(250f, 200f, dx = 0, dy = -10, snap = snap)
+        assertEquals(1100f, swipe.startX, 1f)
+        assertEquals(650f, swipe.startY, 1f)
+        assertEquals(1100f, swipe.endX, 1f)
+        assertTrue(swipe.endY in 250f..swipe.startY)
+    }
+
+    @Test
     fun testConversationMemoryCompactionAndImageRetention() {
         val mem = ConversationMemory(maxTurnsBeforeCompaction = 8, keepRecentImages = 2)
         for (i in 1..10) {
