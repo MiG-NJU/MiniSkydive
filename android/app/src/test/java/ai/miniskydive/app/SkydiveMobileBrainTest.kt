@@ -394,6 +394,7 @@ class SkydiveMobileBrainTest {
     fun testModelIsToldWhenAnActionFailedOrChangedNothing() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val prompts = mutableListOf<String>()
+        val executed = mutableListOf<String>()
         val bridge = object : ExecutorBridge {
             var captures = 0
             override suspend fun captureScreen(): ScreenSnapshot {
@@ -401,7 +402,10 @@ class SkydiveMobileBrainTest {
                 return ScreenSnapshot(byteArrayOf(pixels.toByte()), 576, 1280, 1080, 2400, seq = captures)
             }
 
-            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean = cmd.verb != "type"
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
+                executed.add(cmd.verb)
+                return cmd.verb != "type"
+            }
             override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
             override fun onAssistantSay(text: String) {}
             override fun onStateChanged(state: BrainState, detail: String) {}
@@ -410,7 +414,7 @@ class SkydiveMobileBrainTest {
             override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
                 val content = messages.getJSONObject(messages.length() - 1).getJSONArray("content")
                 prompts.add(content.getJSONObject(0).getString("text"))
-                val out = listOf("click 10 10\n", "type \"hi\"\n", "scroll 10 10 0 -5\n", "done\n")[prompts.size - 1]
+                val out = listOf("click 10 10\n", "type \"hi\"\npress enter\n", "scroll 10 10 0 -5\n", "done\n")[prompts.size - 1]
                 onTokenChunk(out)
                 return out
             }
@@ -429,6 +433,7 @@ class SkydiveMobileBrainTest {
         advanceUntilIdle()
 
         assertEquals(4, prompts.size)
+        assertEquals("Enter must not follow a failed type", listOf("click", "type", "scroll"), executed)
         assertTrue(prompts[1].contains("did NOT change"))
         assertTrue(prompts[2].contains("FAILED"))
         assertFalse(prompts[3].contains("FAILED") || prompts[3].contains("did NOT change"))
