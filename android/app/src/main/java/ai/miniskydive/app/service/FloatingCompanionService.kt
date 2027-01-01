@@ -585,7 +585,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
-        inkView?.applyOverlayCommand(cmd, snapshot)
+        val current = snapshot?.let { MiniSkydiveAccessibilityService.activeInstance?.atCurrentPosition(it) ?: it }
+        inkView?.applyOverlayCommand(cmd, current)
     }
 
     override fun onAssistantSay(text: String) {
