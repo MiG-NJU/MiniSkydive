@@ -68,7 +68,7 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 Existing desktop suites freeze the environment while an agent thinks, whereas streaming dialogue benchmarks exclude GUI control. To bridge this evaluation gap, we introduce [**Skydive-Arena**](skydive-arena) — a controlled real-time desktop benchmark of **13 interactive tasks** across **5 capability categories** (**A: Dynamic Vision**, **B: Audio-Visual Coordination**, **C: Real-Time Collaboration**, **D: Long-Horizon Memory**, and **E: Comprehensive Challenges**). Every task runs under a deterministic **non-blocking world clock** with pre-synthesized bilingual speech/audio streams, a black-box screen/audio + mouse/keyboard interface, manually calibrated multi-level difficulty ladders, and objective **1,000-point programmatic scoring**.
 
 - **Play Online**: Try all 13 tasks in your browser on [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena), with nothing to download.
-- **Play or Evaluate Locally**: All 13 interactive environments (including WebGL 2 + MuJoCo 3D physics and Univer Sheets) run **100% offline** in any desktop browser (`open skydive-arena/index.html?lang=en`), with built-in standardized agent prompts and programmatic JSON score export in [**`skydive-arena/`**](skydive-arena).
+- **Play or Evaluate Locally**: All 13 interactive environments (including WebGL 2 + MuJoCo 3D physics and Univer Sheets) run **100% offline** in any desktop browser (on macOS, run `open skydive-arena/index.html` and select **English** if needed), with built-in standardized agent prompts and programmatic JSON score export in [**`skydive-arena/`**](skydive-arena).
 
 <br />
 
@@ -259,10 +259,10 @@ Try “Circle this button on screen” for a temporary overlay, or “Draw a cir
 
 ## Community
 
-Scan the group QR code with WeChat to join the MiniSkydive Discussion Group 4 (valid until January 1, 2027). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.
+Scan the group QR code with WeChat to join the MiniSkydive Discussion Group 5 (valid until January 5, 2027). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.
 
 <p>
-  <a href="assets/wechat-group-4.png"><img src="assets/wechat-group-4.png" height="280" alt="WeChat QR code for MiniSkydive Discussion Group 4" /></a>
+  <a href="assets/wechat-group-5.png"><img src="assets/wechat-group-5.png" height="280" alt="WeChat QR code for MiniSkydive Discussion Group 5" /></a>
   <a href="assets/wechat-assistant.png"><img src="assets/wechat-assistant.png" height="280" alt="WeChat QR code for the MiniSkydive group assistant" /></a>
 </p>
 

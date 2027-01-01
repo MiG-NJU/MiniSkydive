@@ -190,3 +190,48 @@ def test_runtime_voice_rule_command_and_api_crud(tmp_path: Path):
         assert r_clear.status_code == 200
         assert r_clear.json()["cleared"] == 1
         assert "以后不要直接操作微信" not in rt2.memory.system_prompt
+
+
+def test_rule_command_preserves_active_task_and_cancels_prefill(tmp_path: Path):
+    async def run():
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path / "runs")
+        cfg.context.persistent_desktop_memory = False
+        cfg.context.restore_recent_memory = False
+        rt = SkyDiveRuntime(cfg, llm=object(), history=HistoryStore(cfg.context.runs_dir))
+        active_started = asyncio.Event()
+        prefill_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def active():
+            active_started.set()
+            await release.wait()
+
+        async def prefill():
+            prefill_started.set()
+            await release.wait()
+
+        active_task = rt._active_task = asyncio.create_task(active())
+        prefill_task = rt._prefill_task = asyncio.create_task(prefill())
+        await active_started.wait()
+        await prefill_started.wait()
+        try:
+            # Rule handling must use the same transition lock as ordinary input.
+            async with rt._task_lock:
+                command = asyncio.create_task(rt.submit_text("Remember: keep replies concise"))
+                await asyncio.sleep(0)
+                assert not command.done()
+                assert not prefill_task.done()
+            result = await command
+            assert result["rule_command"] == "add"
+            assert prefill_task.cancelled()
+            assert rt._prefill_task is None
+            assert rt._active_task is active_task
+            assert not active_task.done()
+            assert "keep replies concise" in rt.memory.system_prompt
+        finally:
+            release.set()
+            await asyncio.gather(active_task, prefill_task, return_exceptions=True)
+            await rt.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
