@@ -192,6 +192,8 @@ class SkydiveMobileBrain(
         var lastExecutedCmd: ActionCommand? = null
         var duplicateActionStreak = 0
         var reflectionHint = ""
+        var lastActionWorked = true
+        var previousSnap: ScreenSnapshot? = null
 
         while (totalSteps < maxSteps) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -207,12 +209,15 @@ class SkydiveMobileBrain(
             }
 
             val promptSnap = applyCrosshairIfNeeded(rawSnap, lastExecutedCmd)
+            val isScreenUnchanged = previousSnap?.jpegBytes?.contentEquals(rawSnap.jpegBytes) == true
+            previousSnap = rawSnap
             val userTurnPrompt = buildFastStepPrompt(
                 goal = goal,
                 snap = promptSnap,
                 stepIndex = totalSteps,
                 lastCmd = lastExecutedCmd,
                 planHint = reflectionHint,
+                actionNote = describeLastAction(lastActionWorked, isScreenUnchanged),
             )
             memory.appendUser(userTurnPrompt, promptSnap)
             val messages = memory.buildOpenAIMessages()
@@ -259,6 +264,17 @@ class SkydiveMobileBrain(
                 // Model responded with plain prose instead of DSL command -> treat as direct spoken answer
                 val prose = rawOutput.trim()
                 memory.appendAssistant(prose.ifBlank { "noop" })
+                if (prose.contains("\"task_completed\"")) {
+                    // Some models answer a normal step with the SLOW_REFLECT JSON. Act on it, never read it aloud.
+                    val decision = OpenAICompatibleClient.parseReflectionJson(prose)
+                    if (decision.shouldContinue) {
+                        reflectionHint = decision.nextActionPlan
+                        totalSteps++
+                        continue
+                    }
+                    bridge.onAssistantSay(if (decision.taskCompleted) "已完成：$goal" else decision.nextActionPlan.ifBlank { "未能完成：$goal" })
+                    break
+                }
                 if (prose.isNotBlank()) {
                     bridge.onAssistantSay(prose.take(240))
                 }
@@ -311,7 +327,7 @@ class SkydiveMobileBrain(
                             duplicateActionStreak = 0
                         }
                         if (runGeneration.get() != myGen || isShutdown.get()) return
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -327,7 +343,7 @@ class SkydiveMobileBrain(
                         }
                     }
                     "type" -> {
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -355,7 +371,7 @@ class SkydiveMobileBrain(
                         } else {
                             duplicateActionStreak = 0
                         }
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -374,7 +390,7 @@ class SkydiveMobileBrain(
                             } else {
                                 duplicateActionStreak = 0
                             }
-                            bridge.executeAction(cmd, rawSnap)
+                            lastActionWorked = bridge.executeAction(cmd, rawSnap)
                             lastExecutedCmd = cmd
                             didUiMutationInTurn = true
                             totalSteps++
@@ -428,6 +444,8 @@ class SkydiveMobileBrain(
                 )
 
                 burstSteps = 0
+                // A check without an action still counts, or a model that keeps repeating itself never reaches maxSteps.
+                if (!didUiMutationInTurn) totalSteps++
                 if (decision.taskCompleted) {
                     if (spokenTextsInTurn.isEmpty()) {
                         val doneText = sawDoneCmd?.text?.trim().orEmpty()
@@ -463,12 +481,23 @@ class SkydiveMobileBrain(
         }
     }
 
+    /** Tell the model when its previous action did nothing, so it stops or tries something else. */
+    private fun describeLastAction(worked: Boolean, isScreenUnchanged: Boolean): String {
+        if (!worked) return "The previous action FAILED. Do not assume it happened."
+        if (isScreenUnchanged) {
+            return "The screen did NOT change after the previous action. Do not repeat it: " +
+                "a list that no longer scrolls is at its end, and a tap that did nothing missed its target."
+        }
+        return ""
+    }
+
     private fun buildFastStepPrompt(
         goal: String,
         snap: ScreenSnapshot,
         stepIndex: Int,
         lastCmd: ActionCommand?,
         planHint: String,
+        actionNote: String,
     ): String {
         val sb = StringBuilder()
         sb.append("[MODE: FAST_ACTION]\n")
@@ -482,6 +511,7 @@ class SkydiveMobileBrain(
                 ""
             }
             sb.append("Previous action: `${lastCmd.raw}`$crossNote.\n")
+            if (actionNote.isNotEmpty()) sb.append(actionNote).append('\n')
             sb.append("Continue achieving user goal: $goal")
         }
         if (planHint.isNotBlank()) {
