@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import locale
+import os
 import re
+import signal
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -226,35 +229,100 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
+    max_chars = max(1, int(max_output_chars))
+    byte_cap = max_chars * 4  # enough bytes for max_chars UTF-8 code points, while staying RAM-bounded
+    popen_kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    else:
+        popen_kwargs["start_new_session"] = True  # own process group so timeouts kill the whole tree
+
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **popen_kwargs,
     )
+
+    async def _drain_bounded(stream: asyncio.StreamReader | None) -> bytes:
+        buf = bytearray()
+        if stream is None:
+            return b""
+        while chunk := await stream.read(65536):
+            if len(buf) < byte_cap:
+                buf.extend(chunk[: byte_cap - len(buf)])
+        return bytes(buf)
+
+    out_task = asyncio.create_task(_drain_bounded(proc.stdout))
+    err_task = asyncio.create_task(_drain_bounded(proc.stderr))
+
+    async def _discard_tasks() -> None:
+        for t in (out_task, err_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(out_task, err_task, return_exceptions=True)
+
     try:
-        raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
+        timed_out = False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=max(1.0, float(timeout_s)))
+        except asyncio.TimeoutError:
+            timed_out = True
+            await _terminate_process_tree(proc)
+
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(out_task, err_task, return_exceptions=True), timeout=3.0
+            )
+        except Exception:
+            await _discard_tasks()
+            results = (b"", b"")
+        raw_out = results[0] if isinstance(results[0], bytes) else b""
+        raw_err = results[1] if isinstance(results[1], bytes) else b""
         elapsed = (time.perf_counter() - t0) * 1000.0
-        out = decode_process_output(raw_out)[: max_output_chars * 2]
-        err = decode_process_output(raw_err)[: max_output_chars * 2]
+        if timed_out:
+            return BashExecResult(
+                command=command,
+                exit_code=-1,
+                stdout="",
+                stderr=f"Command timed out after {timeout_s:.1f}s",
+                elapsed_ms=elapsed,
+                timed_out=True,
+            )
+        out = decode_process_output(raw_out)[:max_chars]
+        err = decode_process_output(raw_err)[:max_chars]
         return BashExecResult(
             command=command,
-            exit_code=int(proc.returncode or 0),
+            exit_code=int(proc.returncode if proc.returncode is not None else -1),
             stdout=out,
             stderr=err,
             elapsed_ms=elapsed,
         )
-    except TimeoutError:
-        try:
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await asyncio.shield(_terminate_process_tree(proc))
+        await _discard_tasks()
+        raise
+
+
+async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate the shell and its descendant processes on timeout/cancellation."""
+    if sys.platform == "win32":
+        with suppress(Exception):
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill.exe", "/PID", str(proc.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=0x08000000,
+            )
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(killer.wait(), timeout=5.0)
+    else:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    if proc.returncode is None:
+        with suppress(ProcessLookupError):
             proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
-        return BashExecResult(
-            command=command,
-            exit_code=-1,
-            stdout="",
-            stderr=f"Command timed out after {timeout_s:.1f}s",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            timed_out=True,
-        )
+    with suppress(Exception):
+        await asyncio.wait_for(proc.wait(), timeout=5.0)

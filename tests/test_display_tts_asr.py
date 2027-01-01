@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -310,6 +311,39 @@ def test_tts_text_cleaning_and_http_synthesis():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_tts_repairs_streaming_placeholder_wav_header():
+    import httpx
+    import wave
+
+    pcm = b"\x01\x00" * 4410  # 0.1s at 44.1kHz, mono, 16-bit
+    placeholder_wav = b"".join([
+        b"RIFF", struct.pack("<I", 0xFFFFFFF0), b"WAVE",
+        b"fmt ", struct.pack("<I", 16), struct.pack("<HHIIHH", 1, 1, 44100, 88200, 2, 16),
+        b"fshw", struct.pack("<I", 4), b"abcd",
+        b"data", struct.pack("<I", 0xFFFFFF00), pcm,
+    ])
+
+    def handler(_req):
+        return httpx.Response(200, headers={"content-type": "audio/wav"}, content=placeholder_wav)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await synthesize_http_speech(
+                "test",
+                TTSConfig(enabled=True, mode="http", endpoint="https://example.invalid/v1/audio/speech", model="m"),
+                http_client=client,
+            )
+
+    audio, mime = asyncio.run(_run())
+    assert mime == "audio/wav"
+    with wave.open(io.BytesIO(audio), "rb") as wf:
+        assert wf.getnchannels() == 1 and wf.getframerate() == 44100
+        assert wf.getnframes() == len(pcm) // 2
+        assert wf.readframes(wf.getnframes()) == pcm
+        assert abs(wf.getnframes() / wf.getframerate() - 0.1) < 1e-6
+    assert b"fshw" in audio[:audio.index(b"data")]
 
 
 @pytest.mark.parametrize("status, content_type, body, mode", [
@@ -634,6 +668,14 @@ def test_asr_profile_dual_mirror_download_and_hotswap(tmp_path, monkeypatch):
             LOCAL_ASR_PROFILES["paraformer-zh"],
             "mirrors",
             (f"http://127.0.0.1:{port}/broken", f"http://127.0.0.1:{port}/good"),
+        )
+        monkeypatch.setitem(
+            LOCAL_ASR_PROFILES["paraformer-zh"],
+            "sha256",
+            {
+                "tokens.txt": hashlib.sha256(b"<blk> 0\nhello 1\n").hexdigest(),
+                "model.int8.onnx": hashlib.sha256(b"ONNX_PARAFORMER_INT8_WEIGHTS").hexdigest(),
+            },
         )
         monkeypatch.setattr("time.sleep", lambda _s: None)
 
@@ -1007,5 +1049,3 @@ def test_audit_regressions_display_bounds_windows_adapter_and_asr_sibling_dirs(t
     assert done_event.wait(timeout=1.5), "Win32 WAV duration watcher did not invoke on_done()"
     assert player.is_speaking is False
     assert played_files and not Path(played_files[0]).exists()
-
-

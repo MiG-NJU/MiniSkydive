@@ -140,6 +140,9 @@ class LocalOriginGuard:
         host = headers.get("host")
         if not self._host_ok(host):
             return f"untrusted Host header {host!r} (possible DNS rebinding)"
+        dest = (headers.get("sec-fetch-dest") or "").lower()
+        if dest in ("iframe", "frame", "object", "embed"):
+            return f"embedded frame/object request refused (Sec-Fetch-Dest: {dest})"
         origin = headers.get("origin")
         if origin is not None and not self._origin_ok(origin, host, scope.get("scheme", "http")):
             return f"cross-origin request from {origin!r}"
@@ -151,7 +154,9 @@ class LocalOriginGuard:
             navigation = (
                 scope["type"] == "http"
                 and scope.get("method") in ("GET", "HEAD")
+                and scope.get("path") in ("/console", "/phone")
                 and headers.get("sec-fetch-mode") == "navigate"
+                and headers.get("sec-fetch-dest", "document") in ("", "document")
             )
             if not (trusted_origin or navigation):
                 return f"cross-site request (Sec-Fetch-Site: {site})"
@@ -206,3 +211,12 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def ensure_safe_bind_host(host: str, *, allow_remote: bool = False) -> None:
+    """Refuse to expose the unauthenticated control API on non-loopback interfaces by default."""
+    if not allow_remote and not is_loopback_host(host):
+        raise ValueError(
+            f"refusing to bind unauthenticated MiniSkydive API on non-loopback host {host!r}. "
+            "Use --host 127.0.0.1, or pass --allow-remote / SKYDIVE_ALLOW_REMOTE=1 only on a trusted network."
+        )
