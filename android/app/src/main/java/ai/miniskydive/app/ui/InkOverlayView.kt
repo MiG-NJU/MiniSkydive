@@ -70,10 +70,9 @@ class InkOverlayView(context: Context) : View(context) {
     fun applyOverlayCommand(cmd: ActionCommand, snap: ScreenSnapshot?) {
         post {
             val now = SystemClock.uptimeMillis()
-            val physW = (snap?.physWidth ?: width).coerceAtLeast(1)
-            val physH = (snap?.physHeight ?: height).coerceAtLeast(1)
-            val frameW = snap?.width ?: physW
-            val frameH = snap?.height ?: physH
+            val viewW = width.coerceAtLeast(1)
+            val viewH = height.coerceAtLeast(1)
+            val frame = snap ?: ScreenSnapshot(ByteArray(0), viewW, viewH, viewW, viewH, seq = 0)
 
             when (cmd.verb) {
                 "clear" -> {
@@ -87,14 +86,14 @@ class InkOverlayView(context: Context) : View(context) {
                     captionExpiresMs = now + cmd.ttlMs
                 }
                 "label" -> {
-                    val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
+                    val (px, py) = CoordinateMapper.toDisplay(cmd.x, cmd.y, frame)
                     labels.add(LabelEntry(px, py, cmd.text, parseNamedColor(cmd.color), now + cmd.ttlMs))
                 }
                 "pen", "marker" -> {
                     if (cmd.points.size >= 2) {
                         val p = Path()
                         cmd.points.forEachIndexed { i, (fx, fy) ->
-                            val (px, py) = CoordinateMapper.toPhysical(fx, fy, frameW, frameH, physW, physH)
+                            val (px, py) = CoordinateMapper.toDisplay(fx, fy, frame)
                             if (i == 0) p.moveTo(px, py) else p.lineTo(px, py)
                         }
                         val exp = now + cmd.ttlMs

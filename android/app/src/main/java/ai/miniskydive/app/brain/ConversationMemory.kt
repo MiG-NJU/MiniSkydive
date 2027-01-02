@@ -15,6 +15,9 @@ data class ScreenSnapshot(
     val physHeight: Int,
     val seq: Int,
     val timestampMs: Long = System.currentTimeMillis(),
+    val offsetX: Int = 0,
+    val offsetY: Int = 0,
+    val windowId: Int? = null,
 )
 
 object MobilePrompts {
