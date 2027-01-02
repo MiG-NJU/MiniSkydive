@@ -1,15 +1,8 @@
-"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API & Google Gemini Live API.
-
-Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VLM engine
-(zero modification to `runtime.py`, `memory.py`, or `reflector.py`):
-  - `openai_realtime`: OpenAI `/v1/realtime` WebSocket (`input_audio_buffer.append` 24kHz PCM16,
-    `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
-  - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
-    `clientContent` multi-step GUI continuation, `contextWindowCompression` + `sessionResumption` for 7x24 uptime)
-  - Normalizes model coordinates on a `0..1000` grid (`X` horizontal, `Y` vertical) so server-side image
-    resizing inside cloud Realtime APIs never causes pixel drift, then maps directly to the session's
-    configured `coord_space` and dispatches line-by-line through `_SkydiveWireExecutor`!
-"""
+# [INPUT]: 读取 LLMConfig、音频、屏幕帧及会话回调。
+# [OUTPUT]: 提供 RealtimeSessionBridge、端点和代理解析。
+# [POS]: 将 OpenAI GA 或 Gemini Live 事件转成会话动作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
+"""Full-duplex WebSocket bridge for OpenAI Realtime GA and Gemini Live."""
 from __future__ import annotations
 
 import asyncio
@@ -95,7 +88,7 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
-        model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-4o-realtime-preview"
+        model = "gemini-2.0-flash-live-001" if provider == "gemini_live" else "gpt-realtime"
     token = sanitize_api_token(cfg.api_key())
 
     if provider == "gemini_live":
@@ -135,10 +128,12 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
 
     parsed = urlparse(ws_url)
     q = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    if parsed.hostname == "api.openai.com" and q.get("model", model) == "gpt-4o-realtime-preview":
+        q["model"] = "gpt-realtime"
     if model and "model" not in q:
         q["model"] = model
     final_url = urlunparse(parsed._replace(query=urlencode(q)))
-    headers = {"OpenAI-Beta": "realtime=v1"}
+    headers = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return final_url, headers
@@ -495,7 +490,7 @@ class RealtimeSessionBridge:
                     "item": {"type": "message", "role": "user", "content": content_parts},
                 }
             )
-            await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+            await self._ws_send({"type": "response.create"})
             return True
 
         # Gemini Live `clientContent`
@@ -605,7 +600,7 @@ class RealtimeSessionBridge:
                         },
                     }
                 )
-                await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+                await self._ws_send({"type": "response.create"})
             elif self.provider == "gemini_live":
                 parts: list[dict[str, Any]] = []
                 if next_frame is not None:
@@ -651,17 +646,21 @@ class RealtimeSessionBridge:
                             {
                                 "type": "session.update",
                                 "session": {
-                                    "modalities": ["text"],
+                                    "type": "realtime",
+                                    "output_modalities": ["text"],
                                     "instructions": build_realtime_system_prompt(),
-                                    "input_audio_format": "pcm16",
-                                    "input_audio_transcription": {"model": "gpt-4o-mini-transcribe"},
-                                    "turn_detection": {
-                                        "type": "server_vad",
-                                        "threshold": 0.55,
-                                        "prefix_padding_ms": 250,
-                                        "silence_duration_ms": 450,
+                                    "audio": {
+                                        "input": {
+                                            "format": {"type": "audio/pcm", "rate": 24000},
+                                            "transcription": {"model": "gpt-4o-mini-transcribe"},
+                                            "turn_detection": {
+                                                "type": "server_vad",
+                                                "threshold": 0.55,
+                                                "prefix_padding_ms": 250,
+                                                "silence_duration_ms": 450,
+                                            },
+                                        },
                                     },
-                                    "temperature": 0.6,
                                 },
                             }
                         )
@@ -723,7 +722,7 @@ class RealtimeSessionBridge:
                     if not self._active_turn_opened_task:
                         self._active_turn_opened_task = True
                         await self._open_task(tr)
-            elif etype in ("response.text.delta", "response.output_text.delta", "response.audio_transcript.delta"):
+            elif etype in ("response.text.delta", "response.output_text.delta", "response.output_audio_transcript.delta", "response.audio_transcript.delta"):
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
@@ -745,7 +744,7 @@ class RealtimeSessionBridge:
                                 },
                             }
                         )
-                        await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+                        await self._ws_send({"type": "response.create"})
                     continue
                 if "cancel" not in msg.lower():
                     await self._emit("error", code="realtime", message=msg[:200])

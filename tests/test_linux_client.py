@@ -1,3 +1,7 @@
+# [INPUT]: 接收测试帧、模拟语音和本地 WebSocket 事件。
+# [OUTPUT]: 验证客户端、实时协议与动作执行。
+# [POS]: 在不调用外部模型的条件下检查跨平台会话。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 from __future__ import annotations
 
 
@@ -335,8 +339,8 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
     import urllib.request
 
     assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="deepseek-v4")) is None
-    assert resolve_realtime_provider(LLMConfig(dialect="openai_realtime", model="gpt-4o-realtime-preview")) == "openai_realtime"
-    assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="gpt-4o-realtime-preview")) == "openai_realtime"
+    assert resolve_realtime_provider(LLMConfig(dialect="openai_realtime", model="gpt-realtime-mini")) == "openai_realtime"
+    assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="gpt-realtime-mini")) == "openai_realtime"
     assert resolve_realtime_provider(LLMConfig(dialect="gemini_live", model="gemini-2.0-flash-exp")) == "gemini_live"
     assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="gemini-4-live")) == "gemini_live"
 
@@ -345,7 +349,7 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
         LLMConfig(dialect="openai_realtime", base_url="http://127.0.0.1:8000/v1", model="your-vision-model", api_key_value="sk-w"),
         "openai_realtime",
     )
-    assert oai_def_url == "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
+    assert oai_def_url == "wss://api.openai.com/v1/realtime?model=gpt-realtime"
 
     # Clash / v2rayN Windows System Proxy returns BOTH `socks` and `https`/`http` -> MUST pick HTTP CONNECT (`http://...`)
     # instead of `socks5h://` so Windows never crashes without `python-socks`!
@@ -359,12 +363,21 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
     assert resolve_ws_proxy("ws://127.0.0.1:8790/v1/session") is None
 
     oai_url, oai_hdr = build_realtime_endpoint(
-        LLMConfig(dialect="openai_realtime", base_url="https://api.openai.com/v1", model="gpt-4o-realtime-preview", api_key_value="sk-test123"),
+        LLMConfig(dialect="openai_realtime", base_url="https://api.openai.com/v1", model="gpt-realtime-mini", api_key_value="sk-test123"),
         "openai_realtime",
     )
-    assert oai_url == "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
-    assert oai_hdr["OpenAI-Beta"] == "realtime=v1"
+    assert oai_url == "wss://api.openai.com/v1/realtime?model=gpt-realtime-mini"
+    assert "OpenAI-Beta" not in oai_hdr
     assert oai_hdr["Authorization"] == "Bearer sk-test123"
+
+    for base, expected in [
+        ("https://api.openai.com/v1", "gpt-realtime"),
+        ("https://example.com/v1", "gpt-4o-realtime-preview"),
+    ]:
+        url, _ = build_realtime_endpoint(
+            LLMConfig(base_url=base, model="gpt-4o-realtime-preview"), "openai_realtime"
+        )
+        assert url.endswith(f"/v1/realtime?model={expected}")
 
     gem_url, gem_hdr = build_realtime_endpoint(
         LLMConfig(dialect="gemini_live", base_url="", model="gemini-4-live", api_key_value="AIzaSyTest"),
@@ -428,18 +441,18 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                             }
                         )
                     )
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'say "你好，OpenAI Realtime 已连接"\n'}))
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'done "greeted"\n'}))
+                    await ws.send(json.dumps({"type": "response.output_text.delta", "delta": 'say "你好，OpenAI Realtime 已连接"\n'}))
+                    await ws.send(json.dumps({"type": "response.output_text.delta", "delta": 'done "greeted"\n'}))
                     await ws.send(json.dumps({"type": "response.done"}))
             elif etype == "response.create":
                 response_turn["n"] += 1
                 if response_turn["n"] == 1:
                     # Step 1: emit normalized 0..1000 click (500, 500 -> 400, 250 on 800x500 frame!) without `done`
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": "click 500 500 left\n"}))
+                    await ws.send(json.dumps({"type": "response.output_text.delta", "delta": "click 500 500 left\n"}))
                     await ws.send(json.dumps({"type": "response.done"}))
                 else:
                     # Step 2 (after receiving post-action fresh_frame!): verify & finish
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'say "已完成点击确认"\ndone "clicked"\n'}))
+                    await ws.send(json.dumps({"type": "response.output_text.delta", "delta": 'say "已完成点击确认"\ndone "clicked"\n'}))
                     await ws.send(json.dumps({"type": "response.done"}))
 
     def _run_mock_rt_server() -> None:
@@ -461,7 +474,7 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
         cfg.context.runs_dir = str(tmp_path)
         cfg.llm.dialect = "openai_realtime"
         cfg.llm.base_url = f"ws://127.0.0.1:{rt_port}/v1/realtime"
-        cfg.llm.model = "gpt-4o-realtime-preview"
+        cfg.llm.model = "gpt-realtime-mini"
         cfg.llm.api_key_value = "sk-local-realtime-test"
 
         rt = SkyDiveRuntime(cfg, asr=MockASR("unused"), history=HistoryStore(tmp_path, session_id="rt-oai"))
@@ -495,6 +508,9 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                         saw_voice_transcript = True
                     elif ev["type"] == "say" and "OpenAI Realtime 已连接" in ev["data"]["text"]:
                         saw_voice_reply = True
+                    elif ev["type"] == "computer.commands":
+                        results = [{"cmd_id": cmd["cmd_id"], "ok": True, "exec_ms": 1} for cmd in ev["data"]["cmds"]]
+                        ws.send_json({"type": "computer.command.results", "data": {"results": results}})
                     elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_voice_reply:
                         break
                 assert saw_voice_transcript and saw_voice_reply
@@ -526,6 +542,18 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                         saw_final_say = True
                     elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_final_say:
                         break
+
+                session = next(e["session"] for e in received_events if e["type"] == "session.update")
+                assert session["type"] == "realtime"
+                assert session["output_modalities"] == ["text"]
+                assert not {"modalities", "temperature", "input_audio_format", "input_audio_transcription", "turn_detection"} & session.keys()
+                audio = session["audio"]["input"]
+                assert audio["format"] == {"type": "audio/pcm", "rate": 24000}
+                assert audio["transcription"]["model"] == "gpt-4o-mini-transcribe"
+                assert audio["turn_detection"]["type"] == "server_vad"
+                responses = [e for e in received_events if e["type"] == "response.create"]
+                assert len(responses) >= 2
+                assert all("modalities" not in e.get("response", {}) for e in responses)
 
                 assert executed_lines == ["click 400 250", 'done "clicked"']
                 assert saw_fresh_pull is True
