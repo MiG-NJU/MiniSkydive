@@ -60,6 +60,6 @@ def test_stop_only_looks_up_existing_sessions(tmp_path):
         assert client.post(path, content=b"{").status_code == 400
         assert app.state.sessions.active_count() == 1
         assert client.post(path).json()["session_id"] == rt.session_id
-        client.get("/health?session_id=other")
+        app.state.sessions.get("other")
         result = client.post(path, headers={"X-SkyDive-Session-Id": "other"})
         assert result.json()["session_id"] == "other"
