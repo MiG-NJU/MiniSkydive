@@ -212,7 +212,19 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         return awaitGesture(gesture)
     }
 
-    private suspend fun awaitGesture(gesture: GestureDescription): Boolean =
+    /** Send a gesture with MiniSkydive's own controls hidden, so they cannot take a touch meant for the app below. */
+    private suspend fun awaitGesture(gesture: GestureDescription): Boolean {
+        overlayVisibilityHook?.invoke(false)
+        return try {
+            delay(60L)
+            sendGesture(gesture)
+        } finally {
+            overlayVisibilityHook?.invoke(true)
+        }
+    }
+
+    /** Dispatch a gesture and wait until Android reports it completed or cancelled. */
+    private suspend fun sendGesture(gesture: GestureDescription): Boolean =
         withTimeoutOrNull(2500L) {
             suspendCancellableCoroutine { cont ->
                 val accepted = dispatchGesture(

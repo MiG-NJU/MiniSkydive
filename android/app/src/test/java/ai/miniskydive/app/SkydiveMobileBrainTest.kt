@@ -389,6 +389,130 @@ class SkydiveMobileBrainTest {
         assertEquals(listOf("我看到你正在查看微信主页，顶部有搜索栏。"), spoken)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testModelIsToldWhenAnActionFailedOrChangedNothing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val prompts = mutableListOf<String>()
+        val executed = mutableListOf<String>()
+        val bridge = object : ExecutorBridge {
+            var captures = 0
+            override suspend fun captureScreen(): ScreenSnapshot {
+                val pixels = if (++captures <= 2) 1 else captures
+                return ScreenSnapshot(byteArrayOf(pixels.toByte()), 576, 1280, 1080, 2400, seq = captures)
+            }
+
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
+                executed.add(cmd.verb)
+                return cmd.verb != "type"
+            }
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) {}
+            override fun onStateChanged(state: BrainState, detail: String) {}
+        }
+        val transport = object : LlmTransport {
+            override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+                val content = messages.getJSONObject(messages.length() - 1).getJSONArray("content")
+                prompts.add(content.getJSONObject(0).getString("text"))
+                val out = listOf("click 10 10\n", "type \"hi\"\npress enter\n", "scroll 10 10 0 -5\n", "done\n")[prompts.size - 1]
+                onTokenChunk(out)
+                return out
+            }
+
+            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray) = ReflectionDecision(true, false, "")
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun cancelActiveCall() {}
+        }
+        SkydiveMobileBrain(
+            bridge = bridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            transport = transport,
+            scope = TestScope(dispatcher),
+            ioDispatcher = dispatcher,
+        ).onUserUtterance("Say hi")
+        advanceUntilIdle()
+
+        assertEquals(4, prompts.size)
+        assertEquals("Enter must not follow a failed type", listOf("click", "type", "scroll"), executed)
+        assertTrue(prompts[1].contains("did NOT change"))
+        assertTrue(prompts[2].contains("FAILED"))
+        assertFalse(prompts[3].contains("FAILED") || prompts[3].contains("did NOT change"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testReflectionJsonInAFastTurnIsNeverSpoken() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val spoken = mutableListOf<String>()
+        var turns = 0
+        val bridge = object : ExecutorBridge {
+            override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean = true
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) { spoken.add(text) }
+            override fun onStateChanged(state: BrainState, detail: String) {}
+        }
+        val transport = object : LlmTransport {
+            override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+                val isFirst = ++turns == 1
+                val out = "{\"task_completed\":${!isFirst},\"should_continue\":$isFirst,\"next_action_plan\":\"\"}"
+                onTokenChunk(out)
+                return out
+            }
+
+            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray) = ReflectionDecision(true, false, "")
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun cancelActiveCall() {}
+        }
+        SkydiveMobileBrain(
+            bridge = bridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            transport = transport,
+            scope = TestScope(dispatcher),
+            ioDispatcher = dispatcher,
+        ).onUserUtterance("Save the contact")
+        advanceUntilIdle()
+
+        assertEquals(2, turns)
+        assertEquals(listOf("已完成：Save the contact"), spoken)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testModelThatOnlyRepeatsItselfStopsAtTheStepLimit() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var turns = 0
+        val bridge = object : ExecutorBridge {
+            override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean = true
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) {}
+            override fun onStateChanged(state: BrainState, detail: String) {}
+        }
+        val transport = object : LlmTransport {
+            override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+                // The `done` only ends the test if the step limit does not.
+                val out = if (++turns > 50) "done \"gave up\"\n" else "scroll 240 500 0 -3\n"
+                onTokenChunk(out)
+                return out
+            }
+
+            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray) = ReflectionDecision(false, true, "keep scrolling")
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun cancelActiveCall() {}
+        }
+        SkydiveMobileBrain(
+            bridge = bridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm", maxSteps = 6) },
+            transport = transport,
+            scope = TestScope(dispatcher),
+            ioDispatcher = dispatcher,
+        ).onUserUtterance("Keep scrolling")
+        advanceUntilIdle()
+
+        assertTrue("expected at most 6 turns, got $turns", turns <= 6)
+    }
+
     @Test
     fun testVoiceFillerEnergyAndStopExitPhrases() {
         assertTrue(VoiceInputController.isVoiceFiller("嗯"))
