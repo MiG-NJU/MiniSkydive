@@ -370,7 +370,7 @@ def test_realtime_provider_detection_and_official_http_payload_cleanliness(monke
         LLMConfig(dialect="gemini_live", base_url="", model="gemini-4-live", api_key_value="AIzaSyTest"),
         "gemini_live",
     )
-    assert "BidiGenerateContent" in gem_url and "key=AIzaSyTest" in gem_url
+    assert "BidiGenerateContent" in gem_url and "key=" not in gem_url and "AIzaSyTest" not in gem_url
     assert gem_hdr["x-goog-api-key"] == "AIzaSyTest"
 
     # Official HTTP OpenAI / Gemini endpoints must NOT receive vLLM-only `chat_template_kwargs`
@@ -567,28 +567,29 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                 )
             elif "clientContent" in ev:
                 client_turns["n"] += 1
-                if client_turns["n"] == 1:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": "click 250 500 left\n"}]},
-                                    "turnComplete": True,
-                                }
+                await ws.send(
+                    json.dumps(
+                        {
+                            "toolCall": {
+                                "functionCalls": [
+                                    {"id": "call-1", "name": "desktop_action", "args": {"command": "click 250 500 left"}},
+                                    {"id": "call-1", "name": "desktop_action", "args": {"command": "click 250 500 left"}},
+                                ]
                             }
-                        )
+                        }
                     )
-                else:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "serverContent": {
-                                    "modelTurn": {"parts": [{"text": 'say "Gemini Live 多步执行成功"\ndone "ok"\n'}]},
-                                    "turnComplete": True,
-                                }
+                )
+            elif "toolResponse" in ev:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "outputTranscription": {"text": "Gemini Live 多步执行成功"},
+                                "turnComplete": True,
                             }
-                        )
+                        }
                     )
+                )
 
     def _run_gem_server() -> None:
         async def _serve() -> None:
@@ -655,11 +656,17 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                         break
 
                 # 250/1000 of 800 -> 200, 500/1000 of 500 -> 250 (`X` horizontal first, `Y` vertical second!)
-                assert cmds_seen == ["click 200 250", 'done "ok"']
+                assert cmds_seen == ["click 200 250"]
                 assert gem_said is True
 
-                # Verify setup, 16kHz resampled PCM audio, and JPEG video chunks reached Gemini Live server
-                assert any("setup" in m and m["setup"]["model"] == "models/gemini-4-live" for m in gem_received)
+                # Verify AUDIO setup, toolResponse with fresh JPEG, 16kHz PCM audio, and JPEG video chunks reached Gemini Live server
+                setups = [m["setup"] for m in gem_received if "setup" in m]
+                assert setups and setups[0]["model"] == "models/gemini-4-live"
+                assert setups[0]["generationConfig"]["responseModalities"] == ["AUDIO"]
+                assert setups[0]["tools"][0]["functionDeclarations"][0]["name"] == "desktop_action"
+                tool_resps = [m["toolResponse"]["functionResponses"][0] for m in gem_received if "toolResponse" in m]
+                assert len(tool_resps) == 1 and tool_resps[0]["id"] == "call-1" and tool_resps[0]["response"]["ok"] is True
+                assert tool_resps[0]["parts"][0]["inlineData"]["mimeType"] == "image/jpeg"
                 audio_msgs = [m for m in gem_received if "realtimeInput" in m and "audio" in m["realtimeInput"]]
                 assert audio_msgs and audio_msgs[0]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
                 raw_16k = base64.b64decode(audio_msgs[0]["realtimeInput"]["audio"]["data"])
@@ -670,6 +677,67 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
     finally:
         stop_evt.set()
         t_srv.join(timeout=2.0)
+
+
+def test_gemini_live_auth_isolation_and_lifecycle(monkeypatch):
+    from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge, build_realtime_endpoint
+
+    for k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "SKYDIVE_LLM_API_KEY", "SKYDIVE_API_TOKEN", "SKYDIVE_DS_LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    u1, h1 = build_realtime_endpoint(LLMConfig(dialect="gemini_live", model="gemini-4-live"), "gemini_live")
+    assert u1.startswith("wss://") and "key=" not in u1 and "x-goog-api-key" not in h1
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaGoogleKey")
+    u2, h2 = build_realtime_endpoint(LLMConfig(dialect="gemini_live", base_url="ws://generativelanguage.googleapis.com/ws/x?key=old&a=1", model="gemini-4-live"), "gemini_live")
+    assert u2 == "wss://generativelanguage.googleapis.com/ws/x?a=1" and h2["x-goog-api-key"] == "AIzaGoogleKey"
+    u3, h3 = build_realtime_endpoint(LLMConfig(dialect="gemini_live", base_url="wss://gw.example/ws?key=gwKey", model="gemini-4-live"), "gemini_live")
+    assert u3 == "wss://gw.example/ws" and h3["x-goog-api-key"] == "gwKey"
+
+    # Fatal 1007 error emits sanitized error and engages signature-scoped cooldown without reconnect storm
+    async def _run_cooldown():
+        import websockets
+        emits: list[tuple[str, dict]] = []
+        conns = 0
+
+        async def _handler(ws):
+            nonlocal conns
+            conns += 1
+            await ws.recv()
+            await ws.close(1007, "TEXT unsupported")
+
+        async def _noop(*_a, **_kw):
+            return None
+
+        async def _emit(kind, **kw):
+            emits.append((kind, kw))
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            cfg = LLMConfig(dialect="gemini_live", base_url=f"ws://127.0.0.1:{port}/ws", model="gemini-4-live", api_key_value="AIzaSecret")
+            br = RealtimeSessionBridge(
+                cfg_getter=lambda: cfg, coord_space_getter=lambda: "pixels", max_steps_getter=lambda: 4,
+                latest_frame_getter=lambda: None, fresh_frame_capturer=_noop, action_executor=_noop,
+                event_emitter=_emit, label_setter=_noop, on_task_open=_noop, on_task_close=_noop, pcm24_to_16k=lambda b: b,
+            )
+            assert await br.ensure_connected() is False
+            assert await br.ensure_connected() is False  # cooled down: must not reconnect immediately
+            await br.aclose()
+        assert conns == 1
+        assert any(k == "error" and "AIzaSecret" not in kw.get("message", "") for k, kw in emits)
+
+    asyncio.run(_run_cooldown())
+
+
+def test_gemini_live_tool_validation_and_default_model():
+    from skydive_agent.llm.realtime_bridge import _gemini_model, _parse_gemini_tool
+
+    assert _gemini_model("gemini-2.0-flash-live-001") == "gemini-live-1"
+    assert _gemini_model("models/gemini-4-live") == "gemini-4-live"
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": 'type "a\\nb"'}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": 'open_app "cmd /c calc"'}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": "click 1001 500"}}) is None
+    assert _parse_gemini_tool({"name": "desktop_action", "args": {"command": "click 500 500 left"}}) is not None
 
 
 # ---------------------------------------------------------------------------
