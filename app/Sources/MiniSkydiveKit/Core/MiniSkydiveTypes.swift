@@ -198,6 +198,7 @@ public struct InkDrawInstruction: Equatable, Sendable {
     public let nx: Double?
     public let ny: Double?
     public let bg: Bool
+    public let count: Int?
 
     public init(
         shape: String,
@@ -213,7 +214,8 @@ public struct InkDrawInstruction: Equatable, Sendable {
         y: Double? = nil,
         nx: Double? = nil,
         ny: Double? = nil,
-        bg: Bool = true
+        bg: Bool = true,
+        count: Int? = nil
     ) {
         self.shape = shape
         self.color = color
@@ -229,6 +231,7 @@ public struct InkDrawInstruction: Equatable, Sendable {
         self.nx = nx
         self.ny = ny
         self.bg = bg
+        self.count = count
     }
 }
 
