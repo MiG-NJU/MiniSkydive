@@ -40,6 +40,7 @@ cp "$ROOT/windows/brain_health.py" "$PKG/windows/brain_health.py"
 cp "$ROOT/windows/ui_i18n.py" "$PKG/windows/ui_i18n.py"
 cp "$ROOT/windows/microphones.py" "$PKG/windows/microphones.py"
 cp "$ROOT/windows/ui_theme.py" "$PKG/windows/ui_theme.py"
+cp "$ROOT/windows/global_keys.py" "$PKG/windows/global_keys.py"
 cp "$ROOT/windows/ui_glass.py" "$PKG/windows/ui_glass.py"
 cp "$ROOT/windows/ui_components.py" "$PKG/windows/ui_components.py"
 if [ -f "$ROOT/assets/logo.png" ]; then
