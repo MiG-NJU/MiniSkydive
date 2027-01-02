@@ -17,6 +17,7 @@ Use the `skydive-computer-use` MCP server to see and operate **macOS**, **Window
   - Keyboard / Hardware Keys: `type "text"` (supports Unicode/CJK), `press KEY` (`enter`, `esc`/`back`, `home`, `recent`, etc.), `hotkey KEY+KEY`
   - System / Timing: `open_app "App Name"` (e.g. `"Google Chrome"`, `"微信"`), `open_url "https://..."`, `wait MS`
 - **`computer_open`**: Convenience wrapper to open an app (`app`) or URL (`url`) directly on macOS, Windows, or Android (`target: "phone"`).
+- **`computer_fill_form`** fills two to four independent, empty, single-line native Windows Edit controls. Use only non-sensitive values the user supplied. Never use this for web pages, passwords, or forms that submit automatically. Pass the latest screenshot's `seq` as `frame_seq`, for example `{"target":"windows","frame_seq":1,"fields":[{"x":120,"y":100,"text":"Ada"},{"x":120,"y":150,"text":"London"}]}`. Each value can contain up to 32 printable UTF-16 units. Escape stops further input. Earlier edits remain if a check fails. Inspect a new screenshot before proceeding.
 - **`computer_delegate`**: Check health of a running `MiniSkydive` daemon (`http://127.0.0.1:8790`) or delegate a multi-step natural-language desktop/phone goal to it.
 
 ## Operating Procedure
@@ -24,7 +25,7 @@ Use the `skydive-computer-use` MCP server to see and operate **macOS**, **Window
 1. **Observe first**: Call `computer_screenshot` and read the reported resolution `W x H`.
 2. **Ground every coordinate**: Pick exact pixel coordinates `(X, Y)` directly from the latest screenshot — never guess coordinates from memory.
 3. **Prefer direct launch**: Use `computer_open` (or `open_app` / `open_url`) instead of Spotlight/Start Menu or clicking the browser address bar.
-4. **One UI step at a time**: For standard navigation/forms, emit 1 action per `computer_action` call and inspect the returned updated screenshot before proceeding.
+4. For standard navigation and forms, send one action per `computer_action` call and inspect the result. On a stable Windows form that meets all the conditions above, use `computer_fill_form` and inspect the returned screenshot. It checks the active window, control, focus and field value locally. If a check fails, stop and review the screen. Never retry the batch blindly.
 5. **Stream drawings together**: When sketching on an active canvas/whiteboard, you may send multiple `circle`, `ellipse`, and `stroke` lines in a single `computer_action` call for smooth rendering.
 6. **Confirm destructive actions**: Before deleting files, sending external messages/emails, submitting payments, or executing irreversible clicks, ask the user for explicit confirmation.
 
