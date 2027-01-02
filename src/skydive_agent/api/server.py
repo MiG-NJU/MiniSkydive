@@ -108,6 +108,24 @@ class SessionManager:
     def unregister_app_session(self, session_id: str) -> None:
         self._app_sessions.pop(session_id, None)
 
+    def resolve_existing(
+        self, raw_session_id: str | None
+    ) -> tuple[str | None, SkyDiveRuntime | None, SkydiveAppSession | None, tuple[int, str] | None]:
+        """Resolve an existing session across default, API, and app namespaces without creating one."""
+        sid = _sanitize_session_id(raw_session_id)
+        if sid is None and raw_session_id not in (None, "default"):
+            return None, None, None, (400, "invalid_session")
+        sid = sid or self.base.session_id
+        api_rt = self.base if sid == self.base.session_id else self._sessions.get(sid)
+        app_session = self._app_sessions.get(sid)
+        if app_session is not None and api_rt is not None:
+            return sid, None, None, (409, "ambiguous_session")
+        if app_session is not None:
+            return sid, app_session.runtime, app_session, None
+        if api_rt is not None:
+            return sid, api_rt, None, None
+        return sid, None, None, (404, "unknown_session")
+
     async def delete(self, session_id: str) -> bool:
         sid = _sanitize_session_id(session_id)
         if sid is None:
@@ -200,8 +218,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             print(f"[ASR] Startup prewarm warning: {exc}", flush=True)
 
     async def health(req: Request) -> JSONResponse:
-        target = sessions.get(_extract_session_id(req))
+        sid, target, _app_session, err = sessions.resolve_existing(_extract_session_id(req))
+        if err is not None or target is None:
+            status_code, code = err or (404, "unknown_session")
+            return JSONResponse({"ok": False, "error": code}, status_code=status_code)
         data = target.status()
+        data["session_id"] = sid
         data["active_sessions"] = sessions.active_count()
         data["pid"] = os.getpid()
         return JSONResponse(data)
@@ -407,7 +429,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return JSONResponse({"ok": True, "session_id": sid, "deleted": removed})
 
     async def context_stats(req: Request) -> JSONResponse:
-        target = sessions.get(_extract_session_id(req))
+        _sid, target, _app_session, err = sessions.resolve_existing(_extract_session_id(req))
+        if err is not None or target is None:
+            status_code, code = err or (404, "unknown_session")
+            return JSONResponse({"ok": False, "error": code}, status_code=status_code)
         return JSONResponse(target.memory.stats())
 
     async def context_clear(req: Request) -> JSONResponse:
@@ -423,8 +448,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         target._initial_frame_recorded = False
         return JSONResponse({"ok": True, "session_id": target.session_id, "context": target.memory.stats()})
 
-    async def history_tail(req: Request) -> PlainTextResponse:
-        target = sessions.get(_extract_session_id(req))
+    async def history_tail(req: Request) -> Response:
+        _sid, target, _app_session, err = sessions.resolve_existing(_extract_session_id(req))
+        if err is not None or target is None:
+            status_code, code = err or (404, "unknown_session")
+            return JSONResponse({"ok": False, "error": code}, status_code=status_code)
         n = int(req.query_params.get("lines", "80"))
         return PlainTextResponse(target.history.read_tail(max_lines=n))
 
@@ -507,22 +535,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             return JSONResponse({"ok": False, "error": "invalid_session"}, status_code=400)
 
         # Stop must never create a new runtime or mistake a shared history ID for the app ID.
-        raw_sid = _extract_session_id(req, body)
-        sid = _sanitize_session_id(raw_sid)
-        if sid is None and raw_sid not in (None, "default"):
-            return JSONResponse({"ok": False, "error": "invalid_session"}, status_code=400)
-        sid = sid or rt.session_id
-        target = rt if sid == rt.session_id else sessions._sessions.get(sid)
-        app_session = sessions._app_sessions.get(sid)
+        sid, target, app_session, err = sessions.resolve_existing(_extract_session_id(req, body))
+        if err is not None or target is None:
+            status_code, code = err or (404, "unknown_session")
+            return JSONResponse({"ok": False, "error": code}, status_code=status_code)
         if app_session is not None:
-            if target is not None:
-                return JSONResponse({"ok": False, "error": "ambiguous_session"}, status_code=409)
             await app_session.stop_from_client()
-            target = app_session.runtime
-        elif target is not None:
-            await target.stop_current(reason="api_stop")
         else:
-            return JSONResponse({"ok": False, "error": "unknown_session"}, status_code=404)
+            await target.stop_current(reason="api_stop")
         return JSONResponse({"ok": True, "session_id": sid, "status": {**target.status(), "session_id": sid}})
 
     async def stream_ws(ws: WebSocket) -> None:
