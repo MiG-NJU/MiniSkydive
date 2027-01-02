@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -43,6 +44,7 @@ class VoiceInputController(
     private val localSpeech = LocalSpeechEngine(appContext.assets)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeningEnabled = AtomicBoolean(false)
+    @Volatile internal var boostQuietSpeech = false
     private var sessionJob: Job? = null
     private var captureJob: Job? = null
 
@@ -193,9 +195,11 @@ class VoiceInputController(
                         }
                         consecutiveZeroWindows = 0
 
-                        val winDbfs = rmsDbfsFromMeanSq(sumSq / 512.0)
                         val ttsActive = isTtsSpeaking()
                         val mediaPlaying = audioManager.isMusicActive || ttsActive
+                        // Keep VAD, barge-in and ASR on the same signal. Check raw zeros above.
+                        val gain = applyInputGain(floatWin, boostQuietSpeech, mediaPlaying)
+                        val winDbfs = rmsDbfsFromMeanSq(sumSq * gain * gain / floatWin.size)
                         // During video or assistant TTS playback, require closer/louder user speech to barge-in and avoid self-echo
                         val bargeInThreshold = if (ttsActive) -27.0 else if (mediaPlaying) -30.0 else -44.0
                         val segmentThreshold = if (ttsActive) -34.0 else if (mediaPlaying) -38.0 else -44.0
@@ -298,6 +302,17 @@ class VoiceInputController(
             // Ignore short non-CJK/non-Latin background-music ASR hallucinations
             if (cleaned.length <= 16 && !CJK_OR_LATIN.containsMatchIn(cleaned)) return true
             return false
+        }
+
+        /** Up to +18 dB on low-input devices, without clipping or attenuating loud windows. */
+        internal fun applyInputGain(samples: FloatArray, enabled: Boolean, playbackActive: Boolean): Float {
+            if (!enabled || playbackActive) return 1f
+            var peak = 0f
+            for (sample in samples) peak = maxOf(peak, abs(sample))
+            if (peak == 0f || peak >= 0.95f) return 1f
+            val gain = minOf(8f, 0.95f / peak)
+            for (i in samples.indices) samples[i] *= gain
+            return gain
         }
 
         fun rmsDbfsFromMeanSq(meanSq: Double): Double {

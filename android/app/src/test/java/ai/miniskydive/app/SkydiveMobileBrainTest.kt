@@ -390,6 +390,33 @@ class SkydiveMobileBrainTest {
     }
 
     @Test
+    fun quietInputGainIsOptInAndBypassedDuringPlayback() {
+        val samples = floatArrayOf(-0.002f, 0.002f)
+        val original = samples.copyOf()
+        assertFalse(AgentSettings().boostQuietSpeech)
+        assertEquals(1f, VoiceInputController.applyInputGain(samples, false, false), 0f)
+        assertEquals(1f, VoiceInputController.applyInputGain(samples, true, true), 0f)
+        assertTrue(original.contentEquals(samples))
+        assertTrue(VoiceInputController.segmentRmsDbfs(samples) < -44.0)
+        assertEquals(8f, VoiceInputController.applyInputGain(samples, true, false), 0f)
+        assertTrue(VoiceInputController.segmentRmsDbfs(samples) > -44.0)
+    }
+
+    @Test
+    fun inputGainPreservesSilenceAndLimitsPeaks() {
+        val silence = FloatArray(512)
+        assertEquals(1f, VoiceInputController.applyInputGain(silence, true, false), 0f)
+        assertTrue(silence.all { it == 0f })
+        val samples = floatArrayOf(-0.5f, 0.25f)
+        assertEquals(1.9f, VoiceInputController.applyInputGain(samples, true, false), 0.0001f)
+        assertEquals(-0.95f, samples[0], 0.0001f)
+        assertEquals(0.475f, samples[1], 0.0001f)
+        val loud = floatArrayOf(-1f, 0.4f)
+        assertEquals(1f, VoiceInputController.applyInputGain(loud, true, false), 0f)
+        assertEquals(-1f, loud[0], 0f)
+    }
+
+    @Test
     fun testVoiceFillerEnergyAndStopExitPhrases() {
         assertTrue(VoiceInputController.isVoiceFiller("嗯"))
         assertTrue(VoiceInputController.isVoiceFiller("啊。"))

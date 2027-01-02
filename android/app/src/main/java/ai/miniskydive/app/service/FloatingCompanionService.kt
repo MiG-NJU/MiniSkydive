@@ -112,6 +112,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Save & Start may update settings without restarting the recording session.
+        voiceController.boostQuietSpeech = prefs.load().boostQuietSpeech
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
                 shutdownAndExit()
