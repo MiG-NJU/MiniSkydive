@@ -1023,6 +1023,7 @@ class SkyDiveRuntime:
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
         any_overlay_executed_in_task = False
+        mouse_down_sent = False
         active_plan = ""
         recalled_history = ""
         pending_fast_frame: ScreenFrame | None = None
@@ -1329,6 +1330,21 @@ class SkyDiveRuntime:
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
 
+                terminal = False
+                dropped_tail = False
+
+                def enqueue(cmd: ActionCommand) -> None:
+                    nonlocal terminal, dropped_tail, mouse_down_sent
+                    # A terminal line ends the turn. Still allow a matching button release.
+                    if terminal and not (cmd.verb == "mouse_up" and mouse_down_sent):
+                        dropped_tail = True
+                        return
+                    if cmd.verb in ("mouse_down", "mouse_up"):
+                        mouse_down_sent = cmd.verb == "mouse_down"
+                    if cmd.verb in ("done", "escalate"):
+                        terminal = True
+                    cmd_queue.put_nowait(cmd)
+
                 worker = asyncio.create_task(executor_worker())
                 try:
                     if step == 1 and instant_clear:
@@ -1340,10 +1356,10 @@ class SkyDiveRuntime:
                                 break
                             raw_chunks.append(delta)
                             for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
+                                enqueue(cmd)
                         if not self._cancel_event.is_set():
                             for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                                enqueue(cmd)
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1367,6 +1383,8 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
+                if dropped_tail:
+                    raw_chunks = ["\n".join(r.command.raw for r in step_results)]
                 fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
